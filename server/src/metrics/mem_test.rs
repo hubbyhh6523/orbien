@@ -156,7 +156,7 @@ fn conn_guard_decrements_on_drop() {
     let m = make();
     m.new_tunnel("guarded", "tcp", "u", "s");
     {
-        let _guard = m.track_connection("guarded", "tcp");
+        let _guard = m.track_connection("guarded", "tcp", None);
         assert_eq!(m.server_snapshot().active_connections, 1);
     } // _guard dropped here
     assert_eq!(m.server_snapshot().active_connections, 0);
@@ -304,4 +304,89 @@ fn token_conn_snapshot_sorted_by_active_desc() {
     let snap = m.token_conn_snapshot();
     assert_eq!(snap[0].token, "high");
     assert_eq!(snap[1].token, "low");
+}
+
+// ── live-connections registry (#3, slice 3) ──────────────────────────────────
+
+use super::mem::MAX_LIVE_CONNECTIONS_PER_TUNNEL;
+
+fn addr(port: u16) -> std::net::SocketAddr {
+    format!("203.0.113.7:{port}").parse().unwrap()
+}
+
+#[test]
+fn register_connection_lists_live_connections_oldest_first() {
+    let m = make();
+    let first = m.register_connection("web", addr(40001)).unwrap();
+    let second = m.register_connection("web", addr(40002)).unwrap();
+    assert_ne!(first, second);
+    let snap = m.connections_snapshot("web");
+    assert_eq!(snap.len(), 2);
+    assert_eq!(snap[0].id, first);
+    assert_eq!(snap[0].remote_addr, addr(40001));
+    assert_eq!(snap[1].id, second);
+    assert_eq!(snap[1].remote_addr, addr(40002));
+    assert!(snap[0].connected_at_unix > 0);
+    // A tunnel with no registrations lists nothing, and other tunnels
+    // are unaffected.
+    assert!(m.connections_snapshot("other").is_empty());
+}
+
+#[test]
+fn unregister_connection_removes_entry() {
+    let m = make();
+    let id = m.register_connection("web", addr(40001)).unwrap();
+    assert_eq!(m.connections_snapshot("web").len(), 1);
+    m.unregister_connection("web", id);
+    assert!(m.connections_snapshot("web").is_empty());
+    // Removing an unknown id is a no-op, not a panic.
+    m.unregister_connection("web", id);
+    m.unregister_connection("missing", id);
+}
+
+#[test]
+fn register_connection_cap_drops_extras() {
+    let m = make();
+    for port in 0..(MAX_LIVE_CONNECTIONS_PER_TUNNEL + 5) {
+        m.register_connection("web", addr(10000 + port as u16));
+    }
+    assert_eq!(m.connections_snapshot("web").len(), MAX_LIVE_CONNECTIONS_PER_TUNNEL);
+    assert!(m.register_connection("web", addr(59999)).is_none());
+}
+
+#[test]
+fn close_tunnel_clears_connections() {
+    let m = make();
+    m.register_connection("web", addr(40001));
+    m.register_connection("other", addr(40002));
+    m.close_tunnel("web", "tcp");
+    assert!(m.connections_snapshot("web").is_empty());
+    assert_eq!(m.connections_snapshot("other").len(), 1);
+}
+
+#[test]
+fn track_connection_registers_with_remote_and_unregisters_on_drop() {
+    let m = make();
+    m.new_tunnel("web", "tcp", "u", "s");
+    {
+        let _guard = m.track_connection("web", "tcp", Some(addr(40001)));
+        let snap = m.connections_snapshot("web");
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].remote_addr, addr(40001));
+        assert_eq!(m.server_snapshot().active_connections, 1);
+    } // guard dropped here
+    assert!(m.connections_snapshot("web").is_empty());
+    assert_eq!(m.server_snapshot().active_connections, 0);
+}
+
+#[test]
+fn track_connection_with_none_registers_nothing() {
+    let m = make();
+    m.new_tunnel("web", "udp", "u", "s");
+    {
+        let _guard = m.track_connection("web", "udp", None);
+        assert!(m.connections_snapshot("web").is_empty());
+        assert_eq!(m.server_snapshot().active_connections, 1);
+    }
+    assert_eq!(m.server_snapshot().active_connections, 0);
 }

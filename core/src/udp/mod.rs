@@ -91,6 +91,11 @@ pub struct UdpForwardHooks {
     pub is_denied: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
     pub on_drop: Arc<dyn Fn(UdpDropReason) + Send + Sync>,
     pub on_delivered: Arc<dyn Fn(u64) + Send + Sync>,
+    /// #3, slice 3: fired when a visitor is first noted and when it is
+    /// swept out of the table, so the server can list live UDP visitors
+    /// in the dashboard's connections endpoint.
+    pub on_visitor_seen: Arc<dyn Fn(std::net::SocketAddr) + Send + Sync>,
+    pub on_visitor_gone: Arc<dyn Fn(std::net::SocketAddr) + Send + Sync>,
 }
 
 /// Always-on visitor table for one UDP tunnel (#14). The reader loop
@@ -107,6 +112,9 @@ pub struct VisitorTable {
     /// cannot grow this map beyond the visitor cap.
     limiters: HashMap<IpAddr, BandwidthLimiter>,
     last_sweep: Instant,
+    /// Addresses evicted by the last sweep, drained by the reader loop
+    /// so it can fire the `on_visitor_gone` hook (#3, slice 3).
+    evicted: Vec<SocketAddr>,
 }
 
 impl VisitorTable {
@@ -118,7 +126,21 @@ impl VisitorTable {
             entries: HashMap::new(),
             limiters: HashMap::new(),
             last_sweep: Instant::now(),
+            evicted: Vec::new(),
         }
+    }
+
+    /// True when the address is currently tracked. Checked under the
+    /// same lock as `note_seen`, so the reader loop can tell a first
+    /// sighting from a repeat (#3, slice 3).
+    pub fn contains(&self, addr: SocketAddr) -> bool {
+        self.entries.contains_key(&addr)
+    }
+
+    /// Addresses swept out since the last call. The reader loop drains
+    /// this after `note_seen` to fire the `on_visitor_gone` hook.
+    pub fn take_evicted(&mut self) -> Vec<SocketAddr> {
+        std::mem::take(&mut self.evicted)
     }
 
     /// Record an incoming datagram. Returns false when the table is at
@@ -169,8 +191,17 @@ impl VisitorTable {
     fn sweep(&mut self, now: Instant) {
         self.last_sweep = now;
         let idle = self.idle;
+        // Collect the evicted addresses before `retain` drops them, so
+        // the reader loop can report them via `on_visitor_gone`.
+        let evicted: Vec<SocketAddr> = self
+            .entries
+            .iter()
+            .filter(|(_, last)| now.duration_since(**last) >= idle)
+            .map(|(addr, _)| *addr)
+            .collect();
         self.entries
             .retain(|_, last| now.duration_since(*last) < idle);
+        self.evicted.extend(evicted);
         if !self.limiters.is_empty() {
             let live_ips: HashSet<IpAddr> = self.entries.keys().map(|a| a.ip()).collect();
             self.limiters.retain(|ip, _| live_ips.contains(ip));
@@ -284,6 +315,11 @@ pub async fn forward_user_conn(
                 }
                 let now = Instant::now();
                 let mut table = table.lock().await;
+                // #3, slice 3: first sighting + sweep evictions feed the
+                // dashboard's live-connections registry. `contains` runs
+                // under the same lock as `note_seen`, so a first sighting
+                // cannot be mistaken for a repeat.
+                let is_new = !table.contains(remote);
                 if !table.note_seen(remote, now) {
                     (hooks.on_drop)(UdpDropReason::SessionCap);
                     drops.note(UdpDropReason::SessionCap);
@@ -294,7 +330,18 @@ pub async fn forward_user_conn(
                     drops.note(UdpDropReason::RateLimited);
                     continue;
                 }
+                // Drain the sweep evictions only once the packet is
+                // accepted: draining earlier would lose them on the
+                // rate-limit `continue` above, leaving stale entries in
+                // the dashboard's connections registry.
+                let gone = table.take_evicted();
                 drop(table);
+                if is_new {
+                    (hooks.on_visitor_seen)(remote);
+                }
+                for addr in gone {
+                    (hooks.on_visitor_gone)(addr);
+                }
                 if let Some(lim) = &tunnel_limiter {
                     if !lim.try_wait_n(1) {
                         (hooks.on_drop)(UdpDropReason::RateLimited);
@@ -599,4 +646,34 @@ mod tests {
             start.elapsed()
         );
     }
+
+    #[tokio::test]
+    async fn visitor_table_contains_tracks_membership() {
+        // #3, slice 3: `contains` lets the reader loop tell a first
+        // sighting from a repeat under the same lock as `note_seen`.
+        let mut t = VisitorTable::new(10, StdDuration::from_secs(30), 0);
+        let now = Instant::now();
+        assert!(!t.contains(addr(1001)));
+        assert!(t.note_seen(addr(1001), now));
+        assert!(t.contains(addr(1001)));
+        assert!(!t.contains(addr(1002)));
+    }
+
+    #[tokio::test]
+    async fn visitor_table_sweep_reports_evicted_addresses() {
+        // #3, slice 3: evicted visitors are reported so the reader loop
+        // can fire `on_visitor_gone` for the connections registry.
+        let mut t = VisitorTable::new(1, StdDuration::from_millis(50), 0);
+        assert!(t.note_seen(addr(1001), Instant::now()));
+        assert!(t.take_evicted().is_empty());
+        // The sweep runs at most once a second; wait it out.
+        tokio::time::sleep(StdDuration::from_millis(1100)).await;
+        assert!(t.note_seen(addr(1002), Instant::now()));
+        assert_eq!(t.take_evicted(), vec![addr(1001)]);
+        // Drained: a second call reports nothing new.
+        assert!(t.take_evicted().is_empty());
+        assert!(!t.contains(addr(1001)));
+        assert!(t.contains(addr(1002)));
+    }
+
 }

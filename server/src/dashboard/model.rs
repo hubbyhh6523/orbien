@@ -157,3 +157,21 @@ pub struct ConfigReloadResp {
     /// Human-readable list of changed top-level keys, e.g. `["auth", "listen"]`.
     pub changed: Vec<String>,
 }
+
+/// One live connection, as listed by
+/// `GET /api/v1/tunnels/:name/connections` (#3, slice 3). Field names
+/// match `ConnectionInfo` in `server-ui/src/types/api.ts`.
+#[derive(Serialize)]
+pub struct ConnectionInfo {
+    /// Registry id, unique per server process.
+    pub id: String,
+    /// Visitor address, e.g. `"1.2.3.4:54321"`.
+    #[serde(rename = "remoteAddr")]
+    pub remote_addr: String,
+    /// The tunnel's local target address, e.g. `"127.0.0.1:3000"`.
+    #[serde(rename = "localAddr", skip_serializing_if = "Option::is_none")]
+    pub local_addr: Option<String>,
+    /// ISO-8601 timestamp when the connection was established.
+    #[serde(rename = "connectedAt", skip_serializing_if = "Option::is_none")]
+    pub connected_at: Option<String>,
+}

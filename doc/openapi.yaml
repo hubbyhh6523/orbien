@@ -1,0 +1,1064 @@
+# Or bien Dashboard API v1 — OpenAPI contract (#3, slice 3).
+#
+# This file is the published contract for the dashboard's `/api/v1/`
+# endpoints. It is checked in CI by `scripts/check-openapi.py`, which
+# fails when a route in `server/src/dashboard/routes.rs` is missing
+# from this file, when this file lists a route that does not exist, or
+# when an embedded sample response does not validate against its
+# schema. Edit the code and this file together.
+#
+# Design rules (issue #3):
+# - Every response uses the `{ code, msg, data }` envelope; lists use
+#   `{ total, page, pageSize, items }` with `page`/`pageSize` clamped
+#   to 1..200 (default 50). HTTP status follows `code`.
+# - Changes inside v1 are additive only; any breaking change goes to
+#   `/api/v2/`.
+# - `/api/v1/proxies/*` aliases the `/api/v1/tunnels/*` routes.
+# - Secrets never appear in a response: client tokens are masked
+#   (first 16 chars of a hash id), API keys only ever appear in the
+#   config file, never in a response or a log line.
+
+openapi: 3.0.3
+info:
+  title: Orbien Dashboard API
+  version: "1"
+  description: |
+    Management API for the Orbien server dashboard. Serves the Web UI
+    and automation (CI/CD, Ansible, homelab scripts). All endpoints
+    except `/healthz` and `/api/v1/auth/*` require authentication:
+    a session cookie, HTTP Basic Auth, or `Authorization: Bearer
+    <api-key>` (see "API Keys" in the dashboard docs). A `read`
+    API key may only call `GET` endpoints and gets 403 on writes.
+servers:
+  - url: /
+    description: The dashboard's own address (same origin as the Web UI).
+tags:
+  - name: auth
+    description: Login, logout and passkey (WebAuthn) ceremonies.
+  - name: system
+    description: Server info, health, stats, traffic and tokens.
+  - name: clients
+    description: Connected clients (control sessions).
+  - name: tunnels
+    description: Tunnels (proxies) registered by clients.
+  - name: proxies
+    description: Alias of the tunnels routes.
+  - name: config
+    description: Configuration reload.
+  - name: metrics
+    description: Prometheus metrics (same auth as the API).
+security:
+  - cookieAuth: []
+  - basicAuth: []
+  - bearerAuth: []
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: orbien_session
+      description: Session cookie from `POST /api/v1/auth/login` (8 h).
+    basicAuth:
+      type: http
+      scheme: basic
+      description: Dashboard user and password from the server config.
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        API key from `[[dashboard.apiKeys]]` in the server config
+        (`Authorization: Bearer <key>`). Scope `read` (default) may
+        only call `GET`; `read-write` may call everything.
+  schemas:
+    Envelope:
+      type: object
+      required: [code, msg, data]
+      properties:
+        code:
+          type: integer
+          description: Application status code; always equals the HTTP status.
+          example: 200
+        msg:
+          type: string
+          description: Human-readable message; `"success"` on success.
+          example: success
+        data:
+          description: Endpoint-specific payload (object, list page, or null).
+    ErrorEnvelope:
+      type: object
+      required: [code, msg, data]
+      properties:
+        code:
+          type: integer
+          example: 404
+        msg:
+          type: string
+          example: "tunnel not found: web"
+        data:
+          nullable: true
+          description: Always null on errors.
+          example: null
+    Page:
+      type: object
+      required: [total, page, pageSize, items]
+      properties:
+        total:
+          type: integer
+          description: Total items matching the filter, across all pages.
+        page:
+          type: integer
+          description: Current page (1-based; `page` 0 becomes 1).
+        pageSize:
+          type: integer
+          description: Page size, clamped to 1..200.
+        items:
+          type: array
+          items: {}
+    ClientInfo:
+      type: object
+      required: [sessionId, user, hostname, os, arch, clientIP, version, tunnelCount, activeConnections, connectedSecs, status]
+      properties:
+        sessionId: { type: string }
+        user: { type: string }
+        hostname: { type: string }
+        os: { type: string }
+        arch: { type: string }
+        clientIP: { type: string }
+        version: { type: string }
+        tunnelCount: { type: integer }
+        activeConnections: { type: integer }
+        connectedSecs: { type: integer, description: Seconds since the client connected. }
+        status: { type: string, description: '"online", or "offline" for retained records.' }
+    TunnelInfo:
+      type: object
+      required: [name, type, remoteAddr, localAddr, sessionId, status, todayTrafficIn, todayTrafficOut, activeConnections]
+      properties:
+        name: { type: string }
+        type: { type: string, description: 'Tunnel type, e.g. tcp, udp, http, https.' }
+        remoteAddr: { type: string, description: "Public address, e.g. `0.0.0.0:8080`." }
+        localAddr: { type: string, description: "Client-side target, e.g. `127.0.0.1:3000`." }
+        sessionId: { type: string }
+        status: { type: string, description: "`listening`, `closed` or `failed` (TCP tunnels)." }
+        todayTrafficIn: { type: integer }
+        todayTrafficOut: { type: integer }
+        activeConnections: { type: integer }
+        lastStartTime: { type: string, description: "Local time `%m-%d %H:%M:%S`; absent when never started." }
+    ConnectionInfo:
+      type: object
+      required: [id, remoteAddr]
+      properties:
+        id:
+          type: string
+          description: Registry id, unique per server process.
+        remoteAddr:
+          type: string
+          description: "Visitor address, e.g. `1.2.3.4:54321`."
+        localAddr:
+          type: string
+          description: "The tunnel's local target address, e.g. `127.0.0.1:3000`."
+        connectedAt:
+          type: string
+          format: date-time
+          description: ISO-8601 timestamp when the connection was established.
+    SystemConfig:
+      type: object
+      required: [listen, quicPort, kcpPort, httpGwPort, httpsGwPort, rootDomain, tcpMux, tlsForce, maxConnPool, heartbeatTimeout]
+      properties:
+        listen: { type: string }
+        quicPort: { type: integer }
+        kcpPort: { type: integer }
+        httpGwPort: { type: integer }
+        httpsGwPort: { type: integer }
+        rootDomain: { type: string }
+        tcpMux: { type: boolean }
+        tlsForce: { type: boolean }
+        maxConnPool: { type: integer }
+        heartbeatTimeout: { type: integer }
+    SystemStatus:
+      type: object
+      required: [clientCounts, totalClientCounts, tunnelTypeCount, activeConnections, totalTrafficIn, totalTrafficOut]
+      properties:
+        clientCounts: { type: integer, description: Online clients. }
+        totalClientCounts: { type: integer, description: Clients seen (online + retained offline records). }
+        tunnelTypeCount:
+          type: object
+          additionalProperties: { type: integer }
+        activeConnections: { type: integer }
+        totalTrafficIn: { type: integer }
+        totalTrafficOut: { type: integer }
+    SystemInfo:
+      type: object
+      required: [version, config, status]
+      properties:
+        version: { type: string }
+        config: { $ref: '#/components/schemas/SystemConfig' }
+        status: { $ref: '#/components/schemas/SystemStatus' }
+    SystemStats:
+      type: object
+      required: [clientsOnline, clientsTotal, tunnelsTotal, activeConnections, totalTrafficIn, totalTrafficOut]
+      properties:
+        clientsOnline: { type: integer }
+        clientsTotal: { type: integer }
+        tunnelsTotal: { type: integer }
+        activeConnections: { type: integer }
+        totalTrafficIn: { type: integer }
+        totalTrafficOut: { type: integer }
+    HealthResp:
+      type: object
+      required: [status, uptimeSecs, version, onlineClients, activeConnections]
+      properties:
+        status: { type: string, example: ok }
+        uptimeSecs: { type: integer }
+        version: { type: string }
+        onlineClients: { type: integer }
+        activeConnections: { type: integer }
+    TunnelTrafficPoint:
+      type: object
+      required: [date, trafficIn, trafficOut]
+      properties:
+        date: { type: string, example: "2026-11-28" }
+        trafficIn: { type: integer }
+        trafficOut: { type: integer }
+    TunnelTrafficResp:
+      type: object
+      required: [name, unit, granularity, history]
+      properties:
+        name: { type: string }
+        unit: { type: string, example: bytes }
+        granularity: { type: string, example: day }
+        history:
+          type: array
+          items: { $ref: '#/components/schemas/TunnelTrafficPoint' }
+    TokenMetricsItem:
+      type: object
+      required: [token, activeConns, allowedTunnels, allowedProtocols, allowedRemotePorts, allowedDomains]
+      properties:
+        token:
+          type: string
+          description: First 16 chars of the token id (a hash prefix); never the full token.
+        activeConns: { type: integer }
+        allowedTunnels:
+          type: array
+          items: { type: string }
+        allowedProtocols:
+          type: array
+          items: { type: string }
+        allowedRemotePorts:
+          type: array
+          items: { type: integer }
+        allowedDomains:
+          type: array
+          items: { type: string }
+    TokenMetricsResp:
+      type: object
+      required: [tokens]
+      properties:
+        tokens:
+          type: array
+          items: { $ref: '#/components/schemas/TokenMetricsItem' }
+    ConfigReloadResp:
+      type: object
+      required: [changed]
+      properties:
+        changed:
+          type: array
+          items: { type: string }
+          description: Top-level config keys that changed; empty means no observable change.
+    AuthStatus:
+      type: object
+      required: [webauthn, password]
+      properties:
+        webauthn: { type: boolean, description: Passkey login is configured. }
+        password: { type: boolean, description: Password login is configured. }
+    LoginReq:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string }
+        password: { type: string, format: password }
+    LoginResp:
+      type: object
+      required: [username]
+      properties:
+        username: { type: string }
+    ClientsPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/ClientInfo' }
+    TunnelsPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/TunnelInfo' }
+    ConnectionsPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/ConnectionInfo' }
+  responses:
+    BadRequest:
+      description: Bad request (e.g. malformed input, expired WebAuthn state).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Unauthorized:
+      description: Missing or invalid credentials.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Forbidden:
+      description: Authenticated but not allowed (cross-site request, or a `read` API key calling a write endpoint).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    NotFound:
+      description: Unknown client, tunnel, or API path.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Unprocessable:
+      description: Reload failed (config cannot be read or parsed).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    TooManyRequests:
+      description: Rate limited (login attempts, or per-key write limit).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  parameters:
+    PageParam:
+      name: page
+      in: query
+      schema: { type: integer, default: 1 }
+      description: 1-based page number; 0 becomes 1.
+    PageSizeParam:
+      name: pageSize
+      in: query
+      schema: { type: integer, default: 50 }
+      description: Page size, clamped to 1..200.
+    QueryParam:
+      name: q
+      in: query
+      schema: { type: string }
+      description: Case-insensitive substring filter.
+    SessionIdParam:
+      name: session_id
+      in: path
+      required: true
+      schema: { type: string }
+      description: Client session id.
+    TunnelNameParam:
+      name: name
+      in: path
+      required: true
+      schema: { type: string }
+      description: Tunnel (proxy) name.
+paths:
+  /healthz:
+    get:
+      tags: [system]
+      summary: Liveness probe.
+      security: []
+      responses:
+        '200':
+          description: The server is up.
+          content:
+            text/plain:
+              schema: { type: string, example: ok }
+  /api/v1/auth/status:
+    get:
+      tags: [auth]
+      summary: Which login methods are enabled.
+      security: []
+      responses:
+        '200':
+          description: Login method availability (public by design).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/AuthStatus' }
+              example:
+                code: 200
+                msg: success
+                data: { webauthn: false, password: true }
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      summary: Log in with username and password.
+      security: []
+      description: |
+        Creates a session (8 h, `HttpOnly`, `SameSite=Strict` cookie).
+        Failed attempts count against the per-address limiter (8 per
+        60 s); further attempts get 429 until the window passes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginReq' }
+            example: { username: admin, password: "CHANGE_ME" }
+      responses:
+        '200':
+          description: Logged in; the session cookie is set on the response.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/LoginResp' }
+              example:
+                code: 200
+                msg: success
+                data: { username: admin }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      summary: Log out (revoke the session cookie).
+      security: []
+      responses:
+        '200':
+          description: Session revoked; the cookie is cleared.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { nullable: true }
+              example: { code: 200, msg: success, data: null }
+  /api/v1/auth/webauthn/register/begin:
+    post:
+      tags: [auth]
+      summary: Begin passkey registration.
+      description: |
+        Requires an authenticated session (or Basic Auth as the
+        configured dashboard user). Returns the WebAuthn creation
+        challenge; the pending state expires after 120 s.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username]
+              properties:
+                username: { type: string }
+      responses:
+        '200':
+          description: Creation challenge (WebAuthn ceremony JSON).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { type: object }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /api/v1/auth/webauthn/register/finish:
+    post:
+      tags: [auth]
+      summary: Finish passkey registration.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: WebAuthn `RegisterPublicKeyCredential` JSON.
+      responses:
+        '200':
+          description: Passkey registered.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { type: object }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/auth/webauthn/login/begin:
+    post:
+      tags: [auth]
+      summary: Begin passkey login.
+      security: []
+      description: |
+        Public by design. Rate-limited per address; pending states
+        expire after 120 s and are capped at 64.
+      responses:
+        '200':
+          description: Authentication challenge (WebAuthn ceremony JSON).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { type: object }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /api/v1/auth/webauthn/login/finish:
+    post:
+      tags: [auth]
+      summary: Finish passkey login.
+      security: []
+      description: Verifies the credential and creates a session cookie, like password login.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: WebAuthn `PublicKeyCredential` JSON.
+      responses:
+        '200':
+          description: Logged in; the session cookie is set on the response.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/LoginResp' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/system/info:
+    get:
+      tags: [system]
+      summary: Server version, config and status.
+      responses:
+        '200':
+          description: Server info.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/SystemInfo' }
+              example:
+                code: 200
+                msg: success
+                data:
+                  version: 0.2.0
+                  config:
+                    listen: "0.0.0.0:9527"
+                    quicPort: 0
+                    kcpPort: 0
+                    httpGwPort: 0
+                    httpsGwPort: 0
+                    rootDomain: ""
+                    tcpMux: false
+                    tlsForce: false
+                    maxConnPool: 10
+                    heartbeatTimeout: 30
+                  status:
+                    clientCounts: 1
+                    totalClientCounts: 1
+                    tunnelTypeCount: { tcp: 1 }
+                    activeConnections: 0
+                    totalTrafficIn: 0
+                    totalTrafficOut: 0
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/system/health:
+    get:
+      tags: [system]
+      summary: Health and uptime.
+      responses:
+        '200':
+          description: Health status.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/HealthResp' }
+              example:
+                code: 200
+                msg: success
+                data:
+                  status: ok
+                  uptimeSecs: 3600
+                  version: 0.2.0
+                  onlineClients: 1
+                  activeConnections: 0
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/system/stats:
+    get:
+      tags: [system]
+      summary: Aggregate counts and traffic.
+      responses:
+        '200':
+          description: Aggregate stats.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/SystemStats' }
+              example:
+                code: 200
+                msg: success
+                data:
+                  clientsOnline: 1
+                  clientsTotal: 1
+                  tunnelsTotal: 1
+                  activeConnections: 0
+                  totalTrafficIn: 0
+                  totalTrafficOut: 0
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/system/traffic:
+    get:
+      tags: [system]
+      summary: Server-wide traffic history.
+      parameters:
+        - name: range
+          in: query
+          schema: { type: string, default: "7d" }
+          description: "`7d` (default) or `24h`."
+      responses:
+        '200':
+          description: Traffic history (same shape as a tunnel's).
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/TunnelTrafficResp' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/system/tokens:
+    get:
+      tags: [system]
+      summary: Client tokens and their live connections (masked).
+      description: |
+        Tokens are identified by the first 16 chars of a hash id;
+        the full token never leaves the server on this endpoint.
+      responses:
+        '200':
+          description: Token metrics.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/TokenMetricsResp' }
+              example:
+                code: 200
+                msg: success
+                data:
+                  tokens:
+                    - token: ab12cd34ef56ab78
+                      activeConns: 1
+                      allowedTunnels: [web]
+                      allowedProtocols: [tcp]
+                      allowedRemotePorts: []
+                      allowedDomains: []
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/config/reload:
+    post:
+      tags: [config]
+      summary: Re-read the config file recorded at startup.
+      description: |
+        The request body is ignored — no caller-chosen path is ever
+        read. Returns the top-level config keys that changed. A bad
+        config fails the whole reload atomically (422); error messages
+        never echo a file path or a line of the file.
+      responses:
+        '200':
+          description: Config re-read.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ConfigReloadResp' }
+              example:
+                code: 200
+                msg: success
+                data: { changed: [dashboard] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+  /metrics:
+    get:
+      tags: [metrics]
+      summary: Prometheus metrics (text format).
+      description: Same authentication as `/api/`; unauthenticated scrapes get 401.
+      responses:
+        '200':
+          description: Prometheus text exposition format.
+          content:
+            text/plain:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/clients:
+    get:
+      tags: [clients]
+      summary: List connected clients (paginated).
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: Page of clients.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ClientsPage' }
+              example:
+                code: 200
+                msg: success
+                data:
+                  total: 1
+                  page: 1
+                  pageSize: 50
+                  items:
+                    - sessionId: sess-1
+                      user: alice
+                      hostname: laptop
+                      os: linux
+                      arch: x86_64
+                      clientIP: 1.2.3.4
+                      version: 0.2.0
+                      tunnelCount: 1
+                      activeConnections: 0
+                      connectedSecs: 3600
+                      status: online
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/clients/{session_id}:
+    get:
+      tags: [clients]
+      summary: One client.
+      parameters:
+        - $ref: '#/components/parameters/SessionIdParam'
+      responses:
+        '200':
+          description: The client.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ClientInfo' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [clients]
+      summary: Kick a client (same as `POST /clients/{session_id}/kick`).
+      description: |
+        The client exits without reconnecting. A repeated DELETE
+        returns 404.
+      parameters:
+        - $ref: '#/components/parameters/SessionIdParam'
+      responses:
+        '200':
+          description: Client kicked.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { nullable: true }
+              example: { code: 200, msg: success, data: null }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/clients/{session_id}/kick:
+    post:
+      tags: [clients]
+      summary: Kick a client.
+      parameters:
+        - $ref: '#/components/parameters/SessionIdParam'
+      responses:
+        '200':
+          description: Client kicked.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { nullable: true }
+              example: { code: 200, msg: success, data: null }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/tunnels:
+    get:
+      tags: [tunnels]
+      summary: List tunnels (paginated).
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+        - name: session_id
+          in: query
+          schema: { type: string }
+          description: Only tunnels of this client session.
+        - $ref: '#/components/parameters/QueryParam'
+      responses:
+        '200':
+          description: Page of tunnels.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/TunnelsPage' }
+              example:
+                code: 200
+                msg: success
+                data:
+                  total: 1
+                  page: 1
+                  pageSize: 50
+                  items:
+                    - name: web
+                      type: tcp
+                      remoteAddr: "0.0.0.0:8080"
+                      localAddr: "127.0.0.1:3000"
+                      sessionId: sess-1
+                      status: listening
+                      todayTrafficIn: 0
+                      todayTrafficOut: 0
+                      activeConnections: 0
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/tunnels/{name}:
+    get:
+      tags: [tunnels]
+      summary: One tunnel.
+      parameters:
+        - $ref: '#/components/parameters/TunnelNameParam'
+      responses:
+        '200':
+          description: The tunnel.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/TunnelInfo' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [tunnels]
+      summary: Disconnect a tunnel (canonical path; same as `DELETE /api/v1/proxies/{name}`).
+      description: |
+        Removes the tunnel from its client session; new visitors can
+        no longer connect. In-flight connections drain naturally.
+        A repeated DELETE returns 404.
+      parameters:
+        - $ref: '#/components/parameters/TunnelNameParam'
+      responses:
+        '200':
+          description: Tunnel disconnected.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { nullable: true }
+              example: { code: 200, msg: success, data: null }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/tunnels/{name}/traffic:
+    get:
+      tags: [tunnels]
+      summary: Traffic history of one tunnel.
+      parameters:
+        - $ref: '#/components/parameters/TunnelNameParam'
+        - name: range
+          in: query
+          schema: { type: string, default: "7d" }
+          description: "`7d` (default) or `24h`."
+      responses:
+        '200':
+          description: Traffic history.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/TunnelTrafficResp' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/tunnels/{name}/connections:
+    get:
+      tags: [tunnels]
+      summary: Live connections of one tunnel (paginated).
+      description: |
+        TCP/HTTP/HTTPS connections are listed while their join runs;
+        UDP visitors are listed while they are in the visitor table
+        (30 s idle window). Live byte counts are not reported — they
+        are only known when a connection closes.
+      parameters:
+        - $ref: '#/components/parameters/TunnelNameParam'
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+        - $ref: '#/components/parameters/QueryParam'
+      responses:
+        '200':
+          description: Page of live connections.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ConnectionsPage' }
+              example:
+                code: 200
+                msg: success
+                data:
+                  total: 1
+                  page: 1
+                  pageSize: 20
+                  items:
+                    - id: "1"
+                      remoteAddr: "1.2.3.4:54321"
+                      localAddr: "127.0.0.1:3000"
+                      connectedAt: "2026-11-28T10:00:00+00:00"
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/proxies:
+    get:
+      tags: [proxies]
+      summary: Alias of `GET /api/v1/tunnels`.
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+        - name: session_id
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/QueryParam'
+      responses:
+        '200':
+          description: Page of tunnels.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/TunnelsPage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/proxies/{name}:
+    delete:
+      tags: [proxies]
+      summary: Alias of `DELETE /api/v1/tunnels/{name}`.
+      parameters:
+        - $ref: '#/components/parameters/TunnelNameParam'
+      responses:
+        '200':
+          description: Tunnel disconnected.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { nullable: true }
+              example: { code: 200, msg: success, data: null }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/proxies/{name}/traffic:
+    get:
+      tags: [proxies]
+      summary: Alias of `GET /api/v1/tunnels/{name}/traffic`.
+      parameters:
+        - $ref: '#/components/parameters/TunnelNameParam'
+        - name: range
+          in: query
+          schema: { type: string, default: "7d" }
+      responses:
+        '200':
+          description: Traffic history.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/TunnelTrafficResp' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/proxies/{name}/connections:
+    get:
+      tags: [proxies]
+      summary: Alias of `GET /api/v1/tunnels/{name}/connections`.
+      parameters:
+        - $ref: '#/components/parameters/TunnelNameParam'
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+        - $ref: '#/components/parameters/QueryParam'
+      responses:
+        '200':
+          description: Page of live connections.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ConnectionsPage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
