@@ -99,6 +99,12 @@ jobs:
           cargo build -p orbien-server -p orbien-client --bins --locked
           python3 scripts/check-configs.py --bin-dir target/debug
 
+      - name: OpenAPI spec matches dashboard routes (#3)
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m pip install -q pyyaml jsonschema
+          python3 scripts/check-openapi.py
+
       - name: cargo test
         run: cargo test --workspace --locked
 

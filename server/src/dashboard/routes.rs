@@ -1,10 +1,11 @@
+use super::audit::{self, AuditActor};
 use super::auth_routes;
 use super::model::{
-    ApiResponse, ClientInfo, ConfigReloadResp, Page, SystemConfig, SystemInfo, SystemStats,
-    SystemStatus, TunnelInfo, TunnelTrafficPoint, TunnelTrafficResp,
+    ApiResponse, ClientInfo, ConfigReloadResp, ConnectionInfo, Page, SystemConfig, SystemInfo,
+    SystemStats, SystemStatus, TunnelInfo, TunnelTrafficPoint, TunnelTrafficResp,
 };
 use super::DashState;
-use crate::metrics::{TrafficWindow, TunnelTrafficHistory};
+use crate::metrics::{ConnRecord, TrafficWindow, TunnelTrafficHistory};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, Request, StatusCode};
@@ -62,11 +63,19 @@ pub fn router(state: Arc<DashState>) -> Router {
         .route("/api/v1/clients/{session_id}", get(get_client).delete(delete_client))
         .route("/api/v1/clients/{session_id}/kick", post(kick_client))
         .route("/api/v1/tunnels", get(list_tunnels))
-        .route("/api/v1/tunnels/{name}", get(get_tunnel))
+        .route("/api/v1/tunnels/{name}", get(get_tunnel).delete(kick_proxy))
         .route("/api/v1/tunnels/{name}/traffic", get(tunnel_traffic))
+        .route(
+            "/api/v1/tunnels/{name}/connections",
+            get(tunnel_connections),
+        )
         .route("/api/v1/proxies", get(list_tunnels))
         .route("/api/v1/proxies/{name}", delete(kick_proxy))
         .route("/api/v1/proxies/{name}/traffic", get(tunnel_traffic))
+        .route(
+            "/api/v1/proxies/{name}/connections",
+            get(tunnel_connections),
+        )
         // #3: unknown API paths answer JSON 404, never the SPA fallback.
         // Registered before `/{*path}`; axum prefers the more specific
         // `/api/` prefix, so real API routes still win.
@@ -262,8 +271,18 @@ async fn system_health(State(state): State<Arc<DashState>>) -> Json<ApiResponse<
 /// the detail only in the server log.
 async fn config_reload(
     State(state): State<Arc<DashState>>,
+    req: Request<Body>,
 ) -> (StatusCode, Json<ApiResponse<ConfigReloadResp>>) {
     let Some(path) = state.cfg.config_file.clone() else {
+        // #3, slice 3: the no-config-file rejection is a reload outcome
+        // too — audit it like the reload failure below.
+        audit::event(
+            "config.reload",
+            &AuditActor::from_request(&req),
+            "config",
+            "failure",
+            audit::peer_of(&req),
+        );
         return err_resp(
             400,
             "no config file path recorded at startup; reload is unavailable",
@@ -274,6 +293,13 @@ async fn config_reload(
     match state.svc.reload_config_file(&path).await {
         Ok(changed) => {
             tracing::info!(path = %path, ?changed, "config reloaded via dashboard");
+            audit::event(
+                "config.reload",
+                &AuditActor::from_request(&req),
+                "config",
+                "success",
+                audit::peer_of(&req),
+            );
             (
                 StatusCode::OK,
                 Json(ApiResponse::ok(ConfigReloadResp { changed })),
@@ -281,6 +307,13 @@ async fn config_reload(
         }
         Err(e) => {
             tracing::warn!(error = %e, "config reload failed");
+            audit::event(
+                "config.reload",
+                &AuditActor::from_request(&req),
+                "config",
+                "failure",
+                audit::peer_of(&req),
+            );
             err_resp(422, reload_error_msg(&e), ConfigReloadResp { changed: vec![] })
         }
     }
@@ -464,20 +497,38 @@ async fn get_client(
 async fn kick_client(
     State(state): State<Arc<DashState>>,
     Path(session_id): Path<String>,
+    req: Request<Body>,
 ) -> (StatusCode, Json<ApiResponse<()>>) {
+    let actor = AuditActor::from_request(&req);
+    let peer = audit::peer_of(&req);
     match state.svc.kick_client(&session_id).await {
-        Ok(()) => (StatusCode::OK, Json(ApiResponse::ok(()))),
-        Err(e) => err_resp(404, e.to_string(), ()),
+        Ok(()) => {
+            audit::event("client.kick", &actor, &session_id, "success", peer);
+            (StatusCode::OK, Json(ApiResponse::ok(())))
+        }
+        Err(e) => {
+            audit::event("client.kick", &actor, &session_id, "failure", peer);
+            err_resp(404, e.to_string(), ())
+        }
     }
 }
 
 async fn delete_client(
     State(state): State<Arc<DashState>>,
     Path(session_id): Path<String>,
+    req: Request<Body>,
 ) -> (StatusCode, Json<ApiResponse<()>>) {
+    let actor = AuditActor::from_request(&req);
+    let peer = audit::peer_of(&req);
     match state.svc.kick_client(&session_id).await {
-        Ok(()) => (StatusCode::OK, Json(ApiResponse::ok(()))),
-        Err(e) => err_resp(404, e.to_string(), ()),
+        Ok(()) => {
+            audit::event("client.kick", &actor, &session_id, "success", peer);
+            (StatusCode::OK, Json(ApiResponse::ok(())))
+        }
+        Err(e) => {
+            audit::event("client.kick", &actor, &session_id, "failure", peer);
+            err_resp(404, e.to_string(), ())
+        }
     }
 }
 
@@ -527,13 +578,68 @@ async fn get_tunnel(
     }
 }
 
+/// #3, slice 3: live connections of one tunnel, from the registry fed by
+/// `track_connection` (TCP/HTTP/HTTPS) and the UDP visitor hooks (#14).
+/// Unknown tunnels 404 like `get_tunnel`; `q` filters on the visitor
+/// address (what the TunnelDetail search box sends). Live byte counts
+/// are not reported — they are only known when a connection closes —
+/// so the UI's optional `trafficIn`/`trafficOut` are omitted.
+async fn tunnel_connections(
+    State(state): State<Arc<DashState>>,
+    Path(name): Path<String>,
+    Query(q): Query<TunnelListQuery>,
+) -> Result<Json<ApiResponse<Page<ConnectionInfo>>>, (StatusCode, Json<ApiResponse<()>>)> {
+    let page = q.page.max(1);
+    let page_size = q.page_size.clamp(1, 200);
+    let snap = state.svc.dashboard_snapshot().await;
+    let Some(tunnel) = snap.tunnels.into_iter().find(|p| p.name == name) else {
+        return Err(err_resp(404, format!("tunnel not found: {name}"), ()));
+    };
+    let needle = q.q.trim().to_ascii_lowercase();
+    let local_addr = (!tunnel.local_addr.is_empty()).then(|| tunnel.local_addr.clone());
+    let filtered: Vec<ConnectionInfo> = state
+        .svc
+        .metrics()
+        .connections_snapshot(&name)
+        .into_iter()
+        .filter(|c| {
+            needle.is_empty()
+                || c.remote_addr.to_string().to_ascii_lowercase().contains(&needle)
+        })
+        .map(|c: ConnRecord| ConnectionInfo {
+            id: c.id.to_string(),
+            remote_addr: c.remote_addr.to_string(),
+            local_addr: local_addr.clone(),
+            connected_at: chrono::DateTime::from_timestamp(c.connected_at_unix, 0)
+                .map(|dt| dt.with_timezone(&chrono::Utc).to_rfc3339()),
+        })
+        .collect();
+    let total = filtered.len();
+    let start = (page - 1).saturating_mul(page_size);
+    Ok(Json(ApiResponse::ok(Page {
+        total,
+        page,
+        page_size,
+        items: filtered.into_iter().skip(start).take(page_size).collect(),
+    })))
+}
+
 async fn kick_proxy(
     State(state): State<Arc<DashState>>,
     Path(name): Path<String>,
+    req: Request<Body>,
 ) -> (StatusCode, Json<ApiResponse<()>>) {
+    let actor = AuditActor::from_request(&req);
+    let peer = audit::peer_of(&req);
     match state.svc.kick_proxy(&name).await {
-        Ok(()) => (StatusCode::OK, Json(ApiResponse::ok(()))),
-        Err(e) => err_resp(404, e.to_string(), ()),
+        Ok(()) => {
+            audit::event("tunnel.disconnect", &actor, &name, "success", peer);
+            (StatusCode::OK, Json(ApiResponse::ok(())))
+        }
+        Err(e) => {
+            audit::event("tunnel.disconnect", &actor, &name, "failure", peer);
+            err_resp(404, e.to_string(), ())
+        }
     }
 }
 

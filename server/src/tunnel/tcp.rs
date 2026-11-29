@@ -175,6 +175,7 @@ async fn handle_ingress(
         &control.metrics,
         tunnel_name,
         "tcp",
+        Some(ingress.source),
         ingress.stream,
         data,
         idle_timeout,

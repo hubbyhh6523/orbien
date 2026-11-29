@@ -74,6 +74,22 @@ pub struct TokenConnSnapshot {
     pub active_conns: usize,
 }
 
+/// One live visitor connection through a tunnel (#3, slice 3).
+/// `trafficIn`/`trafficOut` are deliberately absent: byte counts are
+/// only known when the join finishes, so a live entry cannot report
+/// them; the dashboard UI treats the fields as optional.
+#[derive(Debug, Clone)]
+pub struct ConnRecord {
+    pub id: u64,
+    pub remote_addr: std::net::SocketAddr,
+    /// Unix seconds when the connection was established.
+    pub connected_at_unix: i64,
+}
+
+/// #3, slice 3: at most this many live entries are listed per tunnel.
+/// A connection past the cap still works — it is just not listed.
+pub(crate) const MAX_LIVE_CONNECTIONS_PER_TUNNEL: usize = 1024;
+
 struct TunnelStats {
     tunnel_type: String,
     user: String,
@@ -116,6 +132,9 @@ struct State {
     tunnel_type_counts: HashMap<String, Counter>,
     tunnels: HashMap<String, TunnelStats>,
     limit_rejections: HashMap<&'static str, u64>,
+    /// Live connections per tunnel (#3, slice 3), keyed by registry id.
+    connections: HashMap<String, HashMap<u64, ConnRecord>>,
+    next_conn_id: u64,
 }
 
 pub struct MemMetrics {
@@ -137,8 +156,63 @@ impl MemMetrics {
                 tunnel_type_counts: HashMap::new(),
                 tunnels: HashMap::new(),
                 limit_rejections: HashMap::new(),
+                connections: HashMap::new(),
+                next_conn_id: 1,
             }),
         })
+    }
+
+    /// #3, slice 3: register one live connection for the dashboard's
+    /// connections endpoint. Returns `None` when the per-tunnel cap is
+    /// reached — the connection itself is unaffected, it is just not
+    /// listed. The id is unique per metrics instance.
+    pub fn register_connection(
+        &self,
+        tunnel: &str,
+        remote_addr: std::net::SocketAddr,
+    ) -> Option<u64> {
+        let mut g = self.state.lock().expect("metrics lock");
+        if g.connections
+            .get(tunnel)
+            .map(|e| e.len())
+            .unwrap_or(0)
+            >= MAX_LIVE_CONNECTIONS_PER_TUNNEL
+        {
+            return None;
+        }
+        let id = g.next_conn_id;
+        g.next_conn_id = g.next_conn_id.wrapping_add(1).max(1);
+        let entries = g.connections.entry(tunnel.to_string()).or_default();
+        entries.insert(
+            id,
+            ConnRecord {
+                id,
+                remote_addr,
+                connected_at_unix: chrono::Local::now().timestamp(),
+            },
+        );
+        Some(id)
+    }
+
+    /// Remove one live connection entry; a no-op when it was never
+    /// registered (cap reached) or was already cleared with its tunnel.
+    pub fn unregister_connection(&self, tunnel: &str, id: u64) {
+        let mut g = self.state.lock().expect("metrics lock");
+        if let Some(entries) = g.connections.get_mut(tunnel) {
+            entries.remove(&id);
+        }
+    }
+
+    /// Live connections of one tunnel, oldest first.
+    pub fn connections_snapshot(&self, tunnel: &str) -> Vec<ConnRecord> {
+        let g = self.state.lock().expect("metrics lock");
+        let mut out: Vec<ConnRecord> = g
+            .connections
+            .get(tunnel)
+            .map(|entries| entries.values().cloned().collect())
+            .unwrap_or_default();
+        out.sort_by_key(|c| (c.connected_at_unix, c.id));
+        out
     }
 
     /// Count one rejection by a #13/#14/#15 limit. `reason` must be one of the
@@ -261,18 +335,26 @@ impl MemMetrics {
         items
     }
 
+    /// Count one connection and, when `remote` is `Some`, list it in the
+    /// live-connections registry (#3, slice 3). Pass `None` for
+    /// connections with no visitor address (the UDP data-conn loop,
+    /// whose visitors are registered separately through the
+    /// `UdpForwardHooks`).
     pub fn track_connection(
         self: &Arc<Self>,
         name: impl Into<String>,
         tunnel_type: impl Into<String>,
+        remote: Option<std::net::SocketAddr>,
     ) -> ConnGuard {
         let name = name.into();
         let tunnel_type = tunnel_type.into();
         self.open_connection(&name, &tunnel_type);
+        let conn_id = remote.and_then(|addr| self.register_connection(&name, addr));
         ConnGuard {
             metrics: Arc::clone(self),
             name,
             tunnel_type,
+            conn_id,
         }
     }
 }
@@ -281,10 +363,14 @@ pub struct ConnGuard {
     metrics: Arc<MemMetrics>,
     name: String,
     tunnel_type: String,
+    conn_id: Option<u64>,
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
+        if let Some(id) = self.conn_id {
+            self.metrics.unregister_connection(&self.name, id);
+        }
         self.metrics.close_connection(&self.name, &self.tunnel_type);
     }
 }
@@ -345,6 +431,9 @@ impl ServerMetrics for MemMetrics {
         if let Some(entry) = g.tunnels.get_mut(name) {
             entry.last_close_unix = Some(Local::now().timestamp());
         }
+        // #3, slice 3: a closed tunnel has no live connections; drop any
+        // registry entries whose guards never ran (e.g. UDP visitors).
+        g.connections.remove(name);
     }
 
     fn open_connection(&self, name: &str, _tunnel_type: &str) {

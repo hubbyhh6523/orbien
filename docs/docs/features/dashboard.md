@@ -75,13 +75,23 @@ Monitor 页会展示每个 token 的活跃控制连接数，以及 `allowed_tunn
 ## 踢出客户端
 
 `DELETE /api/v1/clients/:id`（或 `POST /api/v1/clients/:id/kick`）断开
-客户端的控制连接，`DELETE /api/v1/proxies/:name` 断开一条隧道：
+客户端的控制连接，`DELETE /api/v1/proxies/:name` 断开一条隧道。
+`DELETE /api/v1/tunnels/:name` 是同一操作的规范路径，与 proxies
+路径完全等价（同一 handler）：
 
 - 被踢的客户端**直接退出，不会自动重连**，需要手动重新启动；正常断线
   （非踢出）才会按退避策略重连。
 - 重复删除同一个客户端或隧道返回 404（`client not online` /
   `proxy not found`）。
 - 踢出与客户端断线竞态时，若客户端已不在先，同样返回 404。
+
+隧道详情页的在线连接列表来自
+`GET /api/v1/tunnels/:name/connections`（`GET /api/v1/proxies/:name/connections`
+等价）：返回当前在线的访客连接，每条含连接 id、访客地址
+`remoteAddr`、本端地址 `localAddr` 与建立时间 `connectedAt`；
+支持 `page` / `pageSize`（1..200）与按访客地址过滤的 `q`。
+在线字节数不显示——流量只在连接关闭时才知道。UDP 隧道的访客在
+30 秒无报文后从列表消失（与 #14 的访客会话超时一致）。
 
 ## 安全说明
 
@@ -150,6 +160,35 @@ curl -H "Authorization: Bearer <key>" http://127.0.0.1:8020/metrics
 - 未知的 key 返回 401，并计入按地址的鉴权失败限流；每个 key 的写操作
   另有 60 次/分钟的限流，超过返回 429。
 - API key 只走配置文件管理：没有新建/吊销接口，也没有对应的 UI 页面。
+
+## 审计日志
+
+登录、踢出、断开隧道与配置重载会写结构化审计事件（#3，切片 3），
+只写日志、不落盘也不提供查询接口：
+
+```text
+INFO orbien_audit: audit login.failure actor=admin target=admin outcome=failure audit_event="login.failure" actor_kind="password" actor=admin audit_target="admin" outcome="failure" peer="203.0.113.7"
+```
+
+- 事件：`login.success` / `login.failure`（密码与 WebAuthn 登录）、
+  `client.kick`（踢出客户端，含 `DELETE /clients/:id`）、
+  `tunnel.disconnect`（`DELETE /tunnels/:name` 与
+  `DELETE /proxies/:name`）、`config.reload`（成功与失败）。
+  自然断线（客户端掉线、隧道关闭）没有操作者，不记审计。
+- 每个事件含操作者 `actor`（会话/Basic 用户名或 16 位 API key id，
+  未鉴权时为 `anonymous`）、操作对象 `audit_target` 与来源 IP
+  `peer`；绝不含密码、API key 或 token。
+- 只看审计事件：`RUST_LOG=orbien_audit=info`。
+
+## OpenAPI 契约
+
+Dashboard API 的契约是仓库根目录的 `doc/openapi.yaml`：覆盖
+`/api/v1/` 全部路由（加 `/healthz` 与 `/metrics`），描述
+`{ code, msg, data }` 信封与分页形状，主要响应附示例。
+CI（`scripts/check-openapi.py`）在每次提交时校验：路由与契约
+双向一致、每个 200 响应有 schema、示例通过 schema 校验；
+改路由不改契约会让 CI 变红。契约是手写文档而非生成代码——
+新增路由时请同步更新 `doc/openapi.yaml`。
 
 ## Prometheus 监控
 

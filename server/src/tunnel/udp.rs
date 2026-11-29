@@ -8,7 +8,8 @@ use orbien_core::udp::{
     forward_user_conn, UdpDropReason, UdpForwardHooks, UdpForwardLimits, CHANNEL_CAP,
     SERVER_DATA_READ_DEADLINE,
 };
-use std::net::IpAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,10 +81,39 @@ impl UdpTunnel {
         let name_d = name.clone();
         let on_delivered: Arc<dyn Fn(u64) + Send + Sync> =
             Arc::new(move |n| metrics_d.add_traffic_out(&name_d, "udp", n));
+        // #3, slice 3: live UDP visitors are listed in the dashboard's
+        // connections endpoint. The registry is id-keyed (several TCP
+        // connections can share one peer address), so this map remembers
+        // which registry id belongs to each visitor address.
+        let visitor_ids: Arc<std::sync::Mutex<HashMap<SocketAddr, u64>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let metrics_s = Arc::clone(&control.metrics);
+        let name_s = name.clone();
+        let ids_s = Arc::clone(&visitor_ids);
+        let on_visitor_seen: Arc<dyn Fn(SocketAddr) + Send + Sync> =
+            Arc::new(move |addr| {
+                if let Some(id) = metrics_s.register_connection(&name_s, addr) {
+                    ids_s
+                        .lock()
+                        .expect("visitor ids lock")
+                        .insert(addr, id);
+                }
+            });
+        let metrics_g = Arc::clone(&control.metrics);
+        let name_g = name.clone();
+        let ids_g = Arc::clone(&visitor_ids);
+        let on_visitor_gone: Arc<dyn Fn(SocketAddr) + Send + Sync> =
+            Arc::new(move |addr| {
+                if let Some(id) = ids_g.lock().expect("visitor ids lock").remove(&addr) {
+                    metrics_g.unregister_connection(&name_g, id);
+                }
+            });
         let hooks = Arc::new(UdpForwardHooks {
             is_denied,
             on_drop,
             on_delivered,
+            on_visitor_seen,
+            on_visitor_gone,
         });
 
         let (send_tx, send_rx) = mpsc::channel::<UdpPacket>(CHANNEL_CAP);
@@ -212,7 +242,7 @@ async fn data_conn_loop(
             "udp data conn established"
         );
         let metrics = Arc::clone(&control.metrics);
-        let _guard = metrics.track_connection(&tunnel_name, "udp");
+        let _guard = metrics.track_connection(&tunnel_name, "udp", None);
 
         let (fail_tx, mut fail_rx) = mpsc::channel::<()>(1);
         let read_tx_r = read_tx.clone();

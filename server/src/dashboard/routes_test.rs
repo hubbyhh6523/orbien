@@ -1016,4 +1016,278 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     }
+
+    // ── #3, slice 3: DELETE /api/v1/tunnels/:name ─────────────────────────────
+
+    #[tokio::test]
+    async fn delete_tunnel_unknown_returns_404() {
+        let state = make_state();
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/tunnels/no-such-tunnel")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json) = call(state, req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json["code"], 404);
+    }
+
+    #[tokio::test]
+    async fn delete_tunnel_matches_delete_proxy() {
+        // The tunnels route reuses the proxies handler, so both paths
+        // must answer identically for the same name.
+        let state = make_state();
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/tunnels/no-such-tunnel")
+            .body(Body::empty())
+            .unwrap();
+        let (t_status, t_json) = call(state.clone(), req).await;
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/proxies/no-such-tunnel")
+            .body(Body::empty())
+            .unwrap();
+        let (p_status, p_json) = call(state, req).await;
+        assert_eq!(t_status, p_status);
+        assert_eq!(t_json, p_json);
+    }
+
+    // ── #3, slice 3: GET /api/v1/tunnels/:name/connections ───────────────────
+
+    #[tokio::test]
+    async fn tunnel_connections_unknown_tunnel_returns_404() {
+        let state = make_state();
+        for uri in [
+            "/api/v1/tunnels/no-such-tunnel/connections",
+            "/api/v1/proxies/no-such-tunnel/connections",
+        ] {
+            let req = Request::get(uri).body(Body::empty()).unwrap();
+            let (status, json) = call(state.clone(), req).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "GET {uri}");
+            assert_eq!(json["code"], 404, "GET {uri}");
+        }
+    }
+
+    // ── #3, slice 3: audit log ────────────────────────────────────────────────
+
+    /// Writer that appends fmt output to a shared buffer, so tests can
+    /// assert on the audit events a request emits.
+    #[derive(Clone)]
+    struct CaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Run `f` with a tracing subscriber that captures the emitted log
+    /// lines into a String. Runs on a current-thread runtime: the
+    /// dispatcher is thread-local, so a multi-thread runtime could move
+    /// the task to a thread without the capture subscriber.
+    async fn capture_audit<F, Fut>(f: F) -> String
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(CaptureWriter(buf.clone()))
+            .with_ansi(false)
+            .finish();
+        let dispatch = tracing::dispatcher::Dispatch::new(subscriber);
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        // Prime the `audit::event` callsite under this dispatcher:
+        // tracing caches callsite interest on first evaluation, and an
+        // audit callsite first hit by another test — with no dispatcher
+        // installed — is cached as uninterested, so this subscriber
+        // would silently miss its events. The priming event is discarded
+        // before the test body runs.
+        crate::dashboard::audit::event(
+            "probe",
+            &crate::dashboard::audit::AuditActor::login("password", "probe"),
+            "probe",
+            "success",
+            None,
+        );
+        buf.lock().unwrap().clear();
+        f().await;
+        drop(_guard);
+        let bytes = buf.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    async fn login(state: Arc<DashState>, body: &str) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/login")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        call(state, req).await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn audit_login_failure_records_event_without_secret() {
+        let state = authed_state();
+        let out = capture_audit(|| async {
+            let (status, _) = login(
+                state,
+                r#"{"username":"admin","password":"wrong-password"}"#,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        })
+        .await;
+        assert!(out.contains("orbien_audit"), "expected an audit line, got: {out}");
+        assert!(out.contains("login.failure"), "got: {out}");
+        assert!(out.contains("admin"), "got: {out}");
+        assert!(out.contains("127.0.0.1"), "got: {out}");
+        assert!(
+            !out.contains("wrong-password"),
+            "audit must never log the password, got: {out}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn audit_login_success_records_event() {
+        let state = authed_state();
+        let out = capture_audit(|| async {
+            let (status, _) = login(state, r#"{"username":"admin","password":"secret"}"#).await;
+            assert_eq!(status, StatusCode::OK);
+        })
+        .await;
+        assert!(out.contains("login.success"), "got: {out}");
+        assert!(out.contains("admin"), "got: {out}");
+        assert!(!out.contains("secret"), "audit must never log the password, got: {out}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn audit_kick_client_failure_records_event() {
+        let state = make_state();
+        let out = capture_audit(|| async {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/clients/ghost/kick")
+                .body(Body::empty())
+                .unwrap();
+            let (status, _) = call(state, req).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        })
+        .await;
+        assert!(out.contains("client.kick"), "got: {out}");
+        assert!(out.contains("failure"), "got: {out}");
+        assert!(out.contains("ghost"), "got: {out}");
+        assert!(out.contains("anonymous"), "disable_auth has no actor, got: {out}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn audit_delete_tunnel_failure_records_event() {
+        let state = make_state();
+        let out = capture_audit(|| async {
+            let req = Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/tunnels/ghost")
+                .body(Body::empty())
+                .unwrap();
+            let (status, _) = call(state, req).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        })
+        .await;
+        assert!(out.contains("tunnel.disconnect"), "got: {out}");
+        assert!(out.contains("failure"), "got: {out}");
+        assert!(out.contains("ghost"), "got: {out}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn audit_config_reload_failure_records_event() {
+        let state = make_state();
+        let out = capture_audit(|| async {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/config/reload")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let (status, _) = call(state, req).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        })
+        .await;
+        assert!(out.contains("config.reload"), "got: {out}");
+        assert!(out.contains("failure"), "got: {out}");
+        assert!(out.contains("config"), "got: {out}");
+        // The handler audits as anonymous under disable_auth; the
+        // priming event (cleared before the body runs) must not
+        // satisfy this.
+        assert!(out.contains("anonymous"), "got: {out}");
+    }
+
+    /// Temp config file, deleted on drop (same shape as
+    /// config_reload_test.rs; kept local so this test stays standalone).
+    struct AuditConfigFile(std::path::PathBuf);
+
+    impl AuditConfigFile {
+        fn new(text: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "orbien-audit-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("config.toml");
+            std::fs::write(&path, text).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for AuditConfigFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn audit_config_reload_success_records_event() {
+        let file = AuditConfigFile::new("");
+        let cfg = ServerConfig::load(&file.0).unwrap();
+        let mut dash_cfg = DashboardConfig {
+            disable_auth: true,
+            ..Default::default()
+        };
+        dash_cfg.config_file = Some(file.0.to_str().unwrap().to_owned());
+        let state = Arc::new(DashState {
+            svc: Arc::new(Service::new(cfg).unwrap()),
+            cfg: dash_cfg,
+            auth: Some(Arc::new(AuthState::session_only())),
+            trusted_proxies: vec![],
+        });
+        let out = capture_audit(|| async {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/config/reload")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let (status, _) = call(state, req).await;
+            assert_eq!(status, StatusCode::OK);
+        })
+        .await;
+        assert!(out.contains("config.reload"), "got: {out}");
+        assert!(out.contains("success"), "got: {out}");
+    }
+
 }

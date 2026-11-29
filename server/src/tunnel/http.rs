@@ -253,7 +253,7 @@ async fn handle_http_ingress(
         .await?;
 
     let data = maybe_limit(data, route.limiter.clone());
-    let _guard = control.metrics.track_connection(&route.tunnel_name, "http");
+    let _guard = control.metrics.track_connection(&route.tunnel_name, "http", Some(ingress.source));
 
     let stats = match forward_one(
         ingress.stream,

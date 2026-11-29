@@ -14,7 +14,9 @@ use crate::control::Control;
 use orbien_core::transport::boxed_stream;
 use orbien_core::udp::{forward_user_conn, UdpDropReason, UdpForwardHooks, UdpForwardLimits};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
+#[cfg(windows)]
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -330,6 +332,9 @@ fn test_hooks(
         on_delivered: Arc::new(move |_| {
             c2.delivered_packets.fetch_add(1, Ordering::SeqCst);
         }),
+        // #3, slice 3: no registry in these tests.
+        on_visitor_seen: Arc::new(|_| {}),
+        on_visitor_gone: Arc::new(|_| {}),
     })
 }
 

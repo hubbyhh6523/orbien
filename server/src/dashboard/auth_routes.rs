@@ -1,6 +1,7 @@
 //! `/api/v1/auth/*` route handlers.
 
 use super::{
+    audit::{self, AuditActor},
     auth::{
         clear_wa_state_cookie, client_key, cookie_secure, credentials_match, session_cookie,
         wa_state_cookie, AuthState,
@@ -119,6 +120,15 @@ pub async fn login(
         if let Some(auth) = &state.auth {
             auth.record_login_failure(&key);
         }
+        // #3, slice 3: audit the attempt. The actor is the submitted
+        // username; the password never appears in any audit field.
+        audit::event(
+            "login.failure",
+            &AuditActor::login("password", &body.username),
+            &body.username,
+            "failure",
+            Some(peer.ip()),
+        );
         return err(StatusCode::UNAUTHORIZED, "invalid credentials");
     }
     if let Some(auth) = &state.auth {
@@ -131,6 +141,13 @@ pub async fn login(
         Err(e) => return *e,
     };
     let token = auth.create_session(&body.username);
+    audit::event(
+        "login.success",
+        &AuditActor::login("password", &body.username),
+        &body.username,
+        "success",
+        Some(peer.ip()),
+    );
     let cookie = session_cookie(&token, false, cookie_is_secure(&state, &headers));
     res.headers_mut().insert(header::SET_COOKIE, cookie);
     res
@@ -353,6 +370,7 @@ pub async fn webauthn_login_begin(
 pub async fn webauthn_login_finish(
     State(state): State<Arc<DashState>>,
     req_headers: axum::http::HeaderMap,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     Json(credential): Json<PublicKeyCredential>,
 ) -> Response {
     let auth = match get_auth(&state) {
@@ -378,11 +396,28 @@ pub async fn webauthn_login_finish(
         Ok(auth_result) => {
             // #3: no `admin` fallback — if the credential no longer maps to
             // a user (deleted between begin and finish), fail the login.
+            // #3, slice 3: a credential that maps to no user is a failed
+            // login, audited as such (actor "unknown" — no username exists
+            // to attribute it to).
             let Some(username) = auth.apply_auth_result(&auth_result) else {
+                audit::event(
+                    "login.failure",
+                    &AuditActor::login("webauthn", "unknown"),
+                    "unknown",
+                    "failure",
+                    Some(peer.ip()),
+                );
                 return err(StatusCode::UNAUTHORIZED, "authentication failed");
             };
 
             let token = auth.create_session(&username);
+            audit::event(
+                "login.success",
+                &AuditActor::login("webauthn", &username),
+                &username,
+                "success",
+                Some(peer.ip()),
+            );
             let secure = cookie_is_secure(&state, &req_headers);
             let cookie = session_cookie(&token, false, secure);
             let clear_wa = clear_wa_state_cookie(secure);
@@ -394,6 +429,13 @@ pub async fn webauthn_login_finish(
         }
         Err(e) => {
             tracing::warn!("webauthn login finish error: {e}");
+            audit::event(
+                "login.failure",
+                &AuditActor::login("webauthn", "unknown"),
+                "unknown",
+                "failure",
+                Some(peer.ip()),
+            );
             err(StatusCode::UNAUTHORIZED, "authentication failed")
         }
     }
