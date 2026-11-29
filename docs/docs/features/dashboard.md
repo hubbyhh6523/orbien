@@ -161,6 +161,35 @@ curl -H "Authorization: Bearer <key>" http://127.0.0.1:8020/metrics
   另有 60 次/分钟的限流，超过返回 429。
 - API key 只走配置文件管理：没有新建/吊销接口，也没有对应的 UI 页面。
 
+## 配置重载
+
+改完配置文件后调 `POST /api/v1/config/reload`（需要 `read-write` key
+或会话登录），服务端重读启动时记录的配置文件（请求体会被忽略，
+`configPath` 写了也没用）。整个文件先解析校验，任何错误都会让本次
+reload 整体失败、正在运行的配置保持不变；错误信息不回显路径或文件
+行。
+
+响应里的 `data` 有三个列表：
+
+- `applied`：无需重启即已生效的改动——token 策略（新注册立即按新
+  策略鉴权，已在跑的隧道不受影响）、`denySrcCidrs` / PROXY Protocol
+  设置、API key。
+- `requiresRestart`：需要重启进程才生效的改动——`listen`、端口、
+  `rootDomain`、网关设置、共享登录 token，以及其他所有改动（`limits`、
+  `transport`、`dashboard` 等）。
+- `changed`：上面两者的并集，保留作兼容（deprecated）。
+
+注意：共享登录 token 的改动只报告在 `requiresRestart` 里——登录时
+读的是启动时的配置，改了 token 不重启，新登录仍用旧 token。两次连
+续 reload 的差异按上一次成功应用的配置算，不会重复报告更早的改动。
+每次 reload（成功或失败）都会记一条 `config.reload` 审计事件，带上
+改动的键名（只有键名，没有值）。
+
+配置文件里有密钥（登录 token、token 策略、dashboard 密码），服务端
+与客户端都在启动与每次 reload 时检查权限：文件组/其他用户可读时
+（非 0600）会在启动日志里警告。请把配置文件设为 0600、不要提交到
+仓库。
+
 ## 审计日志
 
 登录、踢出、断开隧道与配置重载会写结构化审计事件（#3，切片 3），

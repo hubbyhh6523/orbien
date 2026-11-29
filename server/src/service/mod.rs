@@ -46,8 +46,25 @@ pub(crate) struct OfflineClientRecord {
 const MAX_OFFLINE_CLIENTS: usize = 1000;
 const OFFLINE_TTL: Duration = Duration::from_secs(24 * 3600);
 
+/// #2: the outcome of a config reload. `changed` is the union of the
+/// other two lists, kept for compatibility (deprecated — prefer
+/// `applied` / `requires_restart`). `applied` took effect without a
+/// restart; `requires_restart` did not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReloadReport {
+    pub changed: Vec<String>,
+    pub applied: Vec<String>,
+    pub requires_restart: Vec<String>,
+}
+
 pub struct Service {
     cfg: ServerConfig,
+    /// #2: the config the last successful reload was diffed against.
+    /// `cfg` is the startup snapshot and is never updated — it is read
+    /// live at runtime for limits, `root_domain`, `proxy_addr` and the
+    /// login token, so swapping it would silently apply more than the
+    /// access policy. Only this baseline moves, on each successful reload.
+    last_applied: RwLock<ServerConfig>,
     access: Arc<RwLock<Arc<AccessPolicy>>>,
     /// #3, slice 2: live dashboard API-key store (hash-only), swapped by
     /// config reload like the access policy — `cfg.dashboard.api_keys` is
@@ -119,7 +136,8 @@ impl Service {
             "pre-login limits"
         );
         Ok(Self {
-            cfg,
+            cfg: cfg.clone(),
+            last_applied: RwLock::new(cfg),
             access,
             api_keys,
             controls: Arc::new(Mutex::new(HashMap::new())),
@@ -283,43 +301,128 @@ impl Service {
         Self::prepare_config(cfg).map(|_| ())
     }
 
-    pub async fn reload_config_file(&self, path: impl AsRef<std::path::Path>) -> Result<Vec<String>> {
+    pub async fn reload_config_file(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<ReloadReport> {
         // Load/expand/resolve/complete/validate the entire candidate first.
-        let cfg = ServerConfig::load(path)?;
+        let cfg = ServerConfig::load(path.as_ref())?;
+        // #2: the file holds secrets — warn on every reload, not just at
+        // startup, when it is readable by anyone but its owner.
+        if let Some(w) = orbien_core::config::config_file_permission_warning(path.as_ref()) {
+            orbien_core::config::print_config_warnings(&[w]);
+        }
         self.reload_access_policy(&cfg).await
     }
 
-    pub async fn reload_access_policy(
-        &self,
-        new_cfg: &ServerConfig,
-    ) -> Result<Vec<String>> {
+    pub async fn reload_access_policy(&self, new_cfg: &ServerConfig) -> Result<ReloadReport> {
         let (new_policy, _) = Self::prepare_config(new_cfg)?;
         orbien_core::config::print_config_warnings(&new_cfg.risk_warnings());
 
+        let old = self.last_applied.read().await;
         let mut changed: Vec<String> = Vec::new();
-        let old = &self.cfg;
-
+        let mut applied: Vec<String> = Vec::new();
+        let mut requires_restart: Vec<String> = Vec::new();
+        // #2: one bucket per top-level key, in a fixed order so the
+        // response is stable. `applied` is only what the live swap
+        // actually changes; everything else needs a restart to take
+        // effect and must not be claimed as applied.
         if old.listen != new_cfg.listen {
             changed.push("listen".into());
+            requires_restart.push("listen".into());
         }
-        if old.auth.auth_type != new_cfg.auth.auth_type
-            || old.auth.token != new_cfg.auth.token
-            || old.auth.token_policies != new_cfg.auth.token_policies
-        {
+        // #2: `auth` splits in two. Token policies live in the swapped
+        // `AccessPolicy` and take effect for new registrations; the
+        // shared login token is read from the frozen startup config at
+        // each login (`session_registry`), so changing it (or the auth
+        // type) needs a restart. A mixed change reports `auth` under
+        // `requiresRestart` only — the policy half still took effect,
+        // but the headline is that auth is not fully applied.
+        let policies_changed = old.auth.token_policies != new_cfg.auth.token_policies;
+        let secret_changed =
+            old.auth.auth_type != new_cfg.auth.auth_type || old.auth.token != new_cfg.auth.token;
+        if policies_changed || secret_changed {
             changed.push("auth".into());
+            if secret_changed {
+                requires_restart.push("auth".into());
+            } else {
+                applied.push("auth".into());
+            }
+        }
+        // #2: the deny/PROXY settings live in the swapped `AccessPolicy`
+        // too, but were never reported at all — a reload changing only
+        // `denySrcCidrs` used to answer `changed: []`.
+        if old.deny_src_cidrs != new_cfg.deny_src_cidrs
+            || old.proxy_protocol != new_cfg.proxy_protocol
+            || old.proxy_protocol_trusted_cidrs != new_cfg.proxy_protocol_trusted_cidrs
+            || old.proxy_protocol_timeout_secs != new_cfg.proxy_protocol_timeout_secs
+        {
+            changed.push("accessPolicy".into());
+            applied.push("accessPolicy".into());
         }
         if old.http_gw_port != new_cfg.http_gw_port
             || old.https_gw_port != new_cfg.https_gw_port
             || old.http_gw_enabled() != new_cfg.http_gw_enabled()
         {
             changed.push("gateway".into());
+            requires_restart.push("gateway".into());
         }
         if old.root_domain != new_cfg.root_domain {
             changed.push("root_domain".into());
+            requires_restart.push("root_domain".into());
         }
         if old.quic_port != new_cfg.quic_port || old.kcp_port != new_cfg.kcp_port {
             changed.push("transport_ports".into());
+            requires_restart.push("transport_ports".into());
         }
+        // #2: dashboard settings other than the API keys are not
+        // live-swapped (compare with the keys blanked out so a
+        // keys-only change does not also report `dashboard`).
+        let mut old_dash = old.dashboard.clone();
+        old_dash.api_keys.clear();
+        let mut new_dash = new_cfg.dashboard.clone();
+        new_dash.api_keys.clear();
+        if old_dash != new_dash {
+            changed.push("dashboard".into());
+            requires_restart.push("dashboard".into());
+        }
+        if old.transport != new_cfg.transport {
+            changed.push("transport".into());
+            requires_restart.push("transport".into());
+        }
+        if old.limits != new_cfg.limits {
+            changed.push("limits".into());
+            requires_restart.push("limits".into());
+        }
+        if old.proxy_addr != new_cfg.proxy_addr {
+            changed.push("proxyAddr".into());
+            requires_restart.push("proxyAddr".into());
+        }
+        if old.udp_packet_size != new_cfg.udp_packet_size {
+            changed.push("udpPacketSize".into());
+            requires_restart.push("udpPacketSize".into());
+        }
+        if old.single_client_per_user != new_cfg.single_client_per_user {
+            changed.push("singleClientPerUser".into());
+            requires_restart.push("singleClientPerUser".into());
+        }
+        if old.ctrl_heartbeat_interval_secs != new_cfg.ctrl_heartbeat_interval_secs {
+            changed.push("ctrlHeartbeatIntervalSecs".into());
+            requires_restart.push("ctrlHeartbeatIntervalSecs".into());
+        }
+        if old.ctrl_heartbeat_timeout_secs != new_cfg.ctrl_heartbeat_timeout_secs {
+            changed.push("ctrlHeartbeatTimeoutSecs".into());
+            requires_restart.push("ctrlHeartbeatTimeoutSecs".into());
+        }
+        if old.udp_work_read_secs != new_cfg.udp_work_read_secs {
+            changed.push("udpWorkReadSecs".into());
+            requires_restart.push("udpWorkReadSecs".into());
+        }
+        if old.work_conn_timeout_secs != new_cfg.work_conn_timeout_secs {
+            changed.push("workConnTimeoutSecs".into());
+            requires_restart.push("workConnTimeoutSecs".into());
+        }
+        drop(old);
 
         *self.access.write().await = Arc::new(new_policy);
         // #3, slice 2: swap the API-key store with the same reload, so a
@@ -329,10 +432,20 @@ impl Service {
         let new_keys = Arc::new(ApiKeyStore::from_config(&new_cfg.dashboard.api_keys));
         if self.api_key_store().await.fingerprint() != new_keys.fingerprint() {
             changed.push("apiKeys".into());
+            applied.push("apiKeys".into());
         }
         *self.api_keys.write().await = new_keys;
+        // #2: the baseline moves only on success, so two reloads in a
+        // row compare against the last applied config, not the startup
+        // one — and a failed reload leaves it (and the live policy)
+        // untouched.
+        *self.last_applied.write().await = new_cfg.clone();
         tracing::info!(changed = ?changed, "access policy reloaded");
-        Ok(changed)
+        Ok(ReloadReport {
+            changed,
+            applied,
+            requires_restart,
+        })
     }
 
     /// Offline client records are capped and expire (#11): at most

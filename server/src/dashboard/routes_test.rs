@@ -1276,6 +1276,9 @@ mod tests {
             trusted_proxies: vec![],
         });
         let out = capture_audit(|| async {
+            // Change the deny list before reloading, so the audit entry
+            // has a changed key to carry.
+            std::fs::write(&file.0, "denySrcCidrs = ['10.0.0.0/8']\n").unwrap();
             let req = Request::builder()
                 .method("POST")
                 .uri("/api/v1/config/reload")
@@ -1288,6 +1291,8 @@ mod tests {
         .await;
         assert!(out.contains("config.reload"), "got: {out}");
         assert!(out.contains("success"), "got: {out}");
+        // #2: the changed keys travel in the audit event (names only).
+        assert!(out.contains("accessPolicy"), "got: {out}");
     }
 
 }

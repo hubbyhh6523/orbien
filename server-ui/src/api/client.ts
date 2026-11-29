@@ -58,12 +58,6 @@ export interface SystemStats {
     totalTrafficOut: number
 }
 
-export interface ReloadDiffResp {
-    added: string[]
-    removed: string[]
-    modified: string[]
-}
-
 export async function fetchAuthStatus(): Promise<AuthStatus> {
     try {
         return await api<AuthStatus>('/api/v1/auth/status')
@@ -164,8 +158,9 @@ export function fetchSystemTokens() {
  *
  * Hot-reloads the server access policy from the config file recorded at
  * startup. #3: the request body is ignored by the server — no path is
- * sent anymore. Returns the list of top-level config keys that changed;
- * empty list = no diff.
+ * sent anymore. Returns the changed top-level config keys, split into
+ * `applied` (took effect without a restart) and `requiresRestart`
+ * (needs a process restart); empty lists = no diff.
  */
 export function reloadConfig() {
     return api<ConfigReloadResp>('/api/v1/config/reload', {
@@ -191,17 +186,4 @@ export function fetchConnections(tunnelName: string, params: ConnectionListParam
     return api<Page<ConnectionInfo>>(
         `/api/v1/tunnels/${encodeURIComponent(tunnelName)}/connections?${qs.toString()}`,
     )
-}
-
-// ── config reload (issue #29) ─────────────────────────────────────────────────
-
-/**
- * Describes the diff returned by POST /api/v1/config/reload.
- * Each array contains tunnel names that were added, removed, or modified
- * in the running config without a server restart.
- */
-export interface ConfigReloadDiff {
-    added: string[]
-    removed: string[]
-    modified: string[]
 }

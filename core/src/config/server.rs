@@ -108,7 +108,7 @@ pub struct ServerConfig {
 ///
 /// `max_outstanding_data_conns` is the burst *above* the session pool size:
 /// the outstanding-`ReqDataConn` cap is `pool_count + burst`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsConfig {
     #[serde(
@@ -252,7 +252,7 @@ pub struct TokenPolicy {
     pub allowed_domains: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     #[serde(default = "default_auth_type", rename = "type", alias = "auth_type")]
@@ -263,7 +263,7 @@ pub struct AuthConfig {
     pub token_policies: Vec<TokenPolicy>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ServerTransportConfig {
     #[serde(default = "default_tcp_mux", rename = "tcpMux", alias = "tcp_mux")]
@@ -324,7 +324,7 @@ impl ApiKeyScope {
 /// The plaintext `key` lives only here (at rest, like `dashboard.password`):
 /// the runtime store keeps only its SHA-256 hash — see
 /// `server::dashboard::api_keys`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ApiKeyConfig {
     #[serde(default)]
     pub name: String,
@@ -339,7 +339,7 @@ pub struct ApiKeyConfig {
 pub const API_KEY_MIN_LEN: usize = 32;
 
 /// Dashboard web server configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DashboardConfig {
     #[serde(default)]
@@ -476,7 +476,7 @@ pub fn dashboard_addr_is_loopback(addr: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ServerTlsConfig {
     #[serde(default)]
@@ -496,7 +496,7 @@ fn default_tcp_mux_keepalive() -> i64 {
     30
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct QuicOptions {
     #[serde(

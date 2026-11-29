@@ -39,6 +39,8 @@ export default {
     reloadSuccess:    '配置重载成功',
     reloadFailed:     '配置重载失败',
     changedKeys:      '变更的键：',
+    appliedKeys:      '无需重启即生效：',
+    restartKeys:      '需要重启进程：',
     noChanges:        '未检测到配置变更。',
   },
 }

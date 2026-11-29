@@ -39,6 +39,8 @@ export default {
     reloadSuccess:    'Config reloaded successfully',
     reloadFailed:     'Config reload failed',
     changedKeys:      'Changed keys:',
+    appliedKeys:      'Applied without a restart:',
+    restartKeys:      'Requires a restart:',
     noChanges:        'No configuration changes detected.',
   },
 }

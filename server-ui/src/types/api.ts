@@ -120,9 +120,13 @@ export interface ConnectionInfo {
  * Response from `POST /api/v1/config/reload`.
  * `changed` lists top-level config keys that differed from the previous load.
  * An empty array means the file was re-read successfully with no observable changes.
+ * `changed` is the union of `applied` and `requiresRestart` (deprecated — prefer those).
+ * `applied` took effect without a restart; `requiresRestart` needs a process restart.
  */
 export interface ConfigReloadResp {
     changed: string[]
+    applied: string[]
+    requiresRestart: string[]
 }
 
 /**

@@ -64,13 +64,28 @@ pub fn peer_of(req: &Request<Body>) -> Option<IpAddr> {
 
 /// Emit one audit event. `outcome` is `"success"` or `"failure"`;
 /// `target` is the resource acted on (session id, tunnel name,
-/// `"config"`, or the username for a login attempt).
+/// `"config"`, or the username for a login attempt). `detail` is an
+/// optional free-form note — the changed keys for a reload, empty for
+/// other events. It must never contain a secret or file content.
 pub fn event(
     event: &'static str,
     actor: &AuditActor,
     target: &str,
     outcome: &'static str,
     peer: Option<IpAddr>,
+) {
+    event_detail(event, actor, target, outcome, peer, "");
+}
+
+/// Like [`event`], with a `detail` note attached (e.g. the changed keys
+/// of a config reload, joined with commas).
+pub fn event_detail(
+    event: &'static str,
+    actor: &AuditActor,
+    target: &str,
+    outcome: &'static str,
+    peer: Option<IpAddr>,
+    detail: &str,
 ) {
     tracing::info!(
         target: "orbien_audit",
@@ -80,6 +95,7 @@ pub fn event(
         audit_target = target,
         outcome = outcome,
         peer = peer.map(|p| p.to_string()).unwrap_or_default(),
+        detail = detail,
         "audit {event} actor={} target={target} outcome={outcome}",
         actor.id,
     );

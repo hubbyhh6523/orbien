@@ -149,13 +149,25 @@ pub struct TunnelTrafficResp {
 
 /// Response for `POST /api/v1/config/reload`.
 ///
-/// `changed` lists the top-level config keys whose values differ between the
-/// previously-loaded config and the freshly-read file.  An empty list means the
-/// file was re-read successfully but contained no observable changes.
+/// `changed` lists the top-level config keys whose values differ between
+/// the last applied config and the freshly-read file. An empty list means
+/// the file was re-read successfully but contained no observable changes.
+/// `changed` is the union of `applied` and `requires_restart`, kept for
+/// compatibility (deprecated — prefer the other two).
+///
+/// `applied` took effect without a restart (token policies, deny/PROXY
+/// settings, API keys). `requires_restart` lists differences that need a
+/// process restart (`listen`, ports, `root_domain`, gateway settings, the
+/// shared login token, …) — they are reported, not applied.
 #[derive(Serialize)]
 pub struct ConfigReloadResp {
     /// Human-readable list of changed top-level keys, e.g. `["auth", "listen"]`.
     pub changed: Vec<String>,
+    /// Changed keys that took effect without a restart.
+    pub applied: Vec<String>,
+    /// Changed keys that need a process restart to take effect.
+    #[serde(rename = "requiresRestart")]
+    pub requires_restart: Vec<String>,
 }
 
 /// One live connection, as listed by
