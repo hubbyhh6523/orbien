@@ -236,6 +236,25 @@ describe('Clients – client cards', () => {
   })
 })
 
+describe('Clients – reconnect badge', () => {
+  it('shows a reconnect badge when reconnectCount > 0', async () => {
+    mockStore.clients = [makeClient({reconnectCount: 3})]
+    const {wrapper} = await mountClients()
+    const badge = wrapper.find('[title="clients.reconnectsBadge"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('↻ 3')
+  })
+
+  it('hides the badge when reconnectCount is 0 or absent', async () => {
+    mockStore.clients = [
+      makeClient({reconnectCount: 0}),
+      makeClient({sessionId: 'client-beta'}),
+    ]
+    const {wrapper} = await mountClients()
+    expect(wrapper.find('[title="clients.reconnectsBadge"]').exists()).toBe(false)
+  })
+})
+
 describe('Clients – pagination', () => {
   it('shows only ten cards on the first page by default', async () => {
     mockStore.clients = Array.from({length: 15}, (_, i) => makeClient({sessionId: `client-${i}`}))

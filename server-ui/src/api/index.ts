@@ -5,6 +5,7 @@ export {
     fetchSystemHealth,
     fetchClients,
     fetchClient,
+    fetchReconnects,
     kickClient,
     fetchTunnels,
     kickProxy,

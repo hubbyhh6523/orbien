@@ -1,4 +1,4 @@
-use super::{pre_login::PreLoginSlot, OfflineClientRecord, Service};
+use super::{pre_login::PreLoginSlot, OfflineClientRecord, ReconnectReason, Service};
 use crate::control::{validate, Control, P2pHandler};
 use crate::metrics::ServerMetrics;
 use crate::sanitize::sanitize_for_logging;
@@ -192,6 +192,9 @@ impl Service {
         // #4: record the capabilities the client advertised, so the
         // session only accepts health reports it negotiated.
         control.set_capabilities(login.capabilities.clone());
+        // #4, slice 2: the client's own reconnect attempt count, for
+        // the reconnect history recorded when this session ends.
+        control.set_reconnect_attempt(login.reconnect_attempt);
         let svc_weak = Arc::downgrade(&self);
         let p2p_hook: P2pHandler = Arc::new(move |msg, sid, peer_addr| {
             let svc_weak = svc_weak.clone();
@@ -229,6 +232,11 @@ impl Service {
         };
 
         if let Some(old) = old {
+            // #4, slice 2: this login replaces a live session — note
+            // the reason on the old control before shutting it down,
+            // so its reconnect event says `replaced` instead of the
+            // default `closed_by_client`.
+            old.note_disconnect_reason(ReconnectReason::Replaced);
             old.shutdown().await;
         }
 
@@ -244,11 +252,26 @@ impl Service {
         let metrics = Arc::clone(&self.metrics);
         let rid = session_id.clone();
         let result = Arc::clone(&control).run().await;
+        // #4, slice 2: one reconnect event per ended session, recorded
+        // here — not in `kick_client`, not at login — so every end path
+        // (EOF, heartbeat timeout, kick, replace) lands exactly once.
+        // The replaced session is recorded here too: its offline record
+        // is skipped below (the new control holds the id), but the event
+        // still belongs in the history.
+        self.record_reconnect(
+            &rid,
+            control.disconnect_reason(),
+            control.connected_at.elapsed().as_secs(),
+            control.reconnect_attempt(),
+        )
+        .await;
         // #4: capture the tunnel list BEFORE shutdown drains the
         // manager. `tunnel_count` after `shutdown()` is always 0, so
         // the offline record used to claim every disconnected client
-        // had no tunnels.
-        let tunnel_summaries = control.tunnel_summaries().await;
+        // had no tunnels. `final_tunnel_summaries()` returns the list
+        // `shutdown()` stashed on its first call (kick / heartbeat
+        // timeout already drained it) or the live list otherwise.
+        let tunnel_summaries = control.final_tunnel_summaries().await;
         let tunnel_count = tunnel_summaries.len();
         control.shutdown().await;
         metrics.close_client();

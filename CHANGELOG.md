@@ -5,9 +5,11 @@
 ## [Unreleased]
 
 ### Added
+- **重连历史与内存上限对齐**（#4，切片 2，本 issue 最后一块）：服务端在每次控制连接结束时记一条重连事件：`GET /api/v1/clients/:id/reconnects` 按时间倒序返回（分页 1..200，未知客户端 404），每条含结束时间、原因（`replaced` / `heartbeat_timeout` / `kicked` / `closed_by_client`）、上次连接时长与客户端重连次数（`Login.reconnect_attempt`，同一进程首次登录为 0，每重连一次加 1，仅作参考，不参与登录挑战 HMAC）；客户端列表每条带累计重连总数 `reconnectCount`，> 0 时卡片显示 ↻ 徽章，详情页列出重连历史。历史只在内存里，服务端重启即丢，每客户端保留最近 100 条，全局最多跟踪 1000 个客户端，24 小时无新事件清理。内存上限对齐：`seen_clients` 从 256 改为 1000（与离线记录同上限），按隧道名记的指标表最多 4096 个名字（满了先逐出最早关闭的条目），`/metrics` 不再拉整张客户端快照，只读指标注册表。**行为变更**：`orbien_clients_total` 现在统计累计见过的不同 session id（上限 1000），与它的 HELP 一致；之前它报的是当前在线+离线记录数，那个数仍在 `system/stats` 的 `clientsTotal`。#4 至此全部完成。
 - **隧道健康检查与自动熔断**（#4，切片 1）：客户端 `[[tunnels]]` 可配 `healthCheck = { type = "tcp", intervalSecs = 10, timeoutSecs = 3, unhealthyThreshold = 3, healthyThreshold = 2 }`，定期 TCP 连接探测本地 `service` 并把状态变化上报服务端；后端 `unhealthy` 时服务端拒绝新访客连接（HTTP 隧道返回通用 503，TCP/HTTPS 直接关闭连接），已建立连接不受影响；`unknown`（没配、或首次探测未出结果）不拦截。状态机带滞后（连续失败 3 次才变 `unhealthy`，连续成功 2 次才恢复）。`GET /api/v1/tunnels` 每条隧道带 `health` 字段（`healthy` / `unhealthy` / `unknown`），隧道卡片显示健康圆点；客户端断开后它的隧道仍列在列表里，`health` 与 `status` 均为 `offline`。隧道定义不变时重注册保持健康状态，改了 `service` 或 `healthCheck` 后回到 `unknown`。上报只接受本会话注册过的隧道、每会话每分钟最多 60 条。**行为变更**：配了 `healthCheck` 的隧道在后端挂掉后会开始拒绝新连接（之前会一直把访客接到挂掉的后端上）；`healthCheck` 配在 udp 或插件隧道上现在启动即拒绝（之前无此配置项）。重连历史与离线客户端内存上限对齐（`seen_clients` 256 / `/metrics` 解耦）在切片 2。
 
 ### Fixed
+- 踢出或心跳超时断开的客户端，离线记录的 `tunnel_count` 仍为 0（`shutdown()` 内部排空 `TunnelManager` 后，断线后的记录路径才读取隧道列表，并覆盖了踢出时已捕获好的记录）：现在 `shutdown()` 首次调用时先保存隧道列表，断线记录用保存的列表。
 - 断开客户端的离线记录之前 `tunnel_count` 恒为 0（在 `shutdown()` 排空 `TunnelManager` 之后才读取）：现在断线前先捕获隧道列表，`tunnel_count` 正确，且断开客户端的隧道会继续显示在隧道列表里（`offline`）。
 
 ### Security

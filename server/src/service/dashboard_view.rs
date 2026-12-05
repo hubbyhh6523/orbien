@@ -17,6 +17,8 @@ impl Service {
 
         let controls = self.controls.lock().await;
         let offline = self.offline_clients.lock().await;
+        // #4, slice 2: reconnect totals per client, for the badge.
+        let reconnect_totals = self.reconnect_totals().await;
         let mut clients = Vec::with_capacity(controls.len() + offline.len());
         let mut tunnels = Vec::new();
         let mut tunnel_type_count: BTreeMap<String, usize> = BTreeMap::new();
@@ -72,6 +74,10 @@ impl Service {
                 active_connections,
                 connected_secs: ctrl.connected_at.elapsed().as_secs(),
                 status: "online".into(),
+                reconnect_count: reconnect_totals
+                    .get(&ctrl.session_id)
+                    .copied()
+                    .unwrap_or(0),
             });
             tunnels.extend(client_tunnels);
         }
@@ -92,6 +98,10 @@ impl Service {
                 active_connections: 0,
                 connected_secs: rec.disconnected_at.elapsed().unwrap_or_default().as_secs(),
                 status: "offline".into(),
+                reconnect_count: reconnect_totals
+                    .get(&rec.session_id)
+                    .copied()
+                    .unwrap_or(0),
             });
             // #4: the tunnels this client had when it disconnected,
             // still listed but `offline` — same shape as online

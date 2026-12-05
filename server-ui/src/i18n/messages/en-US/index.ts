@@ -138,6 +138,17 @@ const enUS: MessageSchema = {
         searchTunnels: 'Search tunnels…',
         tunnelsEmpty: 'No tunnels for this client',
         tunnelsSearchEmpty: 'No tunnels match "{q}"',
+        reconnectsBadge: '{n} reconnects recorded',
+        reconnectsTitle: 'Reconnect history',
+        reconnectsEmpty: 'No reconnects recorded',
+        reconnectReason: {
+            replaced: 'Replaced by a new login',
+            heartbeat_timeout: 'Heartbeat timeout',
+            kicked: 'Kicked by server',
+            closed_by_client: 'Connection closed',
+        },
+        reconnectDuration: 'Lasted {n}',
+        reconnectAttempt: 'Attempt {n}',
     },
     tunnels: {
         port: 'Port',

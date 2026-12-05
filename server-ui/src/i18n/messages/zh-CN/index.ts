@@ -138,6 +138,17 @@ const zhCN: MessageSchema = {
         searchTunnels: '搜索隙道…',
         tunnelsEmpty: '该客户端暂无隙道',
         tunnelsSearchEmpty: '没有匹配 "{q}" 的隙道',
+        reconnectsBadge: '已记录 {n} 次重连',
+        reconnectsTitle: '重连历史',
+        reconnectsEmpty: '暂无重连记录',
+        reconnectReason: {
+            replaced: '被新登录替换',
+            heartbeat_timeout: '心跳超时',
+            kicked: '被服务端踢出',
+            closed_by_client: '连接关闭',
+        },
+        reconnectDuration: '上次连接 {n}',
+        reconnectAttempt: '第 {n} 次尝试',
     },
     tunnels: {
         port: '端口',

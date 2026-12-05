@@ -106,6 +106,10 @@ pub struct ClientInfo {
     #[serde(rename = "connectedSecs")]
     pub connected_secs: u64,
     pub status: String,
+    /// #4, slice 2: total reconnects ever recorded for this client
+    /// (uncapped; the history list itself keeps the last 100).
+    #[serde(rename = "reconnectCount")]
+    pub reconnect_count: u64,
 }
 
 #[derive(Serialize)]

@@ -171,6 +171,120 @@ mod tests {
         assert_eq!(json["code"], 404);
     }
 
+    // ── #4, slice 2: GET /api/v1/clients/:id/reconnects ──────────────────────
+
+    /// An offline record for `session_id`, so the client is "known" to
+    /// the dashboard without a live session.
+    async fn record_known_client(state: &Arc<DashState>, session_id: &str) {
+        use crate::service::OfflineClientRecord;
+        state
+            .svc
+            .record_offline(OfflineClientRecord {
+                session_id: session_id.into(),
+                user: "u".into(),
+                hostname: "h".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                client_ip: "10.0.0.1".into(),
+                version: "0.2.0".into(),
+                tunnel_count: 0,
+                tunnels: vec![],
+                disconnected_at: std::time::SystemTime::now(),
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn reconnects_unknown_client_404() {
+        let state = make_state();
+        let req = Request::get("/api/v1/clients/no-such-id/reconnects")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json) = call(state, req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json["code"], 404);
+    }
+
+    #[tokio::test]
+    async fn reconnects_known_client_empty_page() {
+        let state = make_state();
+        record_known_client(&state, "gone").await;
+        let req = Request::get("/api/v1/clients/gone/reconnects")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json) = call(state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["code"], 200);
+        assert_eq!(json["data"]["total"], 0);
+        assert!(json["data"]["items"].as_array().unwrap().is_empty());
+        // A known client with no reconnects answers an empty page, not 404.
+    }
+
+    #[tokio::test]
+    async fn reconnects_lists_newest_first_and_paginates() {
+        use crate::service::ReconnectReason;
+        let state = make_state();
+        record_known_client(&state, "gone").await;
+        // Three ended sessions, oldest first; the API answers newest first.
+        state
+            .svc
+            .record_reconnect("gone", ReconnectReason::Replaced, 120, 0)
+            .await;
+        state
+            .svc
+            .record_reconnect("gone", ReconnectReason::HeartbeatTimeout, 90, 1)
+            .await;
+        state
+            .svc
+            .record_reconnect("gone", ReconnectReason::Kicked, 5, 2)
+            .await;
+        let req = Request::get("/api/v1/clients/gone/reconnects")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json) = call(state.clone(), req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"]["total"], 3);
+        let items = json["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["reason"], "kicked");
+        assert_eq!(items[0]["prevDurationSecs"], 5);
+        assert_eq!(items[0]["attempt"], 2);
+        assert_eq!(items[1]["reason"], "heartbeat_timeout");
+        assert_eq!(items[2]["reason"], "replaced");
+        // Page 2 of 2 holds the oldest event only.
+        let req = Request::get("/api/v1/clients/gone/reconnects?page=2&pageSize=2")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json) = call(state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"]["total"], 3);
+        assert_eq!(json["data"]["page"], 2);
+        let items = json["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["reason"], "replaced");
+    }
+
+    #[tokio::test]
+    async fn reconnect_count_badge_in_client_info() {
+        use crate::service::ReconnectReason;
+        let state = make_state();
+        record_known_client(&state, "gone").await;
+        state
+            .svc
+            .record_reconnect("gone", ReconnectReason::ClosedByClient, 60, 0)
+            .await;
+        state
+            .svc
+            .record_reconnect("gone", ReconnectReason::ClosedByClient, 30, 1)
+            .await;
+        let req = Request::get("/api/v1/clients/gone")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json) = call(state, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"]["reconnectCount"], 2);
+    }
+
     // ── /api/v1/proxies ───────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -812,7 +926,15 @@ mod tests {
             .to_bytes();
         let body = std::str::from_utf8(&bytes).expect("utf-8 body");
         assert!(body.contains("orbien_clients_online 0"), "online count wrong: {body}");
-        assert!(body.contains("orbien_clients_total 1"), "total count wrong: {body}");
+        // #4, slice 2: `orbien_clients_total` counts cumulative unique
+        // session ids the server has *seen* (logins), matching its HELP
+        // and the dashboard doc — an offline record created without a
+        // login does not count. The record count is still 1 on
+        // `system/stats` (`clientsTotal`, asserted above).
+        assert!(
+            body.contains("orbien_clients_total 0"),
+            "total count wrong: {body}"
+        );
     }
 
     // ── SPA fallback + legacy static redirects ────────────────────────────────
