@@ -5,9 +5,10 @@ pub(crate) mod validate;
 use crate::access::AccessPolicy;
 use crate::dashboard::audit::{self, AuditActor};
 use crate::metrics::{MemMetrics, ServerMetrics};
+use crate::service::ReconnectReason;
 use orbien_core::ratelimit::LogThrottle;
 use crate::tunnel::{
-    definition_hash, HealthStore, HttpGw, HttpsGw, TunnelManager,
+    definition_hash, HealthStore, HttpGw, HttpsGw, TunnelManager, TunnelSummary,
 };
 use anyhow::{anyhow, Result};
 use orbien_core::config::ServerConfig;
@@ -16,7 +17,7 @@ use orbien_core::transport::DynStream;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -98,6 +99,20 @@ pub struct Control {
     /// #4: capabilities the client advertised in `Login`. Reports are
     /// accepted only when it listed `health-report-v1`.
     capabilities: Vec<String>,
+    /// #4, slice 2: why this session ended, as observed by the server.
+    /// Noted by the heartbeat watchdog, `kick()`, or a replacing login;
+    /// unset means the client closed the connection. First note wins.
+    disconnect_reason: std::sync::Mutex<Option<ReconnectReason>>,
+    /// #4, slice 2: the client's own reconnect attempt count from its
+    /// `Login` (0 on the first login of that client process).
+    reconnect_attempt: AtomicU32,
+    /// #4, slice 2: tunnel list captured on the first `shutdown()`,
+    /// before the manager is drained. Slice 1 captured the list in the
+    /// disconnect path, but a kick or a heartbeat timeout drains the
+    /// manager *inside* `shutdown()` — before the caller reads it — so
+    /// those offline records still had `tunnel_count` 0. The stash is
+    /// taken here, once, so every end path reports the real tunnels.
+    pre_shutdown_summaries: std::sync::Mutex<Option<Vec<TunnelSummary>>>,
 }
 
 impl Control {
@@ -174,6 +189,9 @@ impl Control {
             p2p_handler: None,
             health: Mutex::new(HealthStore::new()),
             capabilities: Vec::new(),
+            disconnect_reason: std::sync::Mutex::new(None),
+            reconnect_attempt: AtomicU32::new(0),
+            pre_shutdown_summaries: std::sync::Mutex::new(None),
         }
     }
 
@@ -312,6 +330,55 @@ impl Control {
 
     // ── Standard session API ──────────────────────────────────────────────────
 
+    /// #4, slice 2: record the client's own reconnect attempt count
+    /// from its `Login`. Set once, right after login, before `run()`.
+    pub fn set_reconnect_attempt(&self, attempt: u32) {
+        self.reconnect_attempt.store(attempt, Ordering::SeqCst);
+    }
+
+    pub fn reconnect_attempt(&self) -> u32 {
+        self.reconnect_attempt.load(Ordering::SeqCst)
+    }
+
+    /// #4, slice 2: note why this session is ending. First note wins —
+    /// a session ends once, and a later `shutdown()` must not overwrite
+    /// the reason the watchdog or the kick already recorded.
+    pub fn note_disconnect_reason(&self, reason: ReconnectReason) {
+        let mut slot = self
+            .disconnect_reason
+            .lock()
+            .expect("disconnect reason lock");
+        if slot.is_none() {
+            *slot = Some(reason);
+        }
+    }
+
+    /// #4, slice 2: the recorded reason, or `ClosedByClient` when
+    /// nothing was noted (the read loop ended on EOF/error).
+    pub fn disconnect_reason(&self) -> ReconnectReason {
+        self.disconnect_reason
+            .lock()
+            .expect("disconnect reason lock")
+            .unwrap_or(ReconnectReason::ClosedByClient)
+    }
+
+    /// #4, slice 2: tunnel list at shutdown time (stashed by the first
+    /// `shutdown()`, before the drain) or live when the session is
+    /// still running. The disconnect path uses this instead of
+    /// `tunnel_summaries()`, so kicked and heartbeat-timed-out sessions
+    /// keep their tunnels in the offline record.
+    pub async fn final_tunnel_summaries(&self) -> Vec<TunnelSummary> {
+        if let Some(stashed) = self
+            .pre_shutdown_summaries
+            .lock()
+            .expect("shutdown summaries lock")
+            .clone()
+        {
+            return stashed;
+        }
+        self.tunnel_summaries().await
+    }
+
     pub async fn tunnel_summaries(&self) -> Vec<crate::tunnel::TunnelSummary> {
         self.tunnels.lock().await.summaries()
     }
@@ -371,6 +438,9 @@ impl Control {
                                 timeout_secs = timeout,
                                 "heartbeat timeout"
                             );
+                            // #4, slice 2: note the reason before the
+                            // shutdown drains the session.
+                            this.note_disconnect_reason(ReconnectReason::HeartbeatTimeout);
                             this.shutdown().await;
                             break;
                         }
@@ -440,6 +510,9 @@ impl Control {
                             "too many unexpected control messages; disconnecting"
                         );
                         self.metrics.inc_limit_reject("unexpected_message");
+                        // #4, slice 2: a server-initiated disconnect —
+                        // same bucket as a dashboard kick.
+                        self.note_disconnect_reason(ReconnectReason::Kicked);
                         self.shutdown().await;
                         break;
                     }
@@ -458,6 +531,14 @@ impl Control {
         self.data_notify.notify_waiters();
         {
             let mut tm = self.tunnels.lock().await;
+            // #4, slice 2: stash the tunnel list before the drain (see
+            // the field comment) — the disconnect path reads it back
+            // through `final_tunnel_summaries()`.
+            let summaries = tm.summaries();
+            *self
+                .pre_shutdown_summaries
+                .lock()
+                .expect("shutdown summaries lock") = Some(summaries);
             for (name, ty) in tm.close_all().await {
                 self.metrics.close_tunnel(&name, ty);
             }
@@ -474,6 +555,8 @@ impl Control {
 
     pub async fn kick(&self, reason: impl Into<String>) {
         let reason = reason.into();
+        // #4, slice 2: note the reason before the shutdown below.
+        self.note_disconnect_reason(ReconnectReason::Kicked);
         {
             if let Some(ref mut w) = *self.writer.lock().await {
                 let _ = msg::write_msg(

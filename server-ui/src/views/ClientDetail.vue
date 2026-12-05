@@ -6,9 +6,9 @@ import OsBadge from '@/components/OsBadge.vue'
 import PaginationBar from '@/components/PaginationBar.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import TrafficIO from '@/components/TrafficIO.vue'
-import {fetchClient, fetchTunnels, kickClient} from '@/api'
+import {fetchClient, fetchReconnects, fetchTunnels, kickClient} from '@/api'
 import {ApiError} from '@/api/errors'
-import type {ClientInfo, TunnelInfo} from '@/types/api'
+import type {ClientInfo, ReconnectEvent, TunnelInfo} from '@/types/api'
 import {useLocale} from '@/composables/useLocale'
 import {usePresence} from '@/composables/usePresence'
 import {useToast} from '@/composables/useToast'
@@ -36,9 +36,17 @@ const pageSize = ref(10)
 const total = ref(0)
 const ready = ref(false)
 
+// #4, slice 2: reconnect history of this client (newest first).
+const reconnects = ref<ReconnectEvent[]>([])
+const reconnectsLoading = ref(false)
+const reconnectsPage = ref(1)
+const reconnectsPageSize = ref(10)
+const reconnectsTotal = ref(0)
+
 let refreshTimer: number | null = null
 let searchDebounce: number | null = null
 let tunnelReqSeq = 0
+let reconnectReqSeq = 0
 
 function goBack() {
   if (window.history.length > 1) router.back()
@@ -115,7 +123,53 @@ async function loadTunnels() {
 
 async function refreshAll() {
   const ok = await loadClient()
-  if (ok) await loadTunnels()
+  if (ok) {
+    await loadTunnels()
+    await loadReconnects()
+  }
+}
+
+/// #4, slice 2: one page of reconnect events, newest first.
+async function loadReconnects() {
+  const id = client.value?.sessionId || sessionId.value
+  if (!id) return
+  const seq = ++reconnectReqSeq
+  reconnectsLoading.value = true
+  try {
+    const data = await fetchReconnects(id, reconnectsPage.value, reconnectsPageSize.value)
+    if (seq !== reconnectReqSeq) return
+
+    const maxPage = Math.max(1, Math.ceil(data.total / Math.max(data.pageSize, 1)))
+    if (data.items.length === 0 && data.total > 0 && data.page > maxPage) {
+      reconnectsPage.value = maxPage
+      await loadReconnects()
+      return
+    }
+
+    reconnects.value = data.items ?? []
+    reconnectsTotal.value = data.total
+    reconnectsPage.value = data.page
+    reconnectsPageSize.value = data.pageSize
+  } catch {
+    if (seq !== reconnectReqSeq) return
+  } finally {
+    if (seq === reconnectReqSeq) reconnectsLoading.value = false
+  }
+}
+
+/// #4, slice 2: short human duration ("90s", "5m", "2h", "3d").
+function formatDuration(secs: number) {
+  if (secs < 60) return `${secs}s`
+  if (secs < 3600) return `${Math.floor(secs / 60)}m`
+  if (secs < 86400) return `${Math.floor(secs / 3600)}h`
+  return `${Math.floor(secs / 86400)}d`
+}
+
+/// #4, slice 2: local time for an RFC 3339 timestamp; the raw string
+/// when it does not parse.
+function formatReconnectTime(at: string) {
+  const d = new Date(at)
+  return Number.isNaN(d.getTime()) ? at : d.toLocaleString()
 }
 
 async function onKick() {
@@ -160,6 +214,11 @@ watch([page, pageSize], () => {
   loadTunnels()
 })
 
+watch([reconnectsPage, reconnectsPageSize], () => {
+  if (!ready.value) return
+  loadReconnects()
+})
+
 watch(sessionId, async () => {
   if (!ready.value) return
   loading.value = true
@@ -168,6 +227,9 @@ watch(sessionId, async () => {
   total.value = 0
   page.value = 1
   tunnelSearch.value = ''
+  reconnects.value = []
+  reconnectsTotal.value = 0
+  reconnectsPage.value = 1
   await refreshAll()
 })
 
@@ -340,6 +402,48 @@ onUnmounted(() => {
             v-model:page="page"
             v-model:page-size="pageSize"
             :total="total"
+        />
+      </section>
+
+      <section class="reconnects-panel card">
+        <div class="tunnels-header">
+          <div class="tunnels-title">
+            <h3>{{ t('clients.reconnectsTitle') }}</h3>
+            <span class="count">{{ reconnectsTotal }}</span>
+          </div>
+        </div>
+
+        <div v-if="reconnectsLoading && !reconnects.length" class="panel-empty">
+          {{ t('traffic.loading') }}
+        </div>
+        <div v-else-if="!reconnects.length" class="panel-empty">
+          {{ t('clients.reconnectsEmpty') }}
+        </div>
+
+        <ul v-else class="reconnect-list">
+          <li
+              v-for="ev in reconnects"
+              :key="`${ev.at}:${ev.reason}:${ev.attempt}`"
+              class="reconnect-row"
+          >
+            <span class="reconnect-time">{{ formatReconnectTime(ev.at) }}</span>
+            <span class="reconnect-reason">
+              {{ t(`clients.reconnectReason.${ev.reason}`) }}
+            </span>
+            <span class="reconnect-meta">
+              {{ t('clients.reconnectDuration', {n: formatDuration(ev.prevDurationSecs)}) }}
+            </span>
+            <span class="reconnect-meta">
+              {{ t('clients.reconnectAttempt', {n: ev.attempt}) }}
+            </span>
+          </li>
+        </ul>
+
+        <PaginationBar
+            v-if="reconnectsTotal > 0"
+            v-model:page="reconnectsPage"
+            v-model:page-size="reconnectsPageSize"
+            :total="reconnectsTotal"
         />
       </section>
     </template>
@@ -565,6 +669,46 @@ onUnmounted(() => {
   overflow: hidden;
 }
 
+.reconnects-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.reconnect-list {
+  list-style: none;
+  margin: 0;
+  padding: 0.9rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.reconnect-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 1.1rem;
+  font-size: 0.82rem;
+  color: var(--text);
+}
+
+.reconnect-time {
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.reconnect-reason {
+  font-weight: 650;
+}
+
+.reconnect-meta {
+  color: var(--muted);
+}
+
 .tunnels-header {
   display: flex;
   flex-wrap: wrap;
@@ -765,6 +909,11 @@ onUnmounted(() => {
 }
 
 .tunnels-panel :deep(.pagination-bar) {
+  padding: 0 1rem 0.9rem;
+  border-top: 0;
+}
+
+.reconnects-panel :deep(.pagination-bar) {
   padding: 0 1rem 0.9rem;
   border-top: 0;
 }

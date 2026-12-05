@@ -52,6 +52,7 @@ vi.mock('@/utils/format', () => ({
 vi.mock('@/api', () => ({
   fetchClient: vi.fn(),
   fetchTunnels: vi.fn(),
+  fetchReconnects: vi.fn(),
   kickClient: vi.fn(),
 }))
 
@@ -116,6 +117,12 @@ beforeEach(() => {
   vi.mocked(api.fetchTunnels).mockResolvedValue({
     items: [makeTunnel()],
     total: 1,
+    page: 1,
+    pageSize: 10,
+  })
+  vi.mocked(api.fetchReconnects).mockResolvedValue({
+    items: [],
+    total: 0,
     page: 1,
     pageSize: 10,
   })
@@ -295,6 +302,44 @@ describe('ClientDetail – tunnels panel', () => {
     vi.mocked(api.fetchTunnels).mockResolvedValue({items: [], total: 0, page: 1, pageSize: 10})
     const {wrapper} = await mountDetail()
     expect(wrapper.find('.stub-pagination').exists()).toBe(false)
+  })
+})
+
+describe('ClientDetail – reconnect history', () => {
+  function makeReconnect(overrides: Record<string, unknown> = {}) {
+    return {
+      at: '2026-12-05T10:00:00+00:00',
+      reason: 'kicked',
+      prevDurationSecs: 90,
+      attempt: 2,
+      ...overrides,
+    }
+  }
+
+  it('requests reconnect history for the session on load', async () => {
+    await mountDetail()
+    expect(api.fetchReconnects).toHaveBeenCalledWith('client-1', 1, 10)
+  })
+
+  it('renders reconnect events with reason, duration, and attempt', async () => {
+    vi.mocked(api.fetchReconnects).mockResolvedValue({
+      items: [makeReconnect()],
+      total: 1,
+      page: 1,
+      pageSize: 10,
+    })
+    const {wrapper} = await mountDetail()
+    expect(wrapper.findAll('.reconnect-row')).toHaveLength(1)
+    expect(wrapper.text()).toContain('clients.reconnectsTitle')
+    expect(wrapper.text()).toContain('clients.reconnectReason.kicked')
+    expect(wrapper.text()).toContain('clients.reconnectDuration')
+    expect(wrapper.text()).toContain('clients.reconnectAttempt')
+  })
+
+  it('shows reconnects empty text when no reconnects exist', async () => {
+    const {wrapper} = await mountDetail()
+    expect(wrapper.findAll('.reconnect-row')).toHaveLength(0)
+    expect(wrapper.text()).toContain('clients.reconnectsEmpty')
   })
 })
 

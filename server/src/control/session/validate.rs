@@ -158,6 +158,7 @@ mod tests {
             challenge_response: String::new(),
             client_nonce: String::new(),
             capabilities: vec!["challenge-auth-v1".into()],
+            reconnect_attempt: 0,
         }
     }
 

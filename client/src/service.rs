@@ -80,6 +80,10 @@ impl Service {
         };
 
         let mut first_attempt = true;
+        // #4, slice 2: how many logins this process has attempted after
+        // the first. Sent in `Login.reconnect_attempt` so the server can
+        // record it in the reconnect history; 0 on the first login.
+        let mut reconnect_attempt: u32 = 0;
         let mut backoff_secs = RECONNECT_BASE_SECS;
         loop {
             if cancel.is_cancelled() {
@@ -117,6 +121,7 @@ impl Service {
             let end = Control::start(
                 &cfg,
                 session_id.clone(),
+                reconnect_attempt,
                 &self.config_path,
                 cancel.clone(),
                 || {
@@ -172,6 +177,10 @@ impl Service {
             }
 
             first_attempt = false;
+            // #4, slice 2: the next login (if any) is a reconnect
+            // attempt. Kicked/cancelled paths return above, so this only
+            // runs when a retry follows.
+            reconnect_attempt = reconnect_attempt.saturating_add(1);
             let delay = backoff_secs;
             on_log(format!("INFO  retrying in {delay}s"));
             tracing::info!(delay_secs = delay, "reconnect backoff");

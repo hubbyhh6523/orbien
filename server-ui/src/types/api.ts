@@ -55,8 +55,25 @@ export interface ClientInfo {
     activeConnections: number
     connectedSecs: number
     status: PresenceStatus
+    /** #4, slice 2: total reconnects ever recorded for this client.
+        Absent from an old server; treat as 0. */
+    reconnectCount?: number
     totalTrafficIn?: number
     totalTrafficOut?: number
+}
+
+/** #4, slice 2: one reconnect event, as returned by
+ *  `GET /api/v1/clients/:id/reconnects` (newest first). */
+export type ReconnectReason = 'replaced' | 'heartbeat_timeout' | 'kicked' | 'closed_by_client'
+
+export interface ReconnectEvent {
+    /** RFC 3339 (UTC) timestamp when the previous connection ended. */
+    at: string
+    reason: ReconnectReason
+    /** How long the previous connection lasted, in seconds. */
+    prevDurationSecs: number
+    /** The client's own reconnect attempt count from its `Login`. */
+    attempt: number
 }
 
 export type HealthState = 'healthy' | 'unhealthy' | 'unknown' | 'offline'

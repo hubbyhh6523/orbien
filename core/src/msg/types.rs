@@ -70,6 +70,13 @@ pub struct Login {
     /// (#12). The server records them; the challenge response binds them.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// #4, slice 2: how many reconnect attempts this client process has
+    /// made (0 on the first login). Informational only — the server
+    /// records it verbatim in the reconnect history and it is NOT part
+    /// of the #12 challenge-response binding, so a client that lies
+    /// about it only corrupts its own history line.
+    #[serde(default)]
+    pub reconnect_attempt: u32,
 }
 
 /// Server → Client: fresh single-use challenge for the login on this

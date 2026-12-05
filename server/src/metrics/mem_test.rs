@@ -72,6 +72,20 @@ fn duplicate_session_id_not_double_counted_in_seen_set() {
     assert_eq!(m.server_snapshot().total_client_counts, 1);
 }
 
+// #4, slice 2: the seen set shares the 1000-client cap with the offline
+// records, so the two limits line up.
+#[test]
+fn seen_set_capped_at_max_tracked_clients() {
+    let m = make();
+    for i in 0..=crate::service::MAX_TRACKED_CLIENTS {
+        m.new_client(&format!("s{i}"));
+    }
+    assert_eq!(
+        m.server_snapshot().total_client_counts,
+        crate::service::MAX_TRACKED_CLIENTS
+    );
+}
+
 // ── tunnel registration ───────────────────────────────────────────────────────
 
 #[test]
@@ -92,6 +106,33 @@ fn close_tunnel_removes_from_type_counts() {
     let s = m.server_snapshot();
     // counter dropped to 0 → should not appear in the map
     assert_eq!(s.tunnel_type_counts.get("tcp"), None);
+}
+
+// #4, slice 2: distinct tracked tunnel names are capped at
+// `MAX_TUNNEL_METRICS`; inserting past the cap evicts an entry, and a
+// closed entry is evicted before a live one.
+#[test]
+fn tunnel_metrics_capped_at_max_tunnel_metrics() {
+    let m = make();
+    for i in 0..=super::mem::MAX_TUNNEL_METRICS {
+        m.new_tunnel(&format!("t-{i:05}"), "tcp", "user", "s1");
+    }
+    let snaps = m.tunnel_snapshots();
+    assert_eq!(snaps.len(), super::mem::MAX_TUNNEL_METRICS);
+    // The newest name is kept; exactly one of the 4097 was evicted.
+    assert!(snaps
+        .iter()
+        .any(|s| s.name == format!("t-{:05}", super::mem::MAX_TUNNEL_METRICS)));
+    // The newest entry is definitely present; close it, then insert one
+    // more — the closed entry must be the eviction victim.
+    m.close_tunnel(&format!("t-{:05}", super::mem::MAX_TUNNEL_METRICS), "tcp");
+    m.new_tunnel("t-new", "tcp", "user", "s1");
+    let snaps = m.tunnel_snapshots();
+    assert_eq!(snaps.len(), super::mem::MAX_TUNNEL_METRICS);
+    assert!(snaps
+        .iter()
+        .all(|s| s.name != format!("t-{:05}", super::mem::MAX_TUNNEL_METRICS)));
+    assert!(snaps.iter().any(|s| s.name == "t-new"));
 }
 
 // ── traffic accounting ────────────────────────────────────────────────────────

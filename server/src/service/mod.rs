@@ -3,7 +3,10 @@ mod generated_cert;
 mod ingress;
 mod p2p_broker;
 mod pre_login;
+mod reconnects;
 mod session_registry;
+
+pub(crate) use reconnects::{ReconnectEvent, ReconnectReason};
 
 use crate::access::AccessPolicy;
 use crate::control::Control;
@@ -45,9 +48,10 @@ pub(crate) struct OfflineClientRecord {
     pub(crate) disconnected_at: SystemTime,
 }
 
-/// Offline client records: at most this many, each kept for `OFFLINE_TTL`
-/// (#11). Cleanup happens on insert; there is no background task.
-const MAX_OFFLINE_CLIENTS: usize = 1000;
+/// Tracked-client cap (#4, slice 2): one number for the offline-client
+/// table, the reconnect history and the metrics `seen_clients` set, so
+/// the three limits stay in step. Each record is kept for `OFFLINE_TTL`.
+pub(crate) const MAX_TRACKED_CLIENTS: usize = 1000;
 const OFFLINE_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// #2: the outcome of a config reload. `changed` is the union of the
@@ -76,6 +80,8 @@ pub struct Service {
     api_keys: Arc<RwLock<Arc<ApiKeyStore>>>,
     controls: Arc<Mutex<HashMap<String, Arc<Control>>>>,
     offline_clients: Arc<Mutex<HashMap<String, OfflineClientRecord>>>,
+    /// #4, slice 2: per-client reconnect history (last 100 events each).
+    reconnects: Arc<Mutex<reconnects::ReconnectHistory>>,
     http_gw: Option<Arc<HttpGw>>,
     https_gw: Option<Arc<HttpsGw>>,
     tls_config: Arc<rustls::ServerConfig>,
@@ -146,6 +152,7 @@ impl Service {
             api_keys,
             controls: Arc::new(Mutex::new(HashMap::new())),
             offline_clients: Arc::new(Mutex::new(HashMap::new())),
+            reconnects: Arc::new(Mutex::new(reconnects::ReconnectHistory::new())),
             http_gw,
             https_gw,
             tls_config,
@@ -453,16 +460,16 @@ impl Service {
     }
 
     /// Offline client records are capped and expire (#11): at most
-    /// `MAX_OFFLINE_CLIENTS` records, each kept for `OFFLINE_TTL`. Expired
-    /// and oldest records are dropped on insert; there is no background
-    /// cleanup task.
+    /// `MAX_TRACKED_CLIENTS` records, each kept for `OFFLINE_TTL`.
+    /// Expired and oldest records are dropped on insert; there is no
+    /// background cleanup task.
     pub(crate) async fn record_offline(&self, record: OfflineClientRecord) {
         let mut offline = self.offline_clients.lock().await;
         let now = SystemTime::now();
         offline.retain(|_, r| {
             now.duration_since(r.disconnected_at).unwrap_or(Duration::ZERO) < OFFLINE_TTL
         });
-        if offline.len() >= MAX_OFFLINE_CLIENTS {
+        if offline.len() >= MAX_TRACKED_CLIENTS {
             if let Some(oldest) = offline
                 .iter()
                 .min_by_key(|(_, r)| r.disconnected_at)
@@ -472,6 +479,49 @@ impl Service {
             }
         }
         offline.insert(record.session_id.clone(), record);
+    }
+
+    /// #4, slice 2: record one ended session in the reconnect history.
+    /// Called once per session end, from `register_control` — never from
+    /// `kick_client` or at login — so every end path lands exactly once.
+    pub(crate) async fn record_reconnect(
+        &self,
+        session_id: &str,
+        reason: ReconnectReason,
+        prev_duration_secs: u64,
+        attempt: u32,
+    ) {
+        self.reconnects.lock().await.record(
+            session_id,
+            SystemTime::now(),
+            reason,
+            prev_duration_secs,
+            attempt,
+        );
+    }
+
+    /// #4, slice 2: (total reconnects, events newest first) for one
+    /// client; `None` when it has no recorded reconnects.
+    pub(crate) async fn reconnect_events(
+        &self,
+        session_id: &str,
+    ) -> Option<(u64, Vec<ReconnectEvent>)> {
+        self.reconnects.lock().await.events(session_id)
+    }
+
+    /// #4, slice 2: total reconnects per client, for the dashboard badge.
+    pub(crate) async fn reconnect_totals(&self) -> HashMap<String, u64> {
+        self.reconnects.lock().await.totals()
+    }
+
+    /// #4, slice 2: is this session id a client the dashboard knows —
+    /// online now, or retained as an offline record? The reconnects
+    /// endpoint 404s for anything else, like `get_client`.
+    pub(crate) async fn client_known(&self, session_id: &str) -> bool {
+        if self.controls.lock().await.contains_key(session_id) {
+            return true;
+        }
+        self.offline_clients.lock().await.contains_key(session_id)
     }
 
     pub async fn kick_client(&self, session_id: &str) -> Result<()> {
@@ -582,16 +632,16 @@ mod tests {
         let mut stale = record("stale");
         stale.disconnected_at = SystemTime::now() - Duration::from_secs(25 * 3600);
         svc.record_offline(stale).await;
-        for i in 0..(MAX_OFFLINE_CLIENTS + 1) {
+        for i in 0..(MAX_TRACKED_CLIENTS + 1) {
             svc.record_offline(record(&format!("s{i:04}"))).await;
         }
         let offline = svc.offline_clients.lock().await;
-        assert_eq!(offline.len(), MAX_OFFLINE_CLIENTS);
+        assert_eq!(offline.len(), MAX_TRACKED_CLIENTS);
         assert!(!offline.contains_key("stale"), "expired record must be gone");
         assert!(
             !offline.contains_key("s0000"),
             "oldest record must be dropped at the cap"
         );
-        assert!(offline.contains_key(&format!("s{MAX_OFFLINE_CLIENTS:04}")));
+        assert!(offline.contains_key(&format!("s{MAX_TRACKED_CLIENTS:04}")));
     }
 }
