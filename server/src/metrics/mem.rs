@@ -90,6 +90,14 @@ pub struct ConnRecord {
 /// A connection past the cap still works — it is just not listed.
 pub(crate) const MAX_LIVE_CONNECTIONS_PER_TUNNEL: usize = 1024;
 
+/// #4, slice 2: at most this many distinct tunnel names are tracked.
+/// A client that registers and closes tunnels in a loop used to grow
+/// this map without bound; past the cap the oldest *closed* entry is
+/// evicted (never a live one — live entries have no close time, so
+/// they sort last). `/metrics` iterates this map, so the cap also
+/// bounds scrape cost.
+pub(crate) const MAX_TUNNEL_METRICS: usize = 4096;
+
 struct TunnelStats {
     tunnel_type: String,
     user: String,
@@ -251,6 +259,21 @@ impl MemMetrics {
         g.tunnels.get(name).map(|p| to_tunnel_snapshot(name, p))
     }
 
+    /// #4, slice 2: all tracked tunnels, by name — the `/metrics`
+    /// scrape uses this instead of the dashboard snapshot, so scrape
+    /// cost no longer grows with the offline-client table. Bounded by
+    /// `MAX_TUNNEL_METRICS`.
+    pub fn tunnel_snapshots(&self) -> Vec<TunnelSnapshot> {
+        let g = self.state.lock().expect("metrics lock");
+        let mut out: Vec<TunnelSnapshot> = g
+            .tunnels
+            .iter()
+            .map(|(name, p)| to_tunnel_snapshot(name, p))
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
     pub fn tunnel_traffic(
         &self,
         name: &str,
@@ -380,9 +403,12 @@ impl ServerMetrics for MemMetrics {
         let mut g = self.state.lock().expect("metrics lock");
         if !session_id.is_empty() {
             g.seen_clients.insert(session_id.to_string());
-            const MAX_SEEN: usize = 256;
-            if g.seen_clients.len() > MAX_SEEN {
-                let overflow = g.seen_clients.len() - MAX_SEEN;
+            // #4, slice 2: one cap for tracked clients — the same
+            // `MAX_TRACKED_CLIENTS` as the offline table and the
+            // reconnect history, so the limits stay in step (the old
+            // 256 no longer lines up with the offline 1000).
+            if g.seen_clients.len() > crate::service::MAX_TRACKED_CLIENTS {
+                let overflow = g.seen_clients.len() - crate::service::MAX_TRACKED_CLIENTS;
                 let drop_keys: Vec<String> =
                     g.seen_clients.iter().take(overflow).cloned().collect();
                 for k in drop_keys {
@@ -409,6 +435,26 @@ impl ServerMetrics for MemMetrics {
             .inc(1);
 
         let now_unix = Local::now().timestamp();
+        // #4, slice 2: cap distinct tracked tunnel names (see
+        // `MAX_TUNNEL_METRICS`) before inserting a new one. Evict the
+        // oldest closed entry; a live entry has no close time and is
+        // only evicted when every entry is live, oldest start first.
+        if !g.tunnels.contains_key(name) && g.tunnels.len() >= MAX_TUNNEL_METRICS {
+            let victim = g
+                .tunnels
+                .iter()
+                .min_by_key(|(_, p)| {
+                    (
+                        p.last_close_unix.is_none(),
+                        p.last_close_unix.unwrap_or(0),
+                        p.last_start_unix.unwrap_or(0),
+                    )
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(victim) = victim {
+                g.tunnels.remove(&victim);
+            }
+        }
         let entry = g
             .tunnels
             .entry(name.to_string())

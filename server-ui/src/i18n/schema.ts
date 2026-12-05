@@ -136,6 +136,17 @@ export interface MessageSchema {
         searchTunnels: string
         tunnelsEmpty: string
         tunnelsSearchEmpty: string
+        reconnectsBadge: string
+        reconnectsTitle: string
+        reconnectsEmpty: string
+        reconnectReason: {
+            replaced: string
+            heartbeat_timeout: string
+            kicked: string
+            closed_by_client: string
+        }
+        reconnectDuration: string
+        reconnectAttempt: string
     }
     tunnels: {
         port: string

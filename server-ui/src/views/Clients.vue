@@ -259,6 +259,13 @@ async function onKick(sessionId: string, evt: Event) {
             <span class="tag soft">
               {{ t('clients.tunnels') }} {{ c.tunnelCount ?? 0 }}
             </span>
+            <span
+                v-if="(c.reconnectCount ?? 0) > 0"
+                class="tag soft"
+                :title="t('clients.reconnectsBadge', {n: c.reconnectCount})"
+            >
+              ↻ {{ c.reconnectCount }}
+            </span>
           </div>
           <div class="client-meta">
             <span>

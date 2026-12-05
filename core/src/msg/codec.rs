@@ -195,6 +195,7 @@ mod tests {
             challenge_response: "resp".into(),
             client_nonce: "nonce".into(),
             capabilities: vec!["challenge-auth-v1".into()],
+            reconnect_attempt: 2,
         }))
         .await;
         roundtrip(Message::Challenge(Challenge {

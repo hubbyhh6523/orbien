@@ -9,6 +9,7 @@ import type {
     ConnectionInfo,
     ConfigReloadResp,
     HealthInfo,
+    ReconnectEvent,
 } from '@/types/api'
 import { ApiError } from './errors'
 
@@ -89,6 +90,12 @@ export function fetchClients(page = 1, pageSize = 200) {
 
 export function fetchClient(sessionId: string) {
     return api<ClientInfo>(`/api/v1/clients/${encodeURIComponent(sessionId)}`)
+}
+
+export function fetchReconnects(sessionId: string, page = 1, pageSize = 50) {
+    return api<Page<ReconnectEvent>>(
+        `/api/v1/clients/${encodeURIComponent(sessionId)}/reconnects?page=${page}&pageSize=${pageSize}`,
+    )
 }
 
 export function kickClient(sessionId: string) {

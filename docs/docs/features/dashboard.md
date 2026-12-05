@@ -127,6 +127,37 @@ healthCheck = { type = "tcp", intervalSecs = 10, timeoutSecs = 3, unhealthyThres
 - 健康上报只接受本会话注册过的隧道、且每会话每分钟最多 60 条；
   超出或上报未注册的隧道会被忽略（只记日志，不踢出客户端）。
 
+## 重连历史
+
+服务端在每次控制连接结束时记一条重连事件（#4，切片 2）：
+
+- `GET /api/v1/clients/:id/reconnects` 按时间倒序返回，支持
+  `page` / `pageSize`（1..200）；未知客户端返回 404，有记录但
+  无重连的客户端返回空页。每条含结束时间 `at`（RFC 3339 UTC）、
+  原因 `reason`、上次连接时长 `prevDurationSecs` 与客户端的
+  重连次数 `attempt`。
+- 原因只有服务端能观测到的四种：`replaced`（同一 session id
+  被新登录替换）、`heartbeat_timeout`（服务端心跳看门狗超时）、
+  `kicked`（Dashboard 踢出，或收到过多未预期消息后服务端主动
+  断开）、`closed_by_client`（连接关闭/EOF，如客户端被杀、网络
+  断开或正常退出）。服务端重启、鉴权失败没有会话可言，不产生
+  事件。
+- `attempt` 是客户端自己数的：同一进程首次登录为 0，每重连一
+  次加 1，随 `Login` 上报；它只是参考信息，不参与 #12 的登录
+  挑战 HMAC。
+- 客户端列表的每条带 `reconnectCount`（该客户端累计重连总数，
+  不设上限；> 0 时卡片上显示 ↻ 徽章），详情页有重连历史列表。
+- 历史只在内存里，服务端重启即丢：每客户端保留最近 100 条，
+  全局最多跟踪 1000 个客户端，24 小时无新事件的客户端会被清理
+  （与离线记录的上限/TTL 对齐）。
+- 内存上限顺带对齐了两处：`seen_clients` 从 256 改为 1000，与
+  离线记录同上限；按隧道名记的指标表最多 4096 个名字，满了先逐
+  出最早关闭的条目（全是运行中时逐最先开始的）。`/metrics` 不
+  再拉整张客户端快照，只读指标注册表，所以抓取耗时不再随离线
+  记录数增长；`orbien_clients_total` 现在就是累计见过的不同
+  session id（上限 1000），与它的 HELP 一致——之前它报的是当前
+  在线+离线记录数，那个数仍在 `system/stats` 的 `clientsTotal`。
+
 ## 安全说明
 
 - `disableAuth = true` 只允许在 loopback 地址上启动；配在非 loopback
@@ -280,7 +311,7 @@ orbien_proxy_connections_current{proxy="web",type="http"} 5
 | 指标 | 类型 | 说明 |
 |------|------|------|
 | `orbien_clients_online` | gauge | 当前在线客户端数 |
-| `orbien_clients_total` | gauge | 累计见过的客户端数 |
+| `orbien_clients_total` | gauge | 累计见过的客户端数（不同 session id，上限 1000；不是当前在线+离线记录数，后者是 `system/stats` 的 `clientsTotal`） |
 | `orbien_connections_current` | gauge | 当前活跃连接数 |
 | `orbien_traffic_in_bytes_total` | counter | 累计接收字节数 |
 | `orbien_traffic_out_bytes_total` | counter | 累计发送字节数 |

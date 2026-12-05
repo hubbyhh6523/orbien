@@ -116,7 +116,7 @@ components:
           items: {}
     ClientInfo:
       type: object
-      required: [sessionId, user, hostname, os, arch, clientIP, version, tunnelCount, activeConnections, connectedSecs, status]
+      required: [sessionId, user, hostname, os, arch, clientIP, version, tunnelCount, activeConnections, connectedSecs, status, reconnectCount]
       properties:
         sessionId: { type: string }
         user: { type: string }
@@ -129,6 +129,7 @@ components:
         activeConnections: { type: integer }
         connectedSecs: { type: integer, description: Seconds since the client connected. }
         status: { type: string, description: '"online", or "offline" for retained records.' }
+        reconnectCount: { type: integer, description: Total reconnects ever recorded for this client (uncapped; the history list keeps the last 100). }
     TunnelInfo:
       type: object
       required: [name, type, remoteAddr, localAddr, sessionId, status, health, todayTrafficIn, todayTrafficOut, activeConnections]
@@ -164,6 +165,24 @@ components:
           type: string
           format: date-time
           description: ISO-8601 timestamp when the connection was established.
+    ReconnectEvent:
+      type: object
+      required: [at, reason, prevDurationSecs, attempt]
+      properties:
+        at:
+          type: string
+          format: date-time
+          description: RFC 3339 (UTC) timestamp when the previous connection ended.
+        reason:
+          type: string
+          enum: [replaced, heartbeat_timeout, kicked, closed_by_client]
+          description: Why the previous connection ended, as observed by the server.
+        prevDurationSecs:
+          type: integer
+          description: How long the previous connection lasted, in seconds.
+        attempt:
+          type: integer
+          description: The client's own reconnect attempt count from its Login (0 on the first login of that client process).
     SystemConfig:
       type: object
       required: [listen, quicPort, kcpPort, httpGwPort, httpsGwPort, rootDomain, tcpMux, tlsForce, maxConnPool, heartbeatTimeout]
@@ -317,6 +336,14 @@ components:
             items:
               type: array
               items: { $ref: '#/components/schemas/ConnectionInfo' }
+    ReconnectsPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/ReconnectEvent' }
   responses:
     BadRequest:
       description: Bad request (e.g. malformed input, expired WebAuthn state).
@@ -733,7 +760,11 @@ paths:
     get:
       tags: [metrics]
       summary: Prometheus metrics (text format).
-      description: Same authentication as `/api/`; unauthenticated scrapes get 401.
+      description: |
+        Same authentication as `/api/`; unauthenticated scrapes get 401.
+        `orbien_clients_total` counts the cumulative unique session ids
+        the server has seen (capped at 1000); the dashboard's online +
+        offline record count is `clientsTotal` on `system/stats`.
       responses:
         '200':
           description: Prometheus text exposition format.
@@ -778,6 +809,7 @@ paths:
                       activeConnections: 0
                       connectedSecs: 3600
                       status: online
+                      reconnectCount: 2
         '401': { $ref: '#/components/responses/Unauthorized' }
   /api/v1/clients/{session_id}:
     get:
@@ -841,6 +873,49 @@ paths:
               example: { code: 200, msg: success, data: null }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/clients/{session_id}/reconnects:
+    get:
+      tags: [clients]
+      summary: Reconnect history of one client (newest first, last 100).
+      description: |
+        Events are recorded by the server when a control session ends:
+        when it ended, why (`replaced`, `heartbeat_timeout`, `kicked`,
+        `closed_by_client`), how long the previous connection lasted,
+        and the client's own reconnect attempt count from its `Login`.
+        History is in-memory and lost on server restart.
+      parameters:
+        - $ref: '#/components/parameters/SessionIdParam'
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PageSizeParam'
+      responses:
+        '200':
+          description: Page of reconnect events.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ReconnectsPage' }
+              example:
+                code: 200
+                msg: success
+                data:
+                  total: 2
+                  page: 1
+                  pageSize: 50
+                  items:
+                    - at: '2026-12-05T10:00:00+00:00'
+                      reason: closed_by_client
+                      prevDurationSecs: 3600
+                      attempt: 1
+                    - at: '2026-12-05T09:00:00+00:00'
+                      reason: replaced
+                      prevDurationSecs: 120
+                      attempt: 0
+        '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
   /api/v1/tunnels:
     get:

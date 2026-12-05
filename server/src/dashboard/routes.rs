@@ -6,6 +6,7 @@ use super::model::{
 };
 use super::DashState;
 use crate::metrics::{ConnRecord, TrafficWindow, TunnelTrafficHistory};
+use crate::service::ReconnectEvent;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, Request, StatusCode};
@@ -62,6 +63,7 @@ pub fn router(state: Arc<DashState>) -> Router {
         .route("/api/v1/clients", get(list_clients))
         .route("/api/v1/clients/{session_id}", get(get_client).delete(delete_client))
         .route("/api/v1/clients/{session_id}/kick", post(kick_client))
+        .route("/api/v1/clients/{session_id}/reconnects", get(list_reconnects))
         .route("/api/v1/tunnels", get(list_tunnels))
         .route("/api/v1/tunnels/{name}", get(get_tunnel).delete(kick_proxy))
         .route("/api/v1/tunnels/{name}/traffic", get(tunnel_traffic))
@@ -541,6 +543,34 @@ async fn delete_client(
     }
 }
 
+/// #4, slice 2: reconnect history of one client, newest first.
+/// Unknown session ids 404 like `get_client`; a known client with no
+/// reconnects yet answers an empty page.
+async fn list_reconnects(
+    State(state): State<Arc<DashState>>,
+    Path(session_id): Path<String>,
+    Query(q): Query<PageQuery>,
+) -> Result<Json<ApiResponse<Page<ReconnectEvent>>>, (StatusCode, Json<ApiResponse<()>>)> {
+    if !state.svc.client_known(&session_id).await {
+        return Err(err_resp(404, format!("client not found: {session_id}"), ()));
+    }
+    let page = q.page.max(1);
+    let page_size = q.page_size.clamp(1, 200);
+    let (_, events) = state
+        .svc
+        .reconnect_events(&session_id)
+        .await
+        .unwrap_or((0, Vec::new()));
+    let total = events.len();
+    let start = (page - 1).saturating_mul(page_size);
+    Ok(Json(ApiResponse::ok(Page {
+        total,
+        page,
+        page_size,
+        items: events.into_iter().skip(start).take(page_size).collect(),
+    })))
+}
+
 #[derive(Deserialize)]
 struct TunnelListQuery {
     #[serde(default = "default_page")]
@@ -708,21 +738,27 @@ fn bytes_response(content_type: &'static str, body: Vec<u8>) -> Response {
 }
 
 async fn prometheus_metrics(State(state): State<Arc<DashState>>) -> Response {
-    let snap = state.svc.dashboard_snapshot().await;
-    // #3: count online clients only — the snapshot also carries offline
-    // records, and `system/stats` already counts online only.
-    let online = snap
-        .clients
-        .iter()
-        .filter(|c| c.status.is_empty() || c.status == "online")
-        .count();
+    // #4, slice 2: this used to call `dashboard_snapshot()`, which
+    // locks both client tables and builds an entry per record — so
+    // every scrape cost O(offline records). It now reads only the
+    // metrics registry (bounded: 1000 seen clients, 4096 tunnel
+    // names), so scrape time no longer grows with offline records.
+    // `orbien_clients_total` is the cumulative unique session ids the
+    // registry has seen (its HELP already said "Total clients seen");
+    // the dashboard's online+offline record count stays on
+    // `system/stats` as `clientsTotal`.
+    let snap = state.svc.metrics().server_snapshot();
+    let tunnels = state.svc.metrics().tunnel_snapshots();
     let mut out = String::new();
     out.push_str("# HELP orbien_clients_online Current number of online clients.\n");
     out.push_str("# TYPE orbien_clients_online gauge\n");
-    out.push_str(&format!("orbien_clients_online {}\n", online));
+    out.push_str(&format!("orbien_clients_online {}\n", snap.client_counts));
     out.push_str("# HELP orbien_clients_total Total clients seen.\n");
     out.push_str("# TYPE orbien_clients_total gauge\n");
-    out.push_str(&format!("orbien_clients_total {}\n", snap.total_client_counts));
+    out.push_str(&format!(
+        "orbien_clients_total {}\n",
+        snap.total_client_counts
+    ));
     out.push_str("# HELP orbien_connections_current Current active connections.\n");
     out.push_str("# TYPE orbien_connections_current gauge\n");
     out.push_str(&format!("orbien_connections_current {}\n", snap.active_connections));
@@ -734,7 +770,7 @@ async fn prometheus_metrics(State(state): State<Arc<DashState>>) -> Response {
     out.push_str(&format!("orbien_traffic_out_bytes_total {}\n", snap.total_traffic_out));
     out.push_str("# HELP orbien_proxy_connections_current Current connections per proxy.\n");
     out.push_str("# TYPE orbien_proxy_connections_current gauge\n");
-    for p in &snap.tunnels {
+    for p in &tunnels {
         let name = prom_escape(&p.name);
         out.push_str(&format!("orbien_proxy_connections_current{{proxy=\"{name}\",type=\"{}\"}} {}\n", prom_escape(&p.tunnel_type), p.active_connections));
     }
@@ -742,7 +778,7 @@ async fn prometheus_metrics(State(state): State<Arc<DashState>>) -> Response {
     out.push_str("# TYPE orbien_proxy_traffic_in_bytes_total counter\n");
     out.push_str("# HELP orbien_proxy_traffic_out_bytes_total Total bytes sent per proxy.\n");
     out.push_str("# TYPE orbien_proxy_traffic_out_bytes_total counter\n");
-    for p in &snap.tunnels {
+    for p in &tunnels {
         let name = prom_escape(&p.name);
         out.push_str(&format!("orbien_proxy_traffic_in_bytes_total{{proxy=\"{name}\"}} {}\n", p.today_traffic_in));
         out.push_str(&format!("orbien_proxy_traffic_out_bytes_total{{proxy=\"{name}\"}} {}\n", p.today_traffic_out));

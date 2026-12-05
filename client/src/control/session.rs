@@ -122,9 +122,13 @@ pub struct Control {
 }
 
 impl Control {
+    // #4, slice 2: the `reconnect_attempt` parameter took this to 8
+    // arguments; same allow as the other long signatures in this repo.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         cfg: &ClientConfig,
         previous_session_id: String,
+        reconnect_attempt: u32,
         config_path: &Path,
         parent_cancel: CancellationToken,
         on_connected: impl FnOnce(),
@@ -197,6 +201,9 @@ impl Control {
             challenge_response,
             client_nonce: client_nonce.clone(),
             capabilities,
+            // #4, slice 2: attempt count for the server's reconnect
+            // history (0 on the first login of this process).
+            reconnect_attempt,
         };
         tracing::info!(
             hostname = %login.hostname,
