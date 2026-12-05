@@ -93,6 +93,40 @@ Monitor 页会展示每个 token 的活跃控制连接数，以及 `allowed_tunn
 在线字节数不显示——流量只在连接关闭时才知道。UDP 隧道的访客在
 30 秒无报文后从列表消失（与 #14 的访客会话超时一致）。
 
+## 隧道健康检查
+
+客户端给一条隧道配 `healthCheck` 后，会定期用 TCP 连接探测本地
+`service`，把状态变化（`healthy` / `unhealthy`）上报给服务端：
+
+```toml
+[[tunnels]]
+name = "web"
+protocol = "http"
+service = "127.0.0.1:3000"
+domains = ["app.example.com"]
+healthCheck = { type = "tcp", intervalSecs = 10, timeoutSecs = 3, unhealthyThreshold = 3, healthyThreshold = 2 }
+```
+
+- 只有 `type = "tcp"` 一种探测；`healthCheck` 配在 udp 或插件隧道上
+  会在启动时直接拒绝（配置加载失败）。
+- 状态机带滞后：连续失败 `unhealthyThreshold` 次才变 `unhealthy`，
+  `unhealthy` 后要连续成功 `healthyThreshold` 次才恢复 `healthy`；
+  首次探测成功即为 `healthy`，超时按失败算。`intervalSecs` 最小 1
+  秒，`timeoutSecs` 必须小于 `intervalSecs`。
+- 后端 `unhealthy` 时服务端拒绝新访客连接：HTTP 隧道返回 503
+  （通用正文，不透露原因），TCP/HTTPS 隧道直接关闭连接；已建立的
+  连接不受影响。没上报过（`unknown`：没配 `healthCheck`、或首
+  次探测还没出结果）不拦截。
+- `GET /api/v1/tunnels` 与 `GET /api/v1/tunnels/:name` 的每条隧道
+  带 `health` 字段：`healthy` / `unhealthy` / `unknown`；客户端
+  断开后它的隧道仍列在列表里，`health` 与 `status` 均为 `offline`。
+  隧道卡片上用健康圆点表示（绿/红/灰），`offline` 单独一种样式。
+- 隧道定义不变时重注册（`--watch` 改了别的隧道、或服务端重载后
+  客户端重连）保持已有健康状态；改了 `service` 或 `healthCheck`
+  后状态回到 `unknown`，等下一次探测。
+- 健康上报只接受本会话注册过的隧道、且每会话每分钟最多 60 条；
+  超出或上报未注册的隧道会被忽略（只记日志，不踢出客户端）。
+
 ## 安全说明
 
 - `disableAuth = true` 只允许在 loopback 地址上启动；配在非 loopback

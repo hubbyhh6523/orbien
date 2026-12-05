@@ -3,12 +3,15 @@ mod register;
 pub(crate) mod validate;
 
 use crate::access::AccessPolicy;
+use crate::dashboard::audit::{self, AuditActor};
 use crate::metrics::{MemMetrics, ServerMetrics};
 use orbien_core::ratelimit::LogThrottle;
-use crate::tunnel::{HttpGw, HttpsGw, TunnelManager};
+use crate::tunnel::{
+    definition_hash, HealthStore, HttpGw, HttpsGw, TunnelManager,
+};
 use anyhow::{anyhow, Result};
 use orbien_core::config::ServerConfig;
-use orbien_core::msg::{self, KickOut, Message, Ping, Pong};
+use orbien_core::msg::{self, HealthReport, HealthState, KickOut, Message, Ping, Pong};
 use orbien_core::transport::DynStream;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -88,6 +91,13 @@ pub struct Control {
     last_ping_unix: AtomicI64,
     peer_socket_addr: SocketAddr,
     p2p_handler: Option<P2pHandler>,
+    /// #4: per-tunnel health reported by this client. The gateways
+    /// consult it before accepting a visitor connection; the
+    /// dashboard snapshot reads it for the `health` field.
+    health: Mutex<HealthStore>,
+    /// #4: capabilities the client advertised in `Login`. Reports are
+    /// accepted only when it listed `health-report-v1`.
+    capabilities: Vec<String>,
 }
 
 impl Control {
@@ -162,6 +172,8 @@ impl Control {
             ),
             peer_socket_addr,
             p2p_handler: None,
+            health: Mutex::new(HealthStore::new()),
+            capabilities: Vec::new(),
         }
     }
 
@@ -200,6 +212,89 @@ impl Control {
         self.p2p_handler = Some(handler);
     }
 
+    /// #4: record the capabilities the client advertised in `Login`.
+    /// Called right after `Control::new`, before `run()`.
+    pub fn set_capabilities(&mut self, caps: Vec<String>) {
+        self.capabilities = caps;
+    }
+
+    /// #4: whether this client negotiated health reporting.
+    pub fn supports_health_reports(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c == crate::tunnel::health::CAPABILITY_HEALTH_REPORT_V1)
+    }
+
+    /// #4: current health of one tunnel, `unknown` when never
+    /// registered or never reported. Used by the ingress gateways.
+    pub async fn health_state(&self, name: &str) -> HealthState {
+        self.health.lock().await.state(name)
+    }
+
+    /// #4: (name, state) for every tunnel this session registered.
+    /// Used by the dashboard snapshot.
+    pub async fn health_snapshot(&self) -> Vec<(String, HealthState)> {
+        self.health.lock().await.snapshot()
+    }
+
+    /// #4: record a tunnel's registration in the health store. An
+    /// unchanged re-registration keeps the stored state; a changed
+    /// definition resets it to `unknown`. The hash covers the service
+    /// address plus the health-check settings, as sent in `NewTunnel`.
+    pub(crate) async fn note_health_registered(
+        &self,
+        name: &str,
+        service: &str,
+        health_check: &Option<orbien_core::config::HealthCheckConfig>,
+    ) {
+        let hash = definition_hash(service, health_check);
+        self.health.lock().await.note_registered(name, hash);
+    }
+
+    /// #4: drop a tunnel's health entry when it is closed or kicked.
+    pub(crate) async fn note_health_closed(&self, name: &str) {
+        self.health.lock().await.note_closed(name);
+    }
+
+    /// #4: apply a client health report. Ignored unless the client
+    /// negotiated `health-report-v1` at login — a report from a
+    /// session that never advertised the capability is a protocol
+    /// violation, not a state update. Never errors: a bad report is
+    /// logged and dropped, the session is not kicked. A genuine state
+    /// change is audit-logged.
+    pub async fn handle_health_report(&self, report: HealthReport) {
+        if !self.supports_health_reports() {
+            tracing::warn!(
+                session_id = %self.session_id,
+                tunnel = %report.tunnel_name,
+                "health report from a client that did not negotiate health-report-v1; ignoring"
+            );
+            return;
+        }
+        let mut store = self.health.lock().await;
+        if let Some(state) = store.apply_report(&report.tunnel_name, report.state) {
+            let tunnel = report.tunnel_name.clone();
+            drop(store);
+            tracing::info!(
+                session_id = %self.session_id,
+                tunnel = %tunnel,
+                state = state.as_str(),
+                "tunnel health changed"
+            );
+            audit::event_detail(
+                "health_change",
+                &AuditActor {
+                    kind: "client",
+                    id: self.session_id.clone(),
+                },
+                &tunnel,
+                "success",
+                None,
+                state.as_str(),
+            );
+        }
+    }
+
     /// Write a P2P broker message directly onto this client's control stream.
     /// All writes go through `self.writer` so ordering with Pong/KickOut is
     /// guaranteed without a separate channel.
@@ -233,6 +328,8 @@ impl Control {
         let mut tm = self.tunnels.lock().await;
         if let Some(ty) = tm.remove(name).await {
             self.metrics.close_tunnel(name, ty);
+            // #4: a kicked tunnel stops being probed or gated.
+            self.note_health_closed(name).await;
             tracing::info!(
                 session_id = %self.session_id,
                 tunnel = %name,
@@ -311,6 +408,11 @@ impl Control {
                 Message::NewTunnel(np) => self.handle_new_tunnel(np).await?,
                 Message::CloseTunnel(cp) => self.handle_close_tunnel(cp).await?,
                 Message::Ping(p) => self.handle_ping(p).await?,
+                // #4: a health report is a state update, not an error:
+                // a bad one is logged and dropped inside the handler,
+                // the session is not kicked and the counter below is
+                // not touched.
+                Message::HealthReport(r) => self.handle_health_report(r).await,
 
                 p2p_msg @ Message::P2pReq(_) | p2p_msg @ Message::P2pAddr(_) => {
                     if let Some(ref handler) = self.p2p_handler {

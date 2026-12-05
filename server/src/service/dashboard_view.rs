@@ -27,18 +27,31 @@ impl Service {
             online_ids.insert(ctrl.session_id.clone());
             let mut active_connections = 0usize;
             let mut client_tunnels = Vec::new();
+            // #4: the health states this client last reported, by
+            // tunnel name. A tunnel with no entry never reported and
+            // stays `unknown`.
+            let health = ctrl.health_snapshot().await;
+            let health_by_name: std::collections::HashMap<&str, &str> = health
+                .iter()
+                .map(|(name, state)| (name.as_str(), state.as_str()))
+                .collect();
             for s in ctrl.tunnel_summaries().await {
                 *tunnel_type_count.entry(s.tunnel_type.clone()).or_default() += 1;
                 let traffic = self.metrics.tunnel_snapshot(&s.name);
                 let tunnel_conns = traffic.as_ref().map(|t| t.active_connections).unwrap_or(0);
                 active_connections += tunnel_conns;
                 client_tunnels.push(TunnelInfo {
-                    name: s.name,
+                    name: s.name.clone(),
                     tunnel_type: s.tunnel_type,
                     remote_addr: s.remote_addr,
                     local_addr: s.local_addr,
                     session_id: ctrl.session_id.clone(),
                     status: s.status,
+                    health: health_by_name
+                        .get(s.name.as_str())
+                        .copied()
+                        .unwrap_or("unknown")
+                        .to_string(),
                     today_traffic_in: traffic.as_ref().map(|t| t.today_traffic_in).unwrap_or(0),
                     today_traffic_out: traffic.as_ref().map(|t| t.today_traffic_out).unwrap_or(0),
                     active_connections: tunnel_conns,
@@ -80,6 +93,26 @@ impl Service {
                 connected_secs: rec.disconnected_at.elapsed().unwrap_or_default().as_secs(),
                 status: "offline".into(),
             });
+            // #4: the tunnels this client had when it disconnected,
+            // still listed but `offline` — same shape as online
+            // tunnels, with no live traffic. They do not count toward
+            // `tunnel_type_count`, which still counts online tunnels
+            // only (Monitor's tunnelTotal is unchanged).
+            for s in &rec.tunnels {
+                tunnels.push(TunnelInfo {
+                    name: s.name.clone(),
+                    tunnel_type: s.tunnel_type.clone(),
+                    remote_addr: s.remote_addr.clone(),
+                    local_addr: s.local_addr.clone(),
+                    session_id: rec.session_id.clone(),
+                    status: "offline".into(),
+                    health: "offline".into(),
+                    today_traffic_in: 0,
+                    today_traffic_out: 0,
+                    active_connections: 0,
+                    last_start_time: None,
+                });
+            }
         }
 
         clients.sort_by(|a, b| {

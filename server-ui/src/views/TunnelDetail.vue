@@ -2,6 +2,7 @@
 import {computed, onMounted, onUnmounted, ref, watch} from 'vue'
 import {useRoute, useRouter} from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
+import HealthDot from '@/components/HealthDot.vue'
 import PaginationBar from '@/components/PaginationBar.vue'
 import SectionCard from '@/components/SectionCard.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
@@ -161,6 +162,7 @@ async function confirmAndDelete() {
             <div class="title-row">
               <h2 class="name">{{ tunnel?.name || name }}</h2>
               <span class="type-badge">{{ (tunnel?.type || '—').toUpperCase() }}</span>
+              <HealthDot :health="tunnel?.health"/>
               <StatusBadge
                   size="sm"
                   :status="isOnline(tunnel?.status) ? 'online' : 'offline'"

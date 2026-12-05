@@ -210,6 +210,75 @@ pub struct TunnelConfig {
     /// this value can only lower it (#14).
     #[serde(default, rename = "maxConnections", alias = "max_connections")]
     pub max_connections: usize,
+
+    /// Per-tunnel backend health check (#4). The client probes the local
+    /// `service` with a TCP connect and reports the state (healthy /
+    /// unhealthy) to the server; the server gates new visitor connections
+    /// on it. Absent = no probing, the tunnel's health stays `unknown`.
+    #[serde(default, rename = "healthCheck", alias = "health_check")]
+    pub health_check: Option<HealthCheckConfig>,
+}
+
+/// Backend health-check probe settings (#4). Only TCP connects are
+/// probed in v1 (`type = "tcp"`); the `type` field stays extensible
+/// for later probe kinds. All fields have defaults, so
+/// `healthCheck = {}` enables probing with the example values below.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheckConfig {
+    /// Probe kind. Only `"tcp"` is accepted in v1.
+    #[serde(default = "default_health_check_type", rename = "type")]
+    pub probe_type: String,
+
+    /// Seconds between probes. Minimum 1, maximum 3600.
+    #[serde(default = "default_health_check_interval_secs", rename = "intervalSecs", alias = "interval_secs")]
+    pub interval_secs: u64,
+
+    /// Seconds a single probe may take. Must be smaller than
+    /// `interval_secs`; a timeout counts as a failed probe.
+    #[serde(default = "default_health_check_timeout_secs", rename = "timeoutSecs", alias = "timeout_secs")]
+    pub timeout_secs: u64,
+
+    /// Consecutive failed probes before the tunnel is `unhealthy`.
+    #[serde(default = "default_health_check_unhealthy_threshold", rename = "unhealthyThreshold", alias = "unhealthy_threshold")]
+    pub unhealthy_threshold: u32,
+
+    /// Consecutive successful probes before an `unhealthy` tunnel is
+    /// `healthy` again.
+    #[serde(default = "default_health_check_healthy_threshold", rename = "healthyThreshold", alias = "healthy_threshold")]
+    pub healthy_threshold: u32,
+}
+
+impl Default for HealthCheckConfig {
+    fn default() -> Self {
+        Self {
+            probe_type: default_health_check_type(),
+            interval_secs: default_health_check_interval_secs(),
+            timeout_secs: default_health_check_timeout_secs(),
+            unhealthy_threshold: default_health_check_unhealthy_threshold(),
+            healthy_threshold: default_health_check_healthy_threshold(),
+        }
+    }
+}
+
+fn default_health_check_type() -> String {
+    "tcp".into()
+}
+
+fn default_health_check_interval_secs() -> u64 {
+    10
+}
+
+fn default_health_check_timeout_secs() -> u64 {
+    3
+}
+
+fn default_health_check_unhealthy_threshold() -> u32 {
+    3
+}
+
+fn default_health_check_healthy_threshold() -> u32 {
+    2
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -551,6 +620,26 @@ impl ClientConfig {
                     t.transport.bandwidth_limit_side
                 ));
             }
+            // #4: a health check probes the local TCP service, so it
+            // only makes sense on tcp/http/https tunnels with a local
+            // backend. UDP has no TCP service to connect to, and a
+            // plugin tunnel's backend is the plugin itself — reject
+            // both at load instead of silently never probing.
+            if let Some(hc) = &t.health_check {
+                if proto == "udp" {
+                    return Err(anyhow!(
+                        "tunnel `{}` healthCheck is not supported for udp tunnels",
+                        t.name
+                    ));
+                }
+                if t.has_plugin() {
+                    return Err(anyhow!(
+                        "tunnel `{}` healthCheck is not supported for plugin tunnels",
+                        t.name
+                    ));
+                }
+                Self::validate_health_check(t.name.as_str(), hc)?;
+            }
             match proto.as_str() {
                 "tcp" | "udp" => {
                     if t.remote_port == 0 {
@@ -584,6 +673,40 @@ impl ClientConfig {
                 }
                 _ => {}
             }
+        }
+        Ok(())
+    }
+
+    fn validate_health_check(name: &str, hc: &HealthCheckConfig) -> anyhow::Result<()> {
+        if !hc.probe_type.trim().eq_ignore_ascii_case("tcp") {
+            return Err(anyhow!(
+                "tunnel `{name}` healthCheck.type {:?} is unsupported (only \"tcp\")",
+                hc.probe_type
+            ));
+        }
+        if hc.interval_secs < 1 || hc.interval_secs > 3600 {
+            return Err(anyhow!(
+                "tunnel `{name}` healthCheck.intervalSecs must be 1..=3600, got {}",
+                hc.interval_secs
+            ));
+        }
+        if hc.timeout_secs == 0 || hc.timeout_secs >= hc.interval_secs {
+            return Err(anyhow!(
+                "tunnel `{name}` healthCheck.timeoutSecs ({}) must be > 0 and < intervalSecs ({})",
+                hc.timeout_secs, hc.interval_secs
+            ));
+        }
+        if hc.unhealthy_threshold < 1 {
+            return Err(anyhow!(
+                "tunnel `{name}` healthCheck.unhealthyThreshold must be >= 1, got {}",
+                hc.unhealthy_threshold
+            ));
+        }
+        if hc.healthy_threshold < 1 {
+            return Err(anyhow!(
+                "tunnel `{name}` healthCheck.healthyThreshold must be >= 1, got {}",
+                hc.healthy_threshold
+            ));
         }
         Ok(())
     }
@@ -873,5 +996,133 @@ remotePort = 80
         });
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("duplicate tunnel name"), "{err}");
+    }
+
+    // ── #4: healthCheck validation ──────────────────────────────────────
+
+    fn tcp_tunnel_with_health(hc: HealthCheckConfig) -> ClientConfig {
+        let mut cfg = sample();
+        cfg.tunnels.push(TunnelConfig {
+            name: "web".into(),
+            protocol: "tcp".into(),
+            service: "127.0.0.1:8080".into(),
+            remote_port: 9001,
+            health_check: Some(hc),
+            ..Default::default()
+        });
+        cfg
+    }
+
+    #[test]
+    fn health_check_defaults_apply() {
+        let cfg = tcp_tunnel_with_health(HealthCheckConfig::default());
+        cfg.validate().unwrap();
+        let hc = cfg.tunnels[0].health_check.as_ref().unwrap();
+        assert_eq!(hc.probe_type, "tcp");
+        assert_eq!(hc.interval_secs, 10);
+        assert_eq!(hc.timeout_secs, 3);
+        assert_eq!(hc.unhealthy_threshold, 3);
+        assert_eq!(hc.healthy_threshold, 2);
+    }
+
+    #[test]
+    fn health_check_load_parses_partial_table() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("orbien_test_health_check.toml");
+        std::fs::write(
+            &path,
+            r#"
+server = "127.0.0.1:9527"
+[[tunnels]]
+name = "web"
+protocol = "tcp"
+service = "127.0.0.1:8080"
+remotePort = 9001
+healthCheck = { intervalSecs = 5 }
+"#,
+        )
+        .unwrap();
+        let cfg = ClientConfig::load(&path).unwrap();
+        let hc = cfg.tunnels[0].health_check.as_ref().unwrap();
+        assert_eq!(hc.interval_secs, 5);
+        assert_eq!(hc.timeout_secs, 3); // default
+        assert_eq!(hc.unhealthy_threshold, 3); // default
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn health_check_rejects_timeout_not_below_interval() {
+        for (interval, timeout) in [(10, 10), (10, 30), (5, 0)] {
+            let mut hc = HealthCheckConfig::default();
+            hc.interval_secs = interval;
+            hc.timeout_secs = timeout;
+            let err = tcp_tunnel_with_health(hc).validate().unwrap_err();
+            assert!(err.to_string().contains("timeoutSecs"), "{err}");
+        }
+    }
+
+    #[test]
+    fn health_check_rejects_interval_below_minimum() {
+        let mut hc = HealthCheckConfig::default();
+        hc.interval_secs = 0;
+        hc.timeout_secs = 0;
+        let err = tcp_tunnel_with_health(hc).validate().unwrap_err();
+        assert!(err.to_string().contains("intervalSecs"), "{err}");
+    }
+
+    #[test]
+    fn health_check_rejects_unknown_type() {
+        let mut hc = HealthCheckConfig::default();
+        hc.probe_type = "http".into();
+        let err = tcp_tunnel_with_health(hc).validate().unwrap_err();
+        assert!(err.to_string().contains("healthCheck.type"), "{err}");
+    }
+
+    #[test]
+    fn health_check_rejects_zero_thresholds() {
+        let mut hc = HealthCheckConfig::default();
+        hc.unhealthy_threshold = 0;
+        let err = tcp_tunnel_with_health(hc).validate().unwrap_err();
+        assert!(err.to_string().contains("unhealthyThreshold"), "{err}");
+        let mut hc = HealthCheckConfig::default();
+        hc.healthy_threshold = 0;
+        let err = tcp_tunnel_with_health(hc).validate().unwrap_err();
+        assert!(err.to_string().contains("healthyThreshold"), "{err}");
+    }
+
+    #[test]
+    fn health_check_rejected_for_udp_and_plugin_tunnels() {
+        let mut cfg = sample();
+        cfg.tunnels.push(TunnelConfig {
+            name: "dns".into(),
+            protocol: "udp".into(),
+            service: "127.0.0.1:53".into(),
+            remote_port: 9002,
+            health_check: Some(HealthCheckConfig::default()),
+            ..Default::default()
+        });
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("not supported for udp"), "{err}");
+
+        let mut cfg = sample();
+        cfg.tunnels.push(TunnelConfig {
+            name: "socks".into(),
+            protocol: "tcp".into(),
+            service: String::new(),
+            remote_port: 9003,
+            plugin: Some(PluginConfig {
+                plugin_type: "socks5".into(),
+                username: "u".into(),
+                password: "verylongpassword".into(),
+                ..Default::default()
+            }),
+            health_check: Some(HealthCheckConfig::default()),
+            ..Default::default()
+        });
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("not supported for plugin"),
+            "{err}"
+        );
     }
 }

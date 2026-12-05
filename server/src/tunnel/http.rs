@@ -210,6 +210,24 @@ async fn handle_http_ingress(
         return Err(anyhow!("http tunnel client gone: {}", route.tunnel_name));
     };
 
+    // #4: an unhealthy backend fails fast with a generic 503 instead
+    // of opening a data connection the backend cannot serve. Only a
+    // *reported* unhealthy blocks: `unknown` (no probe result yet, or
+    // no `healthCheck` configured) passes through unchanged.
+    if control
+        .health_state(&route.tunnel_name)
+        .await
+        .is_unhealthy()
+    {
+        tracing::debug!(
+            tunnel = %route.tunnel_name,
+            peer = %ingress.peer,
+            "http tunnel unhealthy, returning 503"
+        );
+        write_service_unavailable(&mut ingress.stream).await;
+        return Ok(());
+    }
+
     let mut raw = head.raw;
     rewrite_request_head(
         &mut raw,
@@ -414,6 +432,18 @@ async fn write_bad_gateway<W: AsyncWrite + Unpin>(stream: &mut W) {
     let body = "Bad Gateway\n";
     let resp = format!(
         "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+}
+
+/// #4: generic 503 for an unhealthy backend. The body carries no
+/// detail — the reason is server-side only.
+async fn write_service_unavailable<W: AsyncWrite + Unpin>(stream: &mut W) {
+    let body = "Service Unavailable\n";
+    let resp = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );

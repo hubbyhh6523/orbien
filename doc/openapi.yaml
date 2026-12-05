@@ -131,14 +131,18 @@ components:
         status: { type: string, description: '"online", or "offline" for retained records.' }
     TunnelInfo:
       type: object
-      required: [name, type, remoteAddr, localAddr, sessionId, status, todayTrafficIn, todayTrafficOut, activeConnections]
+      required: [name, type, remoteAddr, localAddr, sessionId, status, health, todayTrafficIn, todayTrafficOut, activeConnections]
       properties:
         name: { type: string }
         type: { type: string, description: 'Tunnel type, e.g. tcp, udp, http, https.' }
         remoteAddr: { type: string, description: "Public address, e.g. `0.0.0.0:8080`." }
         localAddr: { type: string, description: "Client-side target, e.g. `127.0.0.1:3000`." }
         sessionId: { type: string }
-        status: { type: string, description: "`listening`, `closed` or `failed` (TCP tunnels)." }
+        status: { type: string, description: "`listening`, `closed` or `failed` (TCP tunnels); `offline` when the owning client is disconnected." }
+        health:
+          type: string
+          enum: [healthy, unhealthy, unknown, offline]
+          description: "Backend health as last reported by the owning client. `unknown`: no probe result yet, or no `healthCheck` configured. `offline`: the owning client is disconnected."
         todayTrafficIn: { type: integer }
         todayTrafficOut: { type: integer }
         activeConnections: { type: integer }
@@ -875,6 +879,7 @@ paths:
                       localAddr: "127.0.0.1:3000"
                       sessionId: sess-1
                       status: listening
+                      health: healthy
                       todayTrafficIn: 0
                       todayTrafficOut: 0
                       activeConnections: 0

@@ -1,15 +1,16 @@
 use crate::connector::{build_connector, Connector};
 use crate::control::p2p::{run_p2p_tcp_session, run_p2p_udp_session};
+use crate::health::{self, CAPABILITY_HEALTH_REPORT_V1};
 use crate::sanitize::sanitize_for_logging;
 use crate::session_id;
 use crate::tunnel::TunnelManager;
 use crate::watch::{OpOutcome, WatchCtx, WatchOp};
 use anyhow::{anyhow, Result};
 use orbien_core::auth;
-use orbien_core::config::ClientConfig;
+use orbien_core::config::{ClientConfig, TunnelConfig};
 use orbien_core::msg::{
-    self, CloseTunnel, Login, Message, MessageReadError, NewDataConn, NewTunnel, P2pAddr,
-    P2pInfo, P2pReady, Ping,
+    self, CloseTunnel, HealthReport, Login, Message, MessageReadError, NewDataConn, NewTunnel,
+    P2pAddr, P2pInfo, P2pReady, Ping,
 };
 use orbien_core::p2p::{
     parse_candidates, punch, query_public_addrs, HolePunchConfig, HolePunchResult,
@@ -106,6 +107,18 @@ pub struct Control {
     /// arrive (watch off); the receiver is consumed by `reader_loop`.
     watch_rx: Mutex<Option<mpsc::Receiver<WatchOp>>>,
     on_remote_removed: Arc<dyn Fn(String) + Send + Sync>,
+    /// #4: whether the server advertised `health-report-v1` in
+    /// `LoginResp`. Probes only run (and reports are only sent) when
+    /// this is true, so a new client never sends an unknown message to
+    /// an old server.
+    health_supported: bool,
+    /// #4: probe tasks send state changes here; one forwarder task
+    /// drains the channel onto the control stream.
+    health_tx: mpsc::Sender<HealthReport>,
+    /// #4: probe tasks by tunnel name, so `--watch` can restart or
+    /// stop one when its tunnel changes. std Mutex: aborting a handle
+    /// never awaits.
+    health_tasks: std::sync::Mutex<HashMap<String, tokio::task::AbortHandle>>,
 }
 
 impl Control {
@@ -143,7 +156,10 @@ impl Control {
         let client_nonce = auth::new_nonce();
         let hostname = hostname();
         let timestamp = now_secs();
-        let capabilities = vec![CAPABILITY_CHALLENGE_AUTH_V1.to_string()];
+        let capabilities = vec![
+            CAPABILITY_CHALLENGE_AUTH_V1.to_string(),
+            CAPABILITY_HEALTH_REPORT_V1.to_string(),
+        ];
         // #11: prove possession of the previous session's secret when
         // resuming its id. Without a stored secret (or with a wrong one)
         // the server issues a new id instead of taking over the old one.
@@ -243,6 +259,14 @@ impl Control {
             ),
             None => (None, Arc::new(|_| {}) as Arc<dyn Fn(String) + Send + Sync>),
         };
+        // #4: the server advertises the capabilities it speaks in
+        // `LoginResp`; probes (and reports) only run when it listed
+        // `health-report-v1`. An old server sends no capabilities.
+        let health_supported = resp
+            .capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_HEALTH_REPORT_V1);
+        let (health_tx, health_rx) = mpsc::channel::<HealthReport>(32);
         let ctl = Arc::new(Control {
             cfg: cfg.clone(),
             session_id: resp.session_id.clone(),
@@ -259,10 +283,16 @@ impl Control {
             resp_waiters: Mutex::new(HashMap::new()),
             watch_rx: Mutex::new(watch_rx),
             on_remote_removed,
+            health_supported,
+            health_tx,
+            health_tasks: std::sync::Mutex::new(HashMap::new()),
         });
 
         ctl.register_all_tunnels().await?;
         on_connected();
+        // #4: start probing every tunnel with a `healthCheck`, now
+        // that the server knows about them.
+        ctl.start_all_health_probes();
 
         let hb = Arc::clone(&ctl);
         let hb_cancel = session_cancel.clone();
@@ -282,12 +312,41 @@ impl Control {
             }
         });
 
+        // #4: one forwarder drains probe reports onto the control
+        // stream; probe tasks never touch the writer themselves.
+        let fwd = Arc::clone(&ctl);
+        let fwd_cancel = session_cancel.clone();
+        let health_fwd = tokio::spawn(async move {
+            let mut rx = health_rx;
+            loop {
+                tokio::select! {
+                    _ = fwd_cancel.cancelled() => break,
+                    msg = rx.recv() => {
+                        match msg {
+                            Some(report) => {
+                                let mut writer = fwd.writer.lock().await;
+                                if msg::write_msg(&mut *writer, &health::report_message(report))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+        });
+
         let result = ctl.clone().reader_loop().await;
         ctl.shutdown().await;
         heartbeat.abort();
         timeout_watch.abort();
+        health_fwd.abort();
         let _ = heartbeat.await;
         let _ = timeout_watch.await;
+        let _ = health_fwd.await;
 
         match result {
             Ok(ReaderEnd::Kicked(reason)) => Ok(SessionEnd::Kicked {
@@ -303,6 +362,16 @@ impl Control {
 
     async fn shutdown(&self) {
         self.cancel.cancel();
+        // #4: stop every probe task; the forwarder in `start` ends on
+        // the same cancel token.
+        for (_, handle) in self
+            .health_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+        {
+            handle.abort();
+        }
         {
             let mut writer = self.writer.lock().await;
             let _ = writer.shutdown().await;
@@ -310,6 +379,79 @@ impl Control {
         let mut tasks = self.data_tasks.lock().await;
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
+    }
+
+    // ── #4: health probing ──────────────────────────────────────────────
+    //
+    // One probe task per tunnel with a `healthCheck`. The task owns its
+    // config snapshot (name, service address, thresholds), so a
+    // `--watch` modify that changes the definition restarts it, while
+    // an unchanged definition leaves it running.
+
+    /// Start probing every configured tunnel with a `healthCheck`.
+    /// No-op when the server did not advertise `health-report-v1`.
+    fn start_all_health_probes(&self) {
+        if !self.health_supported {
+            return;
+        }
+        for tunnel in &self.cfg.tunnels {
+            self.start_health_probe(tunnel);
+        }
+    }
+
+    /// Start (or restart) the probe task for one tunnel. A restart
+    /// drops the old task's state machine, so the tunnel reports from
+    /// `unknown` again — matching the server, which resets the stored
+    /// state when the re-registered definition changes.
+    fn start_health_probe(&self, tunnel: &TunnelConfig) {
+        if !self.health_supported {
+            return;
+        }
+        let Some(hc) = tunnel.health_check.clone() else {
+            return;
+        };
+        let addr = tunnel.service.trim().to_string();
+        if addr.is_empty() {
+            return;
+        }
+        self.stop_health_probe(&tunnel.name);
+        let name = tunnel.name.clone();
+        let tx = self.health_tx.clone();
+        let cancel = self.cancel.clone();
+        let handle = tokio::spawn(health::run_probe_loop(name.clone(), addr, hc, cancel, tx));
+        self.health_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name, handle.abort_handle());
+    }
+
+    /// Stop the probe task for one tunnel, if any.
+    fn stop_health_probe(&self, name: &str) {
+        if let Some(handle) = self
+            .health_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name)
+        {
+            handle.abort();
+        }
+    }
+
+    /// Reconcile the probe task after a `--watch` modify that the
+    /// server accepted. An unchanged definition (same service and
+    /// same `healthCheck`) leaves the running probe — and its state —
+    /// alone; anything else restarts it from `unknown`, and a removed
+    /// `healthCheck` stops it.
+    fn reconcile_health_probe(&self, old: &TunnelConfig, new: &TunnelConfig) {
+        if new.health_check.is_none() {
+            self.stop_health_probe(&new.name);
+            return;
+        }
+        if old.service.trim() != new.service.trim()
+            || old.health_check != new.health_check
+        {
+            self.start_health_probe(new);
+        }
     }
 
     async fn register_all_tunnels(&self) -> Result<()> {
@@ -398,6 +540,9 @@ impl Control {
         match self.send_new_tunnel_and_wait(&msg, &tunnel.name).await {
             Ok(()) => {
                 tracing::info!(name = %tunnel.name, "watch: tunnel added");
+                // #4: a newly added tunnel starts probing like one
+                // registered at login.
+                self.start_health_probe(tunnel);
                 OpOutcome::Applied
             }
             Err(reason) => {
@@ -423,6 +568,8 @@ impl Control {
         // server drops the listener. Established TCP/HTTP/HTTPS
         // connections are independent streams and finish on their own.
         self.tunnels.remove(name);
+        // #4: no tunnel, no probe.
+        self.stop_health_probe(name);
         (self.on_remote_removed)(name.to_owned());
         tracing::info!(name = %name, "watch: tunnel removed");
         OpOutcome::Applied
@@ -448,6 +595,11 @@ impl Control {
         match self.send_new_tunnel_and_wait(&msg, &new.name).await {
             Ok(()) => {
                 tracing::info!(name = %new.name, "watch: tunnel modified");
+                // #4: restart the probe only when the probed definition
+                // changed; an unchanged definition keeps its state. On
+                // failure below the old probe keeps running, matching
+                // the restored old tunnel.
+                self.reconcile_health_probe(old, new);
                 OpOutcome::Applied
             }
             Err(reason) => {
@@ -1121,7 +1273,7 @@ fn new_tunnel_msg(p: &orbien_core::config::TunnelConfig) -> Result<Message> {
             p.protocol
         ));
     }
-    Ok(match p.protocol.as_str() {
+    let mut msg = match p.protocol.as_str() {
         "tcp" => Message::NewTunnel(new_tunnel_base(
             &p.name, "tcp", p.remote_port as i32,
             &local_ip, local_port, &p.transport, p.max_connections, |_| {},
@@ -1153,7 +1305,13 @@ fn new_tunnel_msg(p: &orbien_core::config::TunnelConfig) -> Result<Message> {
                 p.name
             ));
         }
-    })
+    };
+    // #4: the server hashes the probed definition (service + health
+    // check) to tell an unchanged re-registration from a changed one.
+    if let Message::NewTunnel(nt) = &mut msg {
+        nt.health_check = p.health_check.clone();
+    }
+    Ok(msg)
 }
 
 #[allow(clippy::too_many_arguments)]

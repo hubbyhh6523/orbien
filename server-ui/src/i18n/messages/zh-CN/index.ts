@@ -196,6 +196,12 @@ const zhCN: MessageSchema = {
         online: '在线',
         offline: '离线',
     },
+    health: {
+        healthy: '健康',
+        unhealthy: '不健康',
+        unknown: '未知',
+        offline: '离线',
+    },
     errors: {
         unauthorized: '未授权，请检查 dashboard.user / password',
         http: '{status} {statusText}',

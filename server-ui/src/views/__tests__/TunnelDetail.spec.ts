@@ -10,6 +10,7 @@ vi.mock('@/components/AppIcon.vue',     () => ({default: {template: '<span class
 vi.mock('@/components/PaginationBar.vue', () => ({default: {template: '<div class="stub-pagination-bar"/>', props: ['page', 'pageSize', 'total'], emits: ['update:page', 'update:pageSize']}}))
 vi.mock('@/components/SectionCard.vue', () => ({default: {template: '<div class="stub-section-card"><slot/><slot name="extra"/></div>', props: ['title']}}))
 vi.mock('@/components/StatusBadge.vue', () => ({default: {template: '<span class="stub-status-badge"/>',  props: ['status','label','size']}}))
+vi.mock('@/components/HealthDot.vue', () => ({default: {name: 'HealthDot', template: '<span class="stub-health-dot"/>', props: ['health']}}))
 vi.mock('@/components/TrafficChart.vue',() => ({default: {template: '<div class="stub-traffic-chart"/>',  props: ['tunnelName','range','variant','refreshMs']}}))
 vi.mock('@/components/TrafficIO.vue',   () => ({default: {template: '<div class="stub-traffic-io"/>',     props: ['trafficIn','trafficOut','layout']}}))
 
@@ -402,5 +403,16 @@ describe('TunnelDetail – connections panel', () => {
       'my-tunnel',
       expect.objectContaining({page: 1}),
     )
+  })
+})
+
+// ── #4: health dot ──────────────────────────────────────────────────────────────
+describe('TunnelDetail – health dot', () => {
+  it('passes the tunnel health to HealthDot', async () => {
+    mockStore.tunnels = [makeTunnel({health: 'unhealthy'})]
+    const {wrapper} = await mountDetail('my-tunnel')
+    const dots = wrapper.findAllComponents({name: 'HealthDot'})
+    expect(dots).toHaveLength(1)
+    expect(dots[0].props('health')).toBe('unhealthy')
   })
 })

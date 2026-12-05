@@ -2,6 +2,7 @@ mod config_check;
 mod connector;
 pub mod control;
 mod handle;
+mod health;
 mod plugin;
 mod sanitize;
 mod service;
