@@ -5,7 +5,7 @@
 ## [Unreleased]
 
 ### Added
-- **配置热重载补齐**（#2，切片 1，服务端部分）：`POST /api/v1/config/reload` 的响应在 `changed`（保留，deprecated）之外新增 `applied` 与 `requiresRestart`：token 策略、`denySrcCidrs` / PROXY Protocol 设置、API key 的改动即时生效（`applied`）；`listen`、端口、`rootDomain`、网关设置、共享登录 token、其他所有改动只报告在 `requiresRestart` 里，不再谎称已生效。两次连续 reload 的差异改为按上一次成功应用的配置算，不再每次重复启动时的旧改动；只改 `denySrcCidrs` / PROXY 设置的 reload 之前会误报 `changed: []`，现在报告 `accessPolicy`；每次 reload 的审计事件（`config.reload`）里带上改动的键名（只有键名，没有值）；配置文件（服务端与客户端）在启动与每次 reload 时检查权限，非 0600（组/其他可读）时警告。前端设置页的重载结果改为显示 `applied` 与 `requiresRestart`。**行为变更**：`changed` 里新增 `accessPolicy`、`dashboard`、`transport`、`limits` 等键名；共享登录 token 的改动现在明确报告为需重启（之前它混在 `auth` 里，看起来像已生效，实际登录仍用旧 token）。客户端 `--watch`（`[[tunnels]]` 热更新）不在本 PR 内，是 #2 的下一个切片。
+- **客户端配置热更新**（#2，切片 2，`--watch`）：`orbien --watch` 运行时改 `orbien.toml` 里的 `[[tunnels]]` 即时生效，不用重启：新增发 `NewTunnel` 注册，删除发 `CloseTunnel`（新连接立即拒绝，已建立的跑完），修改按同名重新注册；没改的隧道会话不断、不重连。文件每 250 毫秒检查一次，内容稳定 300 毫秒后应用（一次编辑保存只触发一次重载；写临时文件再重命名、截断重写、符号链接替换都能识别）。改动被服务端拒绝时（比如端口已被占用）客户端把旧定义重新注册回去，失败记 `ERROR` 日志（桌面端日志面板可见），等下一次文件改动再试；配置写错时本次重载整体拒绝、正在跑的隧道不变，错误不回显文件内容；每次重载都检查配置文件权限（非 0600 警告）。**行为变更**：配置文件里重名的隧道现在启动即拒绝（之前静默只保留一个）；改同端口的隧道时新旧监听切换之间有短暂空隙；只有 `[[tunnels]]` 能热更新，其他设置仍需重启。服务端推送的隧道（#10）与 HTTP/HTTPS 注册中途失败的半注册路由（#6）仍待后续 issue，#2 至此完成。
 
 ### Security
 - **denySrcCidrs 与 PROXY Protocol 现在真正生效**（#15）：两者之前只存在于配置与死代码中，从未对任何监听器生效。现在 `denySrcCidrs` 对 TCP/UDP 隧道、控制端口（TCP/KCP/QUIC/WebSocket）和 HTTP/HTTPS 网关的访客都生效，被拒连接在请求数据连接之前关闭；`proxyProtocol` 对 TCP/HTTP/HTTPS 网关生效，控制端口与 UDP 不解析 PP 头，不可信来源发来的 PP 头会被忽略。**行为变更**：已有 `denySrcCidrs` 配置的部署升级后会开始真正拦截；已开启 `proxyProtocol` 的部署，日志 / `X-Forwarded-For` / 客户端看到的访客 IP 将从上游地址变为 PP 头里的真实访客 IP。

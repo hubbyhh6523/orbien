@@ -116,6 +116,19 @@ impl ClientHandle {
         g.gen = g.gen.wrapping_add(1);
     }
 
+    /// Drop one tunnel's remote address (used by `--watch` removes so the
+    /// desktop stops showing a tunnel that is gone).
+    pub fn remove_tunnel_remote(&self, name: &str) {
+        let mut g = self
+            .inner
+            .tunnel_remotes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.by_name.remove(name).is_some() {
+            g.gen = g.gen.wrapping_add(1);
+        }
+    }
+
     fn set_tunnel_remote(&self, name: String, remote_addr: String) {
         if name.is_empty() {
             return;
@@ -155,7 +168,12 @@ impl ClientHandle {
         }
     }
 
-    pub async fn run_foreground(self, mut cfg: ClientConfig, config_path: PathBuf) -> Result<()> {
+    pub async fn run_foreground(
+        self,
+        mut cfg: ClientConfig,
+        config_path: PathBuf,
+        watch: bool,
+    ) -> Result<()> {
         cfg.prepare_runtime(&config_path);
         crate::check_config(&cfg)?;
         // #12: verify-by-default is a config error, not a retryable dial
@@ -166,7 +184,11 @@ impl ClientHandle {
         self.set_status(ClientStatus::Starting);
         self.set_error(None);
         self.clear_tunnel_remotes();
-        let result = Service::new(cfg, config_path)
+        let on_remote_removed = {
+            let h = self.clone();
+            Arc::new(move |name: String| h.remove_tunnel_remote(&name))
+        };
+        let result = Service::new(cfg, config_path, watch, on_remote_removed)
             .run(
                 cancel.clone(),
                 {
@@ -229,7 +251,13 @@ impl ClientHandle {
                 let h = handle.clone();
                 Arc::new(move || h.clear_tunnel_remotes())
             };
-            let result = Service::new(cfg, config_path)
+            let on_remote_removed: Arc<dyn Fn(String) + Send + Sync> = {
+                let h = handle.clone();
+                Arc::new(move |name: String| h.remove_tunnel_remote(&name))
+            };
+            // The desktop restarts the client when its config is saved, so
+            // it does not use `--watch`.
+            let result = Service::new(cfg, config_path, false, on_remote_removed)
                 .run(
                     cancel,
                     on_status,

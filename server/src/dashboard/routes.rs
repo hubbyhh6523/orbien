@@ -339,20 +339,10 @@ async fn config_reload(
 }
 
 /// #3: reload failures must not echo the config path or a line of the file.
-/// TOML parse errors carry the offending line, so only the bare message is
-/// kept; read errors keep only the fixed prefix. Semantic validation
-/// messages contain neither, so they pass through unchanged.
+/// See `orbien_core::config::sanitize_config_load_error` (shared with the
+/// client `--watch` reload).
 fn reload_error_msg(e: &anyhow::Error) -> String {
-    if let Some(parse_err) = e
-        .chain()
-        .find_map(|c| c.downcast_ref::<toml::de::Error>())
-    {
-        return format!("config parse error: {}", parse_err.message());
-    }
-    if format!("{e:#}").contains("failed to read config file") {
-        return "failed to read config file".into();
-    }
-    format!("reload failed: {e:#}")
+    orbien_core::config::sanitize_config_load_error(e)
 }
 
 async fn system_info(State(state): State<Arc<DashState>>) -> Json<ApiResponse<SystemInfo>> {

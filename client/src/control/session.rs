@@ -3,12 +3,13 @@ use crate::control::p2p::{run_p2p_tcp_session, run_p2p_udp_session};
 use crate::sanitize::sanitize_for_logging;
 use crate::session_id;
 use crate::tunnel::TunnelManager;
+use crate::watch::{OpOutcome, WatchCtx, WatchOp};
 use anyhow::{anyhow, Result};
 use orbien_core::auth;
 use orbien_core::config::ClientConfig;
 use orbien_core::msg::{
-    self, Login, Message, MessageReadError, NewDataConn, NewTunnel, P2pAddr, P2pInfo,
-    P2pReady, Ping,
+    self, CloseTunnel, Login, Message, MessageReadError, NewDataConn, NewTunnel, P2pAddr,
+    P2pInfo, P2pReady, Ping,
 };
 use orbien_core::p2p::{
     parse_candidates, punch, query_public_addrs, HolePunchConfig, HolePunchResult,
@@ -16,13 +17,14 @@ use orbien_core::p2p::{
 };
 use orbien_core::transport::DynStream;
 use orbien_core::VERSION;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinSet;
 use tokio::time::{interval, sleep};
 use tokio_util::sync::CancellationToken;
@@ -74,6 +76,11 @@ async fn read_challenge(stream: &mut DynStream) -> Result<msg::Challenge> {
     }
 }
 
+/// How long a `--watch` op waits for the server's `NewTunnelResp` before
+/// the tunnel is treated as failed (and a modify restores the old
+/// definition).
+const WATCH_OP_RESP_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct Control {
     cfg: ClientConfig,
     session_id: String,
@@ -92,6 +99,13 @@ pub struct Control {
     data_conns_in_flight: AtomicUsize,
     on_tunnel_remote: OnTunnelRemote,
     last_pong_unix: AtomicI64,
+    /// `--watch` ops awaiting the server's `NewTunnelResp`, by tunnel name.
+    /// A login-time registration has no waiter and takes the old path.
+    resp_waiters: Mutex<HashMap<String, oneshot::Sender<OpOutcome>>>,
+    /// `--watch` op channel, if `--watch` is on. `None` while no op can
+    /// arrive (watch off); the receiver is consumed by `reader_loop`.
+    watch_rx: Mutex<Option<mpsc::Receiver<WatchOp>>>,
+    on_remote_removed: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 impl Control {
@@ -102,6 +116,7 @@ impl Control {
         parent_cancel: CancellationToken,
         on_connected: impl FnOnce(),
         on_tunnel_remote: OnTunnelRemote,
+        watch: Option<WatchCtx>,
     ) -> Result<SessionEnd> {
         let session_cancel = parent_cancel.child_token();
         let connector = build_connector(cfg).await?;
@@ -221,6 +236,13 @@ impl Control {
         }
 
         let (reader, writer) = tokio::io::split(stream);
+        let (watch_rx, on_remote_removed) = match watch {
+            Some(ctx) => (
+                Some(ctx.rx),
+                ctx.on_remote_removed,
+            ),
+            None => (None, Arc::new(|_| {}) as Arc<dyn Fn(String) + Send + Sync>),
+        };
         let ctl = Arc::new(Control {
             cfg: cfg.clone(),
             session_id: resp.session_id.clone(),
@@ -234,6 +256,9 @@ impl Control {
             data_conns_in_flight: AtomicUsize::new(0),
             on_tunnel_remote,
             last_pong_unix: AtomicI64::new(now_secs()),
+            resp_waiters: Mutex::new(HashMap::new()),
+            watch_rx: Mutex::new(watch_rx),
+            on_remote_removed,
         });
 
         ctl.register_all_tunnels().await?;
@@ -289,51 +314,7 @@ impl Control {
 
     async fn register_all_tunnels(&self) -> Result<()> {
         for p in &self.cfg.tunnels {
-            let (local_ip, local_port) = p.service_host_port()?;
-            if p.requires_local_service() && local_port == 0 {
-                return Err(anyhow!(
-                    "tunnel `{}` requires service = \"host:port\" (local backend)",
-                    p.name
-                ));
-            }
-            if p.remote_port == 0 && matches!(p.protocol.as_str(), "tcp" | "udp") {
-                return Err(anyhow!(
-                    "tunnel `{}` type {} requires remotePort > 0",
-                    p.name,
-                    p.protocol
-                ));
-            }
-            let msg = match p.protocol.as_str() {
-                "tcp" => Message::NewTunnel(new_tunnel_base(
-                    &p.name, "tcp", p.remote_port as i32,
-                    &local_ip, local_port, &p.transport, p.max_connections, |_| {},
-                )),
-                "udp" => Message::NewTunnel(new_tunnel_base(
-                    &p.name, "udp", p.remote_port as i32,
-                    &local_ip, local_port, &p.transport, p.max_connections, |_| {},
-                )),
-                "http" => Message::NewTunnel(new_tunnel_base(
-                    &p.name, "http", 0, &local_ip, local_port,
-                    &p.transport, p.max_connections,
-                    |np| {
-                        np.domains = p.domains.clone();
-                        np.locations = p.locations.clone();
-                        np.basic_auth_user = p.basic_auth_user.clone();
-                        np.basic_auth_password = p.basic_auth_password.clone();
-                        np.host_header_rewrite = p.host_header_rewrite.clone();
-                        np.route_by_http_user = p.route_by_http_user.clone();
-                    },
-                )),
-                "https" => Message::NewTunnel(new_tunnel_base(
-                    &p.name, "https", 0, &local_ip, local_port,
-                    &p.transport, p.max_connections,
-                    |np| { np.domains = p.domains.clone(); },
-                )),
-                other => {
-                    tracing::warn!(name = %p.name, protocol = %other, "skip unsupported tunnel protocol");
-                    continue;
-                }
-            };
+            let msg = new_tunnel_msg(p)?;
             let mut writer = self.writer.lock().await;
             msg::write_msg(&mut *writer, &msg).await?;
             match p.protocol.as_str() {
@@ -359,6 +340,198 @@ impl Control {
         Ok(())
     }
 
+    // ── `--watch` ops ────────────────────────────────────────────────────
+    //
+    // The watch task sends one op at a time and awaits its outcome before
+    // sending the next, so applies are serialized end to end and can never
+    // interleave their `NewTunnel` / `CloseTunnel` messages. Each op runs
+    // on its own task (spawned from `reader_loop`) so waiting for the
+    // server's reply never stalls the control stream.
+
+    async fn apply_watch_op(self: Arc<Self>, op: WatchOp) {
+        match op {
+            WatchOp::Add { tunnel, done } => {
+                let outcome = self.apply_add(&tunnel).await;
+                self.finish_watch_op(&tunnel.name, outcome, done);
+            }
+            WatchOp::Remove { name, done } => {
+                let outcome = self.apply_remove(&name).await;
+                self.finish_watch_op(&name, outcome, done);
+            }
+            WatchOp::Modify { new, old, done } => {
+                let outcome = self.apply_modify(&new, &old).await;
+                self.finish_watch_op(&new.name, outcome, done);
+            }
+        }
+    }
+
+    /// Report one op's outcome to the watch task, with a failure line in
+    /// the log. `tracing` reaches both the CLI log and the desktop log
+    /// view (`ClientUiLogLayer`), so no separate status channel is needed.
+    fn finish_watch_op(
+        &self,
+        name: &str,
+        outcome: OpOutcome,
+        done: oneshot::Sender<OpOutcome>,
+    ) {
+        if let OpOutcome::Failed(reason) = &outcome {
+            tracing::error!(
+                tunnel = %name,
+                reason = %sanitize_for_logging(reason),
+                "watch: tunnel change failed"
+            );
+        }
+        let _ = done.send(outcome);
+    }
+
+    async fn apply_add(&self, tunnel: &orbien_core::config::TunnelConfig) -> OpOutcome {
+        // Validate and build everything before touching the running state.
+        let entry = match self.tunnels.build_entry(tunnel) {
+            Ok(e) => e,
+            Err(e) => return OpOutcome::Failed(format!("invalid tunnel definition: {e}")),
+        };
+        let msg = match new_tunnel_msg(tunnel) {
+            Ok(m) => m,
+            Err(e) => return OpOutcome::Failed(e.to_string()),
+        };
+        self.tunnels.insert(entry);
+        match self.send_new_tunnel_and_wait(&msg, &tunnel.name).await {
+            Ok(()) => {
+                tracing::info!(name = %tunnel.name, "watch: tunnel added");
+                OpOutcome::Applied
+            }
+            Err(reason) => {
+                // The server never registered it; drop the local entry so
+                // the manager matches the server again.
+                self.tunnels.remove(&tunnel.name);
+                OpOutcome::Failed(reason)
+            }
+        }
+    }
+
+    async fn apply_remove(&self, name: &str) -> OpOutcome {
+        let msg = Message::CloseTunnel(CloseTunnel {
+            tunnel_name: name.to_owned(),
+        });
+        {
+            let mut writer = self.writer.lock().await;
+            if let Err(e) = msg::write_msg(&mut *writer, &msg).await {
+                return OpOutcome::Failed(format!("failed to send CloseTunnel: {e}"));
+            }
+        }
+        // Dropping the entry cancels its in-flight UDP forwarder; the
+        // server drops the listener. Established TCP/HTTP/HTTPS
+        // connections are independent streams and finish on their own.
+        self.tunnels.remove(name);
+        (self.on_remote_removed)(name.to_owned());
+        tracing::info!(name = %name, "watch: tunnel removed");
+        OpOutcome::Applied
+    }
+
+    async fn apply_modify(
+        &self,
+        new: &orbien_core::config::TunnelConfig,
+        old: &orbien_core::config::TunnelConfig,
+    ) -> OpOutcome {
+        // Validate and build everything before touching the running tunnel.
+        let entry = match self.tunnels.build_entry(new) {
+            Ok(e) => e,
+            Err(e) => return OpOutcome::Failed(format!("invalid tunnel definition: {e}")),
+        };
+        let msg = match new_tunnel_msg(new) {
+            Ok(m) => m,
+            Err(e) => return OpOutcome::Failed(e.to_string()),
+        };
+        // Swap the entry in, keeping an in-flight UDP relay running to the
+        // old backend (new data connections use the new one).
+        self.tunnels.insert_keep_udp(entry).await;
+        match self.send_new_tunnel_and_wait(&msg, &new.name).await {
+            Ok(()) => {
+                tracing::info!(name = %new.name, "watch: tunnel modified");
+                OpOutcome::Applied
+            }
+            Err(reason) => {
+                tracing::error!(
+                    name = %new.name,
+                    reason = %sanitize_for_logging(&reason),
+                    "watch: modify rejected; restoring old tunnel"
+                );
+                // Restore the old definition: for TCP/UDP the server
+                // already removed the old listener before the new bind
+                // failed, so the old tunnel is gone until it is registered
+                // again. HTTP/HTTPS registration is atomic server-side, so
+                // this re-register is a no-op there — one uniform path.
+                if let Ok(old_entry) = self.tunnels.build_entry(old) {
+                    // Move the UDP slot back so an established relay keeps
+                    // running; then re-register the old definition.
+                    self.tunnels.insert_keep_udp(old_entry).await;
+                } else {
+                    self.tunnels.remove(&new.name);
+                    tracing::error!(
+                        name = %old.name,
+                        "watch: cannot rebuild old tunnel after rejected modify"
+                    );
+                }
+                match new_tunnel_msg(old) {
+                    Ok(old_msg) => {
+                        if let Err(restore_err) =
+                            self.send_new_tunnel_and_wait(&old_msg, &old.name).await
+                        {
+                            tracing::error!(
+                                name = %old.name,
+                                reason = %sanitize_for_logging(&restore_err),
+                                "watch: failed to restore old tunnel after rejected modify"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            name = %old.name,
+                            error = %e,
+                            "watch: cannot rebuild old tunnel message after rejected modify"
+                        );
+                    }
+                }
+                OpOutcome::Failed(reason)
+            }
+        }
+    }
+
+    /// Send a `NewTunnel` and wait for the server's `NewTunnelResp` (or a
+    /// timeout). The waiter is registered before sending so a fast reply
+    /// cannot be missed. A reply that arrives after the timeout finds no
+    /// waiter and takes the login-time path in `reader_loop` — harmless.
+    async fn send_new_tunnel_and_wait(
+        &self,
+        msg: &Message,
+        tunnel_name: &str,
+    ) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.resp_waiters
+            .lock()
+            .await
+            .insert(tunnel_name.to_owned(), tx);
+        let send_result = {
+            let mut writer = self.writer.lock().await;
+            msg::write_msg(&mut *writer, msg).await
+        };
+        if let Err(e) = send_result {
+            self.resp_waiters.lock().await.remove(tunnel_name);
+            return Err(format!("failed to send NewTunnel: {e}"));
+        }
+        match tokio::time::timeout(WATCH_OP_RESP_TIMEOUT, rx).await {
+            Ok(Ok(OpOutcome::Applied)) => Ok(()),
+            Ok(Ok(OpOutcome::Failed(reason))) => Err(reason),
+            Ok(Err(_)) => Err("server reply channel closed".into()),
+            Err(_) => {
+                self.resp_waiters.lock().await.remove(tunnel_name);
+                Err(format!(
+                    "timed out after {WATCH_OP_RESP_TIMEOUT:?} waiting for the server's reply"
+                ))
+            }
+        }
+    }
+
     async fn reader_loop(self: Arc<Self>) -> Result<ReaderEnd> {
         loop {
             if self.cancel.is_cancelled() {
@@ -368,6 +541,35 @@ impl Control {
             let msg = tokio::select! {
                 _ = self.cancel.cancelled() => {
                     return Ok(ReaderEnd::Closed);
+                }
+                _ = async {
+                    let mut guard = self.watch_rx.lock().await;
+                    match guard.as_mut() {
+                        Some(rx) => {
+                            let op = rx.recv().await;
+                            drop(guard);
+                            match op {
+                                Some(op) => {
+                                    // Run the op on its own task: it waits
+                                    // for the server's reply, and the reader
+                                    // loop must keep pumping control
+                                    // messages meanwhile.
+                                    let ctl = Arc::clone(&self);
+                                    tokio::spawn(async move {
+                                        ctl.apply_watch_op(op).await;
+                                    });
+                                }
+                                None => {
+                                    // The watch task is gone; stop polling
+                                    // the channel.
+                                    *self.watch_rx.lock().await = None;
+                                }
+                            }
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    continue;
                 }
                 msg = async {
                     let mut reader = self.reader.lock().await;
@@ -427,6 +629,22 @@ impl Control {
                     });
                 }
                 Message::NewTunnelResp(resp) => {
+                    // Complete a `--watch` op waiting on this reply, if
+                    // any. Login-time registrations have no waiter and take
+                    // the old path below.
+                    if let Some(tx) = self
+                        .resp_waiters
+                        .lock()
+                        .await
+                        .remove(&resp.tunnel_name)
+                    {
+                        let outcome = if resp.error.is_empty() {
+                            OpOutcome::Applied
+                        } else {
+                            OpOutcome::Failed(resp.error.clone())
+                        };
+                        let _ = tx.send(outcome);
+                    }
                     if resp.error.is_empty() {
                         let remote = normalize_remote_addr(&self.cfg.server, &resp.remote_addr);
                         tracing::info!(
@@ -682,11 +900,8 @@ impl Control {
                 }
 
                 let local_addr = self
-                    .cfg
                     .tunnels
-                    .iter()
-                    .find(|t| t.name == tunnel_name)
-                    .map(|t| t.service.trim().to_string())
+                    .service_of(&tunnel_name)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         anyhow!(
@@ -722,11 +937,8 @@ impl Control {
 
                 // ② Look up local UDP backend address from config.
                 let local_addr: SocketAddr = self
-                    .cfg
                     .tunnels
-                    .iter()
-                    .find(|t| t.name == tunnel_name)
-                    .map(|t| t.service.trim().to_string())
+                    .service_of(&tunnel_name)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         anyhow!(
@@ -888,6 +1100,60 @@ fn normalize_remote_addr(server: &str, remote_addr: &str) -> String {
     } else {
         remote_addr.to_owned()
     }
+}
+
+/// Build the `NewTunnel` message for one tunnel config, with the same
+/// validation `register_all_tunnels` applies at login. `--watch` adds and
+/// modifies share it so a bad definition is caught before the running
+/// tunnel is touched.
+fn new_tunnel_msg(p: &orbien_core::config::TunnelConfig) -> Result<Message> {
+    let (local_ip, local_port) = p.service_host_port()?;
+    if p.requires_local_service() && local_port == 0 {
+        return Err(anyhow!(
+            "tunnel `{}` requires service = \"host:port\" (local backend)",
+            p.name
+        ));
+    }
+    if p.remote_port == 0 && matches!(p.protocol.as_str(), "tcp" | "udp") {
+        return Err(anyhow!(
+            "tunnel `{}` type {} requires remotePort > 0",
+            p.name,
+            p.protocol
+        ));
+    }
+    Ok(match p.protocol.as_str() {
+        "tcp" => Message::NewTunnel(new_tunnel_base(
+            &p.name, "tcp", p.remote_port as i32,
+            &local_ip, local_port, &p.transport, p.max_connections, |_| {},
+        )),
+        "udp" => Message::NewTunnel(new_tunnel_base(
+            &p.name, "udp", p.remote_port as i32,
+            &local_ip, local_port, &p.transport, p.max_connections, |_| {},
+        )),
+        "http" => Message::NewTunnel(new_tunnel_base(
+            &p.name, "http", 0, &local_ip, local_port,
+            &p.transport, p.max_connections,
+            |np| {
+                np.domains = p.domains.clone();
+                np.locations = p.locations.clone();
+                np.basic_auth_user = p.basic_auth_user.clone();
+                np.basic_auth_password = p.basic_auth_password.clone();
+                np.host_header_rewrite = p.host_header_rewrite.clone();
+                np.route_by_http_user = p.route_by_http_user.clone();
+            },
+        )),
+        "https" => Message::NewTunnel(new_tunnel_base(
+            &p.name, "https", 0, &local_ip, local_port,
+            &p.transport, p.max_connections,
+            |np| { np.domains = p.domains.clone(); },
+        )),
+        other => {
+            return Err(anyhow!(
+                "tunnel `{}` has unsupported protocol {other}",
+                p.name
+            ));
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

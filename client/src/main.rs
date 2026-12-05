@@ -18,6 +18,13 @@ struct Args {
     /// Check offline; do not start a runtime, resolve DNS, or contact peers.
     #[arg(long)]
     check_config: bool,
+
+    /// Watch the config file for changes and apply [[tunnels]] updates
+    /// without restarting. Unchanged tunnels keep their sessions; a change
+    /// that is rejected leaves the old tunnel running where possible.
+    /// Other settings still need a restart.
+    #[arg(long)]
+    watch: bool,
 }
 
 fn main() -> Result<()> {
@@ -49,5 +56,5 @@ fn main() -> Result<()> {
     );
 
     tokio::runtime::Runtime::new()?
-        .block_on(ClientHandle::new().run_foreground(cfg, config_path))
+        .block_on(ClientHandle::new().run_foreground(cfg, config_path, args.watch))
 }

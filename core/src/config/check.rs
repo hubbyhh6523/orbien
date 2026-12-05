@@ -32,6 +32,24 @@ pub fn config_file_permission_warning(path: &Path) -> Option<String> {
     }
 }
 
+/// #2/#3: config load failures must not echo the config path or a line of
+/// the file. TOML parse errors carry the offending line, so only the bare
+/// message is kept; read errors keep only the fixed prefix. Semantic
+/// validation messages contain neither, so they pass through unchanged.
+/// Shared by the server reload endpoint and the client `--watch` reload.
+pub fn sanitize_config_load_error(e: &anyhow::Error) -> String {
+    if let Some(parse_err) = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<toml::de::Error>())
+    {
+        return format!("config parse error: {}", parse_err.message());
+    }
+    if format!("{e:#}").contains("failed to read config file") {
+        return "failed to read config file".into();
+    }
+    format!("reload failed: {e:#}")
+}
+
 fn placeholder(value: &str) -> bool {
     let value = value.trim().to_ascii_lowercase();
     value.starts_with("your_")
@@ -215,5 +233,36 @@ mod tests {
             let path = Path::new("c.toml");
             assert!(config_file_permission_warning(path).is_none());
         }
+    }
+
+    #[test]
+    fn sanitize_config_load_error_strips_toml_line_content() {
+        let err = toml::from_str::<toml::Value>("server = \"ok\"\nsecret_line = [\n")
+            .unwrap_err();
+        let wrapped =
+            anyhow::Error::new(err).context("failed to parse config file '/x/orbien.toml'");
+        let msg = sanitize_config_load_error(&wrapped);
+        assert!(msg.starts_with("config parse error: "), "{msg}");
+        assert!(!msg.contains("secret_line"), "{msg}");
+        assert!(!msg.contains("orbien.toml"), "{msg}");
+    }
+
+    #[test]
+    fn sanitize_config_load_error_strips_read_path() {
+        let err =
+            anyhow::anyhow!("failed to read config file '/x/orbien.toml'; specify a valid path");
+        assert_eq!(
+            sanitize_config_load_error(&err),
+            "failed to read config file"
+        );
+    }
+
+    #[test]
+    fn sanitize_config_load_error_passes_validation_through() {
+        let err = anyhow::anyhow!("duplicate tunnel name `web`");
+        assert_eq!(
+            sanitize_config_load_error(&err),
+            "reload failed: duplicate tunnel name `web`"
+        );
     }
 }

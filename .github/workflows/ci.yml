@@ -198,6 +198,8 @@ jobs:
             script: 05-token.sh
           - name: Dashboard API
             script: 06-dashboard.sh
+          - name: Client --watch
+            script: 09-watch.sh
 
     steps:
       - uses: actions/checkout@v5

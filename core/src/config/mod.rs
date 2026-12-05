@@ -3,7 +3,9 @@ mod client;
 mod env;
 mod server;
 
-pub use check::{config_file_permission_warning, print_config_warnings};
+pub use check::{
+    config_file_permission_warning, print_config_warnings, sanitize_config_load_error,
+};
 
 pub use client::{
     ClientConfig, ClientTlsConfig, PluginConfig, PluginRequestHeaders, TransportConfig,
