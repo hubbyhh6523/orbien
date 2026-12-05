@@ -120,6 +120,11 @@ pub struct TunnelInfo {
     #[serde(rename = "sessionId")]
     pub session_id: String,
     pub status: String,
+    /// #4: backend health as last reported by the owning client:
+    /// `healthy` / `unhealthy` / `unknown` (no probe result yet, or no
+    /// `healthCheck` configured). `offline` when the owning client is
+    /// disconnected.
+    pub health: String,
     #[serde(rename = "todayTrafficIn")]
     pub today_traffic_in: u64,
     #[serde(rename = "todayTrafficOut")]

@@ -16,11 +16,21 @@ impl Control {
 
     pub(super) async fn handle_new_tunnel(self: &Arc<Self>, np: NewTunnel) -> Result<()> {
         let resp = match self.register_tunnel(&np).await {
-            Ok(remote_addr) => NewTunnelResp {
-                tunnel_name: np.tunnel_name.clone(),
-                remote_addr,
-                error: String::new(),
-            },
+            Ok(remote_addr) => {
+                // #4: record the registered definition in the health
+                // store. An unchanged re-registration keeps the stored
+                // state; a changed service or health check resets it to
+                // `unknown` — the old probe results describe a backend
+                // that no longer exists.
+                let service = format_local_addr(&np.local_ip, np.local_port);
+                self.note_health_registered(&np.tunnel_name, &service, &np.health_check)
+                    .await;
+                NewTunnelResp {
+                    tunnel_name: np.tunnel_name.clone(),
+                    remote_addr,
+                    error: String::new(),
+                }
+            }
             Err(e) => {
                 // #11: rejected registrations are logged with the token id
                 // and the reason; client-supplied text is sanitized first.
@@ -308,6 +318,8 @@ impl Control {
         let mut tm = self.tunnels.lock().await;
         if let Some(ty) = tm.remove(&cp.tunnel_name).await {
             self.metrics.close_tunnel(&cp.tunnel_name, ty);
+            // #4: a closed tunnel stops being probed or gated.
+            self.note_health_closed(&cp.tunnel_name).await;
         }
         Ok(())
     }

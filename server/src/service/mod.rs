@@ -35,6 +35,10 @@ pub(crate) struct OfflineClientRecord {
     pub(crate) client_ip: String,
     pub(crate) version: String,
     pub(crate) tunnel_count: usize,
+    /// #4: the tunnels this client had when it disconnected, so the
+    /// dashboard can keep showing them with `health: "offline"`.
+    /// Captured before the session's `TunnelManager` is drained.
+    pub(crate) tunnels: Vec<crate::tunnel::TunnelSummary>,
     /// Wall-clock time, not `Instant`: a 24h TTL needs a timestamp that can
     /// be 25h old, and `Instant::now() - 25h` panics on a monotonic clock
     /// that started less than 25h ago (Windows CI).
@@ -477,7 +481,10 @@ impl Service {
         };
         match control {
             Some(c) => {
-                let tunnel_count = c.tunnel_count().await;
+                // #4: capture the tunnel list before the kick ends the
+                // session and drains its manager.
+                let tunnel_summaries = c.tunnel_summaries().await;
+                let tunnel_count = tunnel_summaries.len();
                 self.record_offline(OfflineClientRecord {
                     session_id: session_id.to_string(),
                     user: c.user.clone(),
@@ -487,6 +494,7 @@ impl Service {
                     client_ip: c.client_ip.clone(),
                     version: c.version.clone(),
                     tunnel_count,
+                    tunnels: tunnel_summaries,
                     disconnected_at: SystemTime::now(),
                 })
                 .await;
@@ -561,6 +569,7 @@ mod tests {
             client_ip: "127.0.0.1:1".into(),
             version: "0.2.0".into(),
             tunnel_count: 0,
+            tunnels: Vec::new(),
             disconnected_at: SystemTime::now(),
         }
     }

@@ -147,6 +147,19 @@ async fn handle_ingress(
     access: Arc<AccessPolicy>,
 ) -> Result<()> {
     let ingress = prepare_ingress(stream, peer, &access).await?;
+    // #4: an unhealthy backend is refused before a data connection is
+    // opened. Closing the accepted stream is the only signal TCP can
+    // give: the drop sends FIN (not RST — the client sees a clean
+    // close, not a reset). Only a *reported* unhealthy blocks;
+    // `unknown` passes through unchanged.
+    if control.health_state(tunnel_name).await.is_unhealthy() {
+        tracing::debug!(
+            tunnel = %tunnel_name,
+            peer = %ingress.peer,
+            "tcp tunnel unhealthy, closing ingress"
+        );
+        return Ok(());
+    }
     let data = control.get_data_conn(tunnel_name).await?;
     let data = control
         .start_data_conn(

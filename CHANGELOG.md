@@ -5,6 +5,12 @@
 ## [Unreleased]
 
 ### Added
+- **隧道健康检查与自动熔断**（#4，切片 1）：客户端 `[[tunnels]]` 可配 `healthCheck = { type = "tcp", intervalSecs = 10, timeoutSecs = 3, unhealthyThreshold = 3, healthyThreshold = 2 }`，定期 TCP 连接探测本地 `service` 并把状态变化上报服务端；后端 `unhealthy` 时服务端拒绝新访客连接（HTTP 隧道返回通用 503，TCP/HTTPS 直接关闭连接），已建立连接不受影响；`unknown`（没配、或首次探测未出结果）不拦截。状态机带滞后（连续失败 3 次才变 `unhealthy`，连续成功 2 次才恢复）。`GET /api/v1/tunnels` 每条隧道带 `health` 字段（`healthy` / `unhealthy` / `unknown`），隧道卡片显示健康圆点；客户端断开后它的隧道仍列在列表里，`health` 与 `status` 均为 `offline`。隧道定义不变时重注册保持健康状态，改了 `service` 或 `healthCheck` 后回到 `unknown`。上报只接受本会话注册过的隧道、每会话每分钟最多 60 条。**行为变更**：配了 `healthCheck` 的隧道在后端挂掉后会开始拒绝新连接（之前会一直把访客接到挂掉的后端上）；`healthCheck` 配在 udp 或插件隧道上现在启动即拒绝（之前无此配置项）。重连历史与离线客户端内存上限对齐（`seen_clients` 256 / `/metrics` 解耦）在切片 2。
+
+### Fixed
+- 断开客户端的离线记录之前 `tunnel_count` 恒为 0（在 `shutdown()` 排空 `TunnelManager` 之后才读取）：现在断线前先捕获隧道列表，`tunnel_count` 正确，且断开客户端的隧道会继续显示在隧道列表里（`offline`）。
+
+### Security
 - **客户端配置热更新**（#2，切片 2，`--watch`）：`orbien --watch` 运行时改 `orbien.toml` 里的 `[[tunnels]]` 即时生效，不用重启：新增发 `NewTunnel` 注册，删除发 `CloseTunnel`（新连接立即拒绝，已建立的跑完），修改按同名重新注册；没改的隧道会话不断、不重连。文件每 250 毫秒检查一次，内容稳定 300 毫秒后应用（一次编辑保存只触发一次重载；写临时文件再重命名、截断重写、符号链接替换都能识别）。改动被服务端拒绝时（比如端口已被占用）客户端把旧定义重新注册回去，失败记 `ERROR` 日志（桌面端日志面板可见），等下一次文件改动再试；配置写错时本次重载整体拒绝、正在跑的隧道不变，错误不回显文件内容；每次重载都检查配置文件权限（非 0600 警告）。**行为变更**：配置文件里重名的隧道现在启动即拒绝（之前静默只保留一个）；改同端口的隧道时新旧监听切换之间有短暂空隙；只有 `[[tunnels]]` 能热更新，其他设置仍需重启。服务端推送的隧道（#10）与 HTTP/HTTPS 注册中途失败的半注册路由（#6）仍待后续 issue，#2 至此完成。
 
 ### Security

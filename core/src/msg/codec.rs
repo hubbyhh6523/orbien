@@ -61,6 +61,7 @@ pub async fn write_msg<W: AsyncWrite + Unpin>(
         Message::Pong(m) => serde_json::to_vec(m)?,
         Message::UdpPacket(m) => serde_json::to_vec(m)?,
         Message::KickOut(m) => serde_json::to_vec(m)?,
+        Message::HealthReport(m) => serde_json::to_vec(m)?,
         Message::P2pReq(m) => serde_json::to_vec(m)?,
         Message::P2pInfo(m) => serde_json::to_vec(m)?,
         Message::P2pAddr(m) => serde_json::to_vec(m)?,
@@ -129,6 +130,7 @@ pub async fn read_msg_with_limits<R: AsyncRead + Unpin, F: Fn(u8) -> u32>(
         TYPE_PONG => Message::Pong(serde_json::from_slice(&buf)?),
         TYPE_UDP_PACKET => Message::UdpPacket(serde_json::from_slice(&buf)?),
         TYPE_KICK_OUT => Message::KickOut(serde_json::from_slice(&buf)?),
+        TYPE_HEALTH_REPORT => Message::HealthReport(serde_json::from_slice(&buf)?),
         TYPE_P2P_REQ => Message::P2pReq(serde_json::from_slice(&buf)?),
         TYPE_P2P_INFO => Message::P2pInfo(serde_json::from_slice(&buf)?),
         TYPE_P2P_ADDR => Message::P2pAddr(serde_json::from_slice(&buf)?),
@@ -169,6 +171,7 @@ mod tests {
             Message::Pong(m) => serde_json::to_vec(m).unwrap(),
             Message::UdpPacket(m) => serde_json::to_vec(m).unwrap(),
             Message::KickOut(m) => serde_json::to_vec(m).unwrap(),
+            Message::HealthReport(m) => serde_json::to_vec(m).unwrap(),
             Message::P2pReq(m) => serde_json::to_vec(m).unwrap(),
             Message::P2pInfo(m) => serde_json::to_vec(m).unwrap(),
             Message::P2pAddr(m) => serde_json::to_vec(m).unwrap(),
@@ -222,6 +225,7 @@ mod tests {
             bandwidth: 0.0,
             bandwidth_limit_side: "client".into(),
             max_connections: 100,
+            health_check: None,
         }))
         .await;
     }
@@ -251,6 +255,22 @@ mod tests {
             reason: "duplicate login".into(),
         }))
         .await;
+    }
+
+    /// #4: a health report roundtrips, and an old payload without the
+    /// state field is rejected (no silent default to healthy).
+    #[tokio::test]
+    async fn health_report_roundtrip() {
+        roundtrip(Message::HealthReport(HealthReport {
+            tunnel_name: "web".into(),
+            state: HealthState::Unhealthy,
+        }))
+        .await;
+        let json = r#"{"tunnel_name":"web","state":"healthy"}"#;
+        let r: HealthReport = serde_json::from_str(json).unwrap();
+        assert_eq!(r.state, HealthState::Healthy);
+        let bad = r#"{"tunnel_name":"web"}"#;
+        assert!(serde_json::from_str::<HealthReport>(bad).is_err());
     }
 
     #[tokio::test]
@@ -395,6 +415,7 @@ mod tests {
             TYPE_PING,
             TYPE_PONG,
             TYPE_KICK_OUT,
+            TYPE_HEALTH_REPORT,
             TYPE_P2P_REQ,
             TYPE_P2P_INFO,
             TYPE_P2P_ADDR,

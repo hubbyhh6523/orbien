@@ -10,6 +10,7 @@ vi.mock('@/components/PaginationBar.vue', () => ({default: {template: '<div clas
 vi.mock('@/components/TrafficIO.vue',     () => ({default: {template: '<div class="stub-traffic-io"/>',  props: ['trafficIn','trafficOut']}}))
 vi.mock('@/components/AppIcon.vue',       () => ({default: {template: '<span class="stub-app-icon"/>',   props: ['name']}}))
 vi.mock('@/components/StatusBadge.vue',   () => ({default: {template: '<span class="stub-status-badge"/>', props: ['status','label']}}))
+vi.mock('@/components/HealthDot.vue',     () => ({default: {name: 'HealthDot', template: '<span class="stub-health-dot"/>',  props: ['health']}}))
 vi.mock('@/components/EmptyState.vue',    () => ({default: {template: '<div class="stub-empty-state">{{ title }}</div>', props: ['type','title','desc']}}))
 
 // ── stub utils/format ─────────────────────────────────────────────────────────
@@ -357,5 +358,30 @@ describe('Tunnels – delete / kick', () => {
     await wrapper.find('.delete-btn').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/tunnels')
+  })
+})
+
+// ── #4: health dot ──────────────────────────────────────────────────────────────
+describe('Tunnels – health dot', () => {
+  it('passes each tunnel health to HealthDot', async () => {
+    mockStore.tunnels = [
+      makeTunnel({health: 'healthy'}),
+      makeTunnel({name: 'tun-b', type: 'http', health: 'unhealthy'}),
+      makeTunnel({name: 'tun-c', type: 'udp', health: 'offline'}),
+    ]
+    const {wrapper} = await mountTunnels()
+    const dots = wrapper.findAllComponents({name: 'HealthDot'})
+    expect(dots).toHaveLength(3)
+    expect(dots[0].props('health')).toBe('healthy')
+    expect(dots[1].props('health')).toBe('unhealthy')
+    expect(dots[2].props('health')).toBe('offline')
+  })
+
+  it('passes undefined health through when the server is old', async () => {
+    mockStore.tunnels = [makeTunnel()]
+    const {wrapper} = await mountTunnels()
+    const dots = wrapper.findAllComponents({name: 'HealthDot'})
+    expect(dots).toHaveLength(1)
+    expect(dots[0].props('health')).toBeUndefined()
   })
 })

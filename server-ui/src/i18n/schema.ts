@@ -194,6 +194,12 @@ export interface MessageSchema {
         online: string
         offline: string
     }
+    health: {
+        healthy: string
+        unhealthy: string
+        unknown: string
+        offline: string
+    }
     errors: {
         unauthorized: string
         http: string

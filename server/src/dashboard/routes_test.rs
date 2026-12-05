@@ -749,6 +749,7 @@ mod tests {
     #[tokio::test]
     async fn metrics_counts_online_clients_only() {
         use crate::service::OfflineClientRecord;
+        use crate::tunnel::TunnelSummary;
         let state = make_state();
         state
             .svc
@@ -760,7 +761,15 @@ mod tests {
                 arch: "x86_64".into(),
                 client_ip: "10.0.0.1".into(),
                 version: "0.2.0".into(),
-                tunnel_count: 0,
+                tunnel_count: 1,
+                // #4: the tunnel this client had when it disconnected.
+                tunnels: vec![TunnelSummary {
+                    name: "gone-web".into(),
+                    tunnel_type: "tcp".into(),
+                    remote_addr: ":9000".into(),
+                    local_addr: "127.0.0.1:3000".into(),
+                    status: "online".into(),
+                }],
                 disconnected_at: std::time::SystemTime::now(),
             })
             .await;
@@ -773,6 +782,24 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["data"]["clientsOnline"], 0);
         assert_eq!(json["data"]["clientsTotal"], 1);
+        // #4: the offline client's tunnel stays listed, with
+        // health/status `offline` — and it does not count toward the
+        // online-only tunnel type count.
+        let req = Request::get("/api/v1/tunnels").body(Body::empty()).unwrap();
+        let (status, json) = call(state.clone(), req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"]["total"], 1);
+        let items = json["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["name"], "gone-web");
+        assert_eq!(items[0]["health"], "offline");
+        assert_eq!(items[0]["status"], "offline");
+        let req = Request::get("/api/v1/system/stats")
+            .body(Body::empty())
+            .unwrap();
+        let (status, json) = call(state.clone(), req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["data"]["tunnelTypeCount"].get("tcp").is_none());
 
         let req = Request::get("/metrics").body(Body::empty()).unwrap();
         let resp = call_raw(state, req).await;

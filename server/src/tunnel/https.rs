@@ -242,6 +242,23 @@ async fn handle_https_ingress(
         return Err(anyhow!("https tunnel client gone: {}", route.tunnel_name));
     };
 
+    // #4: an unhealthy backend is refused before a data connection is
+    // opened. The SNI gateway cannot return an HTTP status, so the
+    // connection is simply closed (FIN on drop, not RST). Only a
+    // *reported* unhealthy blocks; `unknown` passes through unchanged.
+    if control
+        .health_state(&route.tunnel_name)
+        .await
+        .is_unhealthy()
+    {
+        tracing::debug!(
+            tunnel = %route.tunnel_name,
+            peer = %ingress.peer,
+            "https tunnel unhealthy, closing ingress"
+        );
+        return Ok(());
+    }
+
     let data = control.get_data_conn(&route.tunnel_name).await?;
     let data = control
         .start_data_conn(

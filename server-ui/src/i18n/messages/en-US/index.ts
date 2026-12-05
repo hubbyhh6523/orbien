@@ -196,6 +196,12 @@ const enUS: MessageSchema = {
         online: 'Online',
         offline: 'Offline',
     },
+    health: {
+        healthy: 'Healthy',
+        unhealthy: 'Unhealthy',
+        unknown: 'Unknown',
+        offline: 'Offline',
+    },
     errors: {
         unauthorized: 'Unauthorized — check dashboard.user / password',
         http: '{status} {statusText}',

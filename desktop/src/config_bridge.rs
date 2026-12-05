@@ -400,6 +400,9 @@ pub fn tunnel_from_parts(
         },
         plugin,
         max_connections: 0,
+        // #4: the desktop UI has no health-check settings, so tunnels
+        // created here are never probed and stay `unknown`.
+        health_check: None,
     })
 }
 

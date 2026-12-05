@@ -59,6 +59,8 @@ export interface ClientInfo {
     totalTrafficOut?: number
 }
 
+export type HealthState = 'healthy' | 'unhealthy' | 'unknown' | 'offline'
+
 export interface TunnelInfo {
     name: string
     type: string
@@ -66,6 +68,9 @@ export interface TunnelInfo {
     localAddr: string
     sessionId: string
     status: PresenceStatus
+    /** #4: backend health as last reported by the owning client.
+        Absent from an old server; treat as `unknown`. */
+    health?: HealthState
     todayTrafficIn: number
     todayTrafficOut: number
     activeConnections: number

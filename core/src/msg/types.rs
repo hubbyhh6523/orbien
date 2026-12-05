@@ -29,6 +29,10 @@ pub const TYPE_P2P_INFO: u8 = b'p';
 pub const TYPE_P2P_ADDR: u8 = b'N';
 /// Server → both Clients: "start hole-punching now"
 pub const TYPE_P2P_READY: u8 = b'R';
+/// Client → Server: tunnel health report (#4). Sent only when the
+/// server advertised the `health-report-v1` capability in `LoginResp`,
+/// so a new client never sends an unknown message to an old server.
+pub const TYPE_HEALTH_REPORT: u8 = b'Y';
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Login {
@@ -108,6 +112,13 @@ pub struct LoginResp {
     /// empty from an old server.
     #[serde(default)]
     pub server_proof: String,
+    /// Protocol capabilities this server speaks (#4: `health-report-v1`
+    /// when it accepts `HealthReport`). The client sends capability-gated
+    /// messages only when the server advertised them, so a new client
+    /// never sends an unknown message to an old server. Empty from an
+    /// old server.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -150,6 +161,15 @@ pub struct NewTunnel {
     /// 0 means unlimited (default).
     #[serde(default, rename = "maxConnections")]
     pub max_connections: usize,
+
+    /// Health-check probe settings for this tunnel (#4). The client
+    /// reports the resulting state with `HealthReport`; the server uses
+    /// it (plus the service address) to tell a re-registration with an
+    /// unchanged definition from one with a changed definition.
+    /// `None` (old clients, or no `healthCheck` configured) means the
+    /// tunnel is never probed and its health stays `unknown`.
+    #[serde(default, rename = "healthCheck", skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<crate::config::HealthCheckConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,6 +232,51 @@ pub struct Pong {
 pub struct KickOut {
     #[serde(default)]
     pub reason: String,
+}
+
+/// Health state of one tunnel (#4), as reported by the client and as
+/// exposed by `GET /api/v1/tunnels/:name`. `offline` is server-side
+/// only (the owning client is disconnected) and is never reported by a
+/// client; `unknown` means no probe result yet or no `healthCheck`
+/// configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HealthState {
+    #[default]
+    Unknown,
+    Healthy,
+    Unhealthy,
+    Offline,
+}
+
+impl HealthState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Healthy => "healthy",
+            Self::Unhealthy => "unhealthy",
+            Self::Offline => "offline",
+        }
+    }
+
+    /// Whether this state blocks new visitor connections (#4). Only a
+    /// *reported* unhealthy blocks; `unknown` passes through.
+    pub fn is_unhealthy(&self) -> bool {
+        matches!(self, Self::Unhealthy)
+    }
+}
+
+/// Client → Server: the probe result for one tunnel, as a state (#4).
+/// The client runs the probe loop and the hysteresis state machine and
+/// sends this only when the state *changes* (plus once after login,
+/// when the first probe resolves). The server stores the state, applies
+/// it at the gateways, and exposes it in the dashboard API. Only
+/// `healthy` / `unhealthy` are ever sent; `unknown` is the server-side
+/// initial state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthReport {
+    pub tunnel_name: String,
+    pub state: HealthState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -364,6 +429,7 @@ pub enum Message {
     Pong(Pong),
     UdpPacket(UdpPacket),
     KickOut(KickOut),
+    HealthReport(HealthReport),
     // P2P
     P2pReq(P2pReq),
     P2pInfo(P2pInfo),
@@ -388,6 +454,7 @@ impl Message {
             Self::Pong(_) => TYPE_PONG,
             Self::UdpPacket(_) => TYPE_UDP_PACKET,
             Self::KickOut(_) => TYPE_KICK_OUT,
+            Self::HealthReport(_) => TYPE_HEALTH_REPORT,
             Self::P2pReq(_) => TYPE_P2P_REQ,
             Self::P2pInfo(_) => TYPE_P2P_INFO,
             Self::P2pAddr(_) => TYPE_P2P_ADDR,

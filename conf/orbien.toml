@@ -8,3 +8,16 @@ name = "ssh"
 protocol = "tcp"
 service = "127.0.0.1:22"
 remotePort = 9000
+
+# Tunnel health check (#4): the client probes the local backend with a
+# TCP connect and reports the state to the server; the server refuses
+# new visitor connections while the backend is unhealthy (HTTP: 503,
+# TCP/HTTPS: connection closed) and shows the state in the dashboard.
+# Only `type = "tcp"` is supported in v1; `healthCheck` on a udp or
+# plugin tunnel is rejected at load.
+# [[tunnels]]
+# name = "web"
+# protocol = "http"
+# service = "127.0.0.1:3000"
+# domains = ["app.example.com"]
+# healthCheck = { type = "tcp", intervalSecs = 10, timeoutSecs = 3, unhealthyThreshold = 3, healthyThreshold = 2 }

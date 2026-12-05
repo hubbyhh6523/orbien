@@ -65,6 +65,8 @@ impl Service {
                     error: "challenge authentication failed".into(),
                     resume_token: String::new(),
                     server_proof: String::new(),
+                    // #4: a rejected login advertises no capabilities.
+                    capabilities: Vec::new(),
                 }),
             )
             .await;
@@ -83,6 +85,8 @@ impl Service {
                     error: e.clone(),
                     resume_token: String::new(),
                     server_proof: String::new(),
+                    // #4: a rejected login advertises no capabilities.
+                    capabilities: Vec::new(),
                 }),
             )
             .await;
@@ -141,6 +145,12 @@ impl Service {
                 error: String::new(),
                 resume_token: session_secret.clone(),
                 server_proof,
+                // #4: advertise the capabilities this server speaks.
+                // An old client ignores the unknown field (serde
+                // default on its side is an empty list).
+                capabilities: vec![
+                    crate::tunnel::health::CAPABILITY_HEALTH_REPORT_V1.to_string(),
+                ],
             }),
         )
         .await?;
@@ -179,6 +189,9 @@ impl Service {
 
         // Wire up the P2P broker dispatch hook so the control loop can forward
         // P2pReq / P2pAddr messages to the Service without a circular Arc.
+        // #4: record the capabilities the client advertised, so the
+        // session only accepts health reports it negotiated.
+        control.set_capabilities(login.capabilities.clone());
         let svc_weak = Arc::downgrade(&self);
         let p2p_hook: P2pHandler = Arc::new(move |msg, sid, peer_addr| {
             let svc_weak = svc_weak.clone();
@@ -231,10 +244,15 @@ impl Service {
         let metrics = Arc::clone(&self.metrics);
         let rid = session_id.clone();
         let result = Arc::clone(&control).run().await;
+        // #4: capture the tunnel list BEFORE shutdown drains the
+        // manager. `tunnel_count` after `shutdown()` is always 0, so
+        // the offline record used to claim every disconnected client
+        // had no tunnels.
+        let tunnel_summaries = control.tunnel_summaries().await;
+        let tunnel_count = tunnel_summaries.len();
         control.shutdown().await;
         metrics.close_client();
 
-        let tunnel_count = control.tunnel_count().await;
         let mut map = controls.lock().await;
         if map
             .get(&rid)
@@ -254,6 +272,9 @@ impl Service {
                 client_ip: control.client_ip.clone(),
                 version: control.version.clone(),
                 tunnel_count,
+                // #4: the tunnels this client had, so the dashboard
+                // can keep showing them as `offline`.
+                tunnels: tunnel_summaries,
                 disconnected_at: SystemTime::now(),
             })
             .await;

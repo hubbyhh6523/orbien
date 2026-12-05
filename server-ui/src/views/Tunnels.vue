@@ -5,6 +5,7 @@ import PaginationBar from '@/components/PaginationBar.vue'
 import TrafficIO from '@/components/TrafficIO.vue'
 import AppIcon from '@/components/AppIcon.vue'
 import EmptyState from '@/components/EmptyState.vue'
+import HealthDot from '@/components/HealthDot.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import {useDashboardStore} from '@/stores/dashboard'
 import {useLocale} from '@/composables/useLocale'
@@ -215,6 +216,7 @@ async function onDelete(name: string, evt: Event) {
 
       <div class="tunnel-side">
         <TrafficIO :traffic-in="tunnel.todayTrafficIn" :traffic-out="tunnel.todayTrafficOut"/>
+        <HealthDot :health="tunnel.health"/>
         <StatusBadge
             :status="isOnline(tunnel.status) ? 'online' : 'offline'"
             :label="statusLabel(tunnel.status)"
