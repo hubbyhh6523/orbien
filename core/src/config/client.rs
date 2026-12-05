@@ -168,7 +168,7 @@ fn default_tls_enable() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TunnelConfig {
     pub name: String,
@@ -212,7 +212,7 @@ pub struct TunnelConfig {
     pub max_connections: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PluginConfig {
     #[serde(rename = "type", alias = "plugin_type", alias = "pluginType")]
@@ -275,14 +275,14 @@ pub struct PluginConfig {
     pub idle_timeout_secs: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PluginRequestHeaders {
     #[serde(default)]
     pub set: std::collections::HashMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TunnelTransportConfig {
     #[serde(default)]
@@ -517,9 +517,16 @@ impl ClientConfig {
                 self.transport.heartbeat_interval
             ));
         }
+        // #2 slice 2: the client `--watch` diff is keyed by tunnel name,
+        // so a duplicated name is ambiguous — reject it instead of
+        // silently keeping one of them.
+        let mut seen_names = std::collections::HashSet::new();
         for t in &self.tunnels {
             if t.name.trim().is_empty() {
                 return Err(anyhow!("tunnel name is required"));
+            }
+            if !seen_names.insert(t.name.clone()) {
+                return Err(anyhow!("duplicate tunnel name `{}`", t.name));
             }
             let proto = t.protocol.trim().to_ascii_lowercase();
             if !matches!(proto.as_str(), "tcp" | "udp" | "http" | "https") {
@@ -845,5 +852,26 @@ remotePort = 80
         let dir = std::env::temp_dir();
         let path = dir.join("orbien_nonexistent_xyz.toml");
         assert!(ClientConfig::load(&path).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_tunnel_names() {
+        let mut cfg = sample();
+        cfg.tunnels.push(TunnelConfig {
+            name: "web".into(),
+            protocol: "tcp".into(),
+            service: "127.0.0.1:8080".into(),
+            remote_port: 9001,
+            ..Default::default()
+        });
+        cfg.tunnels.push(TunnelConfig {
+            name: "web".into(),
+            protocol: "tcp".into(),
+            service: "127.0.0.1:8081".into(),
+            remote_port: 9002,
+            ..Default::default()
+        });
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("duplicate tunnel name"), "{err}");
     }
 }

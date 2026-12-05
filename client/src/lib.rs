@@ -7,6 +7,7 @@ mod sanitize;
 mod service;
 mod session_id;
 mod tunnel;
+mod watch;
 
 pub use config_check::check_config;
 pub use handle::{ClientHandle, ClientStatus};

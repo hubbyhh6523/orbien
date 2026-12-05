@@ -2,27 +2,51 @@ use crate::control::{Control, SessionEnd};
 use crate::handle::ClientStatus;
 use crate::sanitize::sanitize_for_logging;
 use crate::session_id;
+use crate::watch::{run_watch_loop, WatchCtx, WatchShared};
 use anyhow::Result;
 use orbien_core::config::ClientConfig;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 const RECONNECT_BASE_SECS: u64 = 1;
 const RECONNECT_MAX_SECS: u64 = 60;
 
+/// Aborts the `--watch` task when the service ends, whatever the exit
+/// path (cancelled, kicked, error): the task is spawned once per `run`
+/// and must not outlive it.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 pub struct Service {
     cfg: ClientConfig,
     config_path: PathBuf,
+    watch: bool,
+    on_remote_removed: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 impl Service {
-    pub fn new(cfg: ClientConfig, config_path: impl Into<PathBuf>) -> Self {
+    pub fn new(
+        cfg: ClientConfig,
+        config_path: impl Into<PathBuf>,
+        watch: bool,
+        on_remote_removed: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Self {
         Self {
             cfg,
             config_path: config_path.into(),
+            watch,
+            on_remote_removed,
         }
     }
 
@@ -38,6 +62,22 @@ impl Service {
         if !session_id.is_empty() {
             tracing::info!(%session_id, "restored persisted session_id");
         }
+
+        // #2 slice 2: the watch task owns the config file across
+        // reconnects. It applies tunnel diffs to the live session and
+        // keeps the shared config in sync, so the next login registers
+        // the file's current state.
+        let watch_shared = Arc::new(WatchShared::new(self.cfg.clone()));
+        let _watch_guard = if self.watch {
+            let shared = Arc::clone(&watch_shared);
+            let path = self.config_path.clone();
+            let watch_cancel = cancel.clone();
+            AbortOnDrop(Some(tokio::spawn(async move {
+                run_watch_loop(path, shared, watch_cancel).await;
+            })))
+        } else {
+            AbortOnDrop(None)
+        };
 
         let mut first_attempt = true;
         let mut backoff_secs = RECONNECT_BASE_SECS;
@@ -56,20 +96,46 @@ impl Service {
                 on_status(ClientStatus::Reconnecting);
             }
 
+            // The config for this login: the watched (current) one when
+            // `--watch` is on, the startup one otherwise.
+            let cfg = if self.watch {
+                watch_shared.cfg_snapshot()
+            } else {
+                self.cfg.clone()
+            };
+            // One op channel per session. The sender is installed only
+            // once login has registered all tunnels (in `on_connected`),
+            // so a watch op can never race the login's own registrations.
+            let (watch_tx, watch_rx) = if self.watch {
+                let (tx, rx) = mpsc::channel(32);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let watch_shared_install = Arc::clone(&watch_shared);
+
             let end = Control::start(
-                &self.cfg,
+                &cfg,
                 session_id.clone(),
                 &self.config_path,
                 cancel.clone(),
                 || {
                     on_status(ClientStatus::Running);
                     on_log("INFO  connected to server".into());
+                    if let Some(tx) = watch_tx {
+                        watch_shared_install.set_session_tx(Some(tx));
+                    }
                 },
                 Arc::clone(&on_tunnel_remote),
+                watch_rx.map(|rx| WatchCtx {
+                    rx,
+                    on_remote_removed: Arc::clone(&self.on_remote_removed),
+                }),
             )
             .await;
 
             on_remotes_clear();
+            watch_shared.set_session_tx(None);
 
             match end {
                 Ok(SessionEnd::Kicked {
