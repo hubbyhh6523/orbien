@@ -14,7 +14,11 @@ const healthLoading = ref(false)
 const healthError = ref('')
 
 const reloading = ref(false)
-const reloadResult = ref<{ changed: string[]; ts: string } | null>(null)
+const reloadResult = ref<{
+    applied: string[]
+    requiresRestart: string[]
+    ts: string
+} | null>(null)
 const reloadError = ref('')
 
 // ── lifecycle ───────────────────────────────────────────────────────────
@@ -46,7 +50,8 @@ async function doReload() {
     try {
         const resp = await reloadConfig()
         reloadResult.value = {
-            changed: resp.changed,
+            applied: resp.applied,
+            requiresRestart: resp.requiresRestart,
             ts: new Date().toLocaleTimeString(),
         }
     } catch (e: any) {
@@ -147,13 +152,19 @@ function formatUptime(secs: number): string {
             <div v-if="reloadResult" class="reload-result ok">
                 <strong>{{ t('settings.reloadSuccess') }}</strong>
                 <span class="ts">{{ reloadResult.ts }}</span>
-                <template v-if="reloadResult.changed.length">
-                    <p class="changed-label">{{ t('settings.changedKeys') }}</p>
+                <template v-if="reloadResult.applied.length">
+                    <p class="changed-label">{{ t('settings.appliedKeys') }}</p>
                     <ul class="changed-list">
-                        <li v-for="k in reloadResult.changed" :key="k" class="mono">{{ k }}</li>
+                        <li v-for="k in reloadResult.applied" :key="k" class="mono">{{ k }}</li>
                     </ul>
                 </template>
-                <p v-else class="muted-text">{{ t('settings.noChanges') }}</p>
+                <template v-if="reloadResult.requiresRestart.length">
+                    <p class="changed-label">{{ t('settings.restartKeys') }}</p>
+                    <ul class="changed-list">
+                        <li v-for="k in reloadResult.requiresRestart" :key="k" class="mono">{{ k }}</li>
+                    </ul>
+                </template>
+                <p v-if="!reloadResult.applied.length && !reloadResult.requiresRestart.length" class="muted-text">{{ t('settings.noChanges') }}</p>
             </div>
 
             <p v-if="reloadError" class="error-text">{{ reloadError }}</p>

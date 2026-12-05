@@ -76,6 +76,13 @@ fn load_server_config(args: &Args) -> Result<ServerConfig> {
     {
         tracing::info!(config = %path, "loading config");
         let mut cfg = ServerConfig::load(path)?;
+        // #2: the file holds secrets — warn at startup when it is
+        // readable by anyone but its owner (expected mode 0600).
+        if let Some(w) =
+            orbien_core::config::config_file_permission_warning(std::path::Path::new(path))
+        {
+            orbien_core::config::print_config_warnings(&[w]);
+        }
         // Inject the resolved path so that POST /api/v1/config/reload can
         // re-read the file without the caller supplying it every time.
         cfg.dashboard.config_file = Some(path.to_string());

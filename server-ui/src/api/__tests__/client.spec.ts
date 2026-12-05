@@ -342,7 +342,7 @@ describe('fetchSystemTokens', () => {
 
 describe('reloadConfig', () => {
   it('sends POST to /api/v1/config/reload', async () => {
-    const spy = mockFetch(200, {code: 200, msg: 'ok', data: {changed: []}})
+    const spy = mockFetch(200, {code: 200, msg: 'ok', data: {changed: [], applied: [], requiresRestart: []}})
     vi.stubGlobal('fetch', spy)
     const {reloadConfig} = await importClient()
     await reloadConfig().catch(() => {})
@@ -353,7 +353,7 @@ describe('reloadConfig', () => {
   })
 
   it('never sends configPath', async () => {
-    const spy = mockFetch(200, {code: 200, msg: 'ok', data: {changed: ['auth']}})
+    const spy = mockFetch(200, {code: 200, msg: 'ok', data: {changed: ['auth'], applied: ['auth'], requiresRestart: []}})
     vi.stubGlobal('fetch', spy)
     const {reloadConfig} = await importClient()
     await reloadConfig().catch(() => {})
@@ -367,7 +367,7 @@ describe('reloadConfig', () => {
   })
 
   it('returns ConfigReloadResp on success', async () => {
-    const resp = {changed: ['auth', 'listen']}
+    const resp = {changed: ['auth', 'listen'], applied: ['auth'], requiresRestart: ['listen']}
     vi.stubGlobal('fetch', mockFetch(200, {code: 200, msg: 'ok', data: resp}))
     const {reloadConfig} = await importClient()
     await expect(reloadConfig()).resolves.toEqual(resp)
@@ -380,7 +380,7 @@ describe('reloadConfig', () => {
   })
 
   it('passes credentials: include', async () => {
-    const spy = mockFetch(200, {code: 200, msg: 'ok', data: {added: [], removed: [], modified: []}})
+    const spy = mockFetch(200, {code: 200, msg: 'ok', data: {changed: [], applied: [], requiresRestart: []}})
     vi.stubGlobal('fetch', spy)
     const {reloadConfig} = await importClient()
     await reloadConfig().catch(() => {})

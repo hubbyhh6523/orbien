@@ -442,3 +442,98 @@ async fn reload_api_keys_bad_key_is_atomic() {
         StatusCode::OK
     );
 }
+
+// ── #2: baseline tracking + applied/requiresRestart ───────────────────────
+
+const STABLE_POLICY: &str = "[[auth.token_policies]]\ntoken = 'stable-token'\nallowed_tunnels = ['db']\nallowed_protocols = ['tcp']\nallowed_remote_ports = [3306]\n";
+
+/// Build a fresh state from the INITIAL file, replace the file with
+/// `text`, reload once, and return the response. Each case starts from
+/// the startup config, so the baseline cannot leak between cases.
+async fn reload_fresh(text: &str) -> (StatusCode, Value) {
+    let (state, file) = state();
+    std::fs::write(&file.0, text).unwrap();
+    let out = reload(Arc::clone(&state)).await;
+    drop(file);
+    out
+}
+
+fn assert_report(result: &Value, changed: &[&str], applied: &[&str], restart: &[&str]) {
+    assert_eq!(result["data"]["changed"], json!(changed), "{result}");
+    assert_eq!(result["data"]["applied"], json!(applied), "{result}");
+    assert_eq!(
+        result["data"]["requiresRestart"],
+        json!(restart),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn reload_baseline_tracks_last_applied_not_startup() {
+    let (state, file) = state();
+    // Change A: the deny list.
+    std::fs::write(
+        &file.0,
+        format!("denySrcCidrs = ['10.0.0.0/8']\n{STABLE_POLICY}"),
+    )
+    .unwrap();
+    let (status, result) = reload(Arc::clone(&state)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_report(&result, &["accessPolicy"], &["accessPolicy"], &[]);
+    // Change B on top of A: the second reload mentions only B — the
+    // first change must not repeat.
+    std::fs::write(
+        &file.0,
+        format!("denySrcCidrs = ['10.0.0.0/8']\nlisten = '127.0.0.1:19527'\n{STABLE_POLICY}"),
+    )
+    .unwrap();
+    let (status, result) = reload(Arc::clone(&state)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_report(&result, &["listen"], &[], &["listen"]);
+    // No further change: all three lists are empty.
+    let (status, result) = reload(Arc::clone(&state)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_report(&result, &[], &[], &[]);
+}
+
+#[tokio::test]
+async fn reload_report_classifies_applied_and_requires_restart() {
+    // Token policies only: applied, no restart.
+    let (status, result) = reload_fresh(
+        "[[auth.token_policies]]\ntoken = 'next-token'\nallowed_tunnels = ['db']\nallowed_protocols = ['tcp']\nallowed_remote_ports = [5432]\n",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_report(&result, &["auth"], &["auth"], &[]);
+    // Shared login token only: needs a restart (login reads the frozen
+    // startup config), must not be claimed as applied.
+    let (status, result) = reload_fresh(&format!(
+        "[auth]\ntoken = 'a-shared-token-for-test-0123456789abcdef'\n{STABLE_POLICY}"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_report(&result, &["auth"], &[], &["auth"]);
+    // Deny list only: applied under the new `accessPolicy` key (it used
+    // to be invisible — `changed: []`).
+    let (status, result) =
+        reload_fresh(&format!("denySrcCidrs = ['10.0.0.0/8']\n{STABLE_POLICY}")).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_report(&result, &["accessPolicy"], &["accessPolicy"], &[]);
+    // Listen only: needs a restart.
+    let (status, result) =
+        reload_fresh(&format!("listen = '127.0.0.1:19527'\n{STABLE_POLICY}")).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_report(&result, &["listen"], &[], &["listen"]);
+    // Mixed: policies applied, listen needs a restart; `changed` keeps
+    // the fixed bucket order (listen before auth).
+    let (status, result) = reload_fresh(
+        "listen = '127.0.0.1:19527'\n[[auth.token_policies]]\ntoken = 'next-token'\nallowed_tunnels = ['db']\nallowed_protocols = ['tcp']\nallowed_remote_ports = [5432]\n",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_report(&result, &["listen", "auth"], &["auth"], &["listen"]);
+    // Gateway port only: needs a restart.
+    let (status, result) = reload_fresh(&format!("httpGwPort = 8081\n{STABLE_POLICY}")).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_report(&result, &["gateway"], &[], &["gateway"]);
+}

@@ -30,6 +30,11 @@ fn main() -> Result<()> {
     tracing::info!(config = %config_path.display(), "loading config");
 
     let cfg = orbien_client::ClientConfig::load(&config_path)?;
+    // #2: the file holds the login token — warn at startup when it is
+    // readable by anyone but its owner (expected mode 0600).
+    if let Some(w) = orbien_core::config::config_file_permission_warning(&config_path) {
+        orbien_core::config::print_config_warnings(&[w]);
+    }
     orbien_client::check_config(&cfg)?;
     orbien_core::config::print_config_warnings(&cfg.risk_warnings());
     if args.check_config {

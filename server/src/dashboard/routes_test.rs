@@ -1109,12 +1109,20 @@ mod tests {
             .finish();
         let dispatch = tracing::dispatcher::Dispatch::new(subscriber);
         let _guard = tracing::dispatcher::set_default(&dispatch);
-        // Prime the `audit::event` callsite under this dispatcher:
-        // tracing caches callsite interest on first evaluation, and an
-        // audit callsite first hit by another test — with no dispatcher
-        // installed — is cached as uninterested, so this subscriber
-        // would silently miss its events. The priming event is discarded
-        // before the test body runs.
+        // Rebuild the callsite interest cache with the capture
+        // dispatcher installed: `Dispatch::new` above already rebuilds,
+        // but the rebuild it triggers runs before `set_default`, so a
+        // callsite first evaluated by another test — with no dispatcher
+        // installed — can stay cached as uninterested. Rebuilding here,
+        // with this thread's capture dispatcher current, repairs that.
+        // (Windows CI lost `audit_config_reload_failure_records_event`
+        // this way once: the event never reached the buffer. The
+        // `audit_capture_survives_poisoned_interest_cache` test below
+        // guards the mechanism; it is deterministic only when run
+        // alone, see its doc comment.)
+        tracing::callsite::rebuild_interest_cache();
+        // Prime the `audit::event` callsite under this dispatcher: the
+        // priming event is discarded before the test body runs.
         crate::dashboard::audit::event(
             "probe",
             &crate::dashboard::audit::AuditActor::login("password", "probe"),
@@ -1127,6 +1135,40 @@ mod tests {
         drop(_guard);
         let bytes = buf.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    /// Regression test for the tracing callsite-interest race (Windows
+    /// CI): an audit event emitted with no dispatcher installed poisons
+    /// the callsite cache as "never", and a later `capture_audit` must
+    /// still capture events. Run alone
+    /// (`cargo test -p orbien-server --bin orbien-server
+    /// dashboard::routes_test::tests::audit_capture_survives_poisoned_interest_cache
+    /// -- --exact`) it is deterministic: this test is the first
+    /// evaluation of the callsite in the process. In the full suite it
+    /// passes vacuously when another test already primed the cache —
+    /// the alone-run is the real check.
+    #[tokio::test(flavor = "current_thread")]
+    async fn audit_capture_survives_poisoned_interest_cache() {
+        // Poison: emit with no dispatcher installed (the global default
+        // is disabled), so the callsite caches interest "never".
+        crate::dashboard::audit::event(
+            "poison",
+            &crate::dashboard::audit::AuditActor::login("password", "poison"),
+            "poison",
+            "success",
+            None,
+        );
+        let out = capture_audit(|| async {
+            crate::dashboard::audit::event(
+                "probe2",
+                &crate::dashboard::audit::AuditActor::login("password", "probe2"),
+                "probe2",
+                "success",
+                None,
+            );
+        })
+        .await;
+        assert!(out.contains("probe2"), "got: {out}");
     }
 
     async fn login(state: Arc<DashState>, body: &str) -> (StatusCode, Value) {
@@ -1276,6 +1318,9 @@ mod tests {
             trusted_proxies: vec![],
         });
         let out = capture_audit(|| async {
+            // Change the deny list before reloading, so the audit entry
+            // has a changed key to carry.
+            std::fs::write(&file.0, "denySrcCidrs = ['10.0.0.0/8']\n").unwrap();
             let req = Request::builder()
                 .method("POST")
                 .uri("/api/v1/config/reload")
@@ -1288,6 +1333,8 @@ mod tests {
         .await;
         assert!(out.contains("config.reload"), "got: {out}");
         assert!(out.contains("success"), "got: {out}");
+        // #2: the changed keys travel in the audit event (names only).
+        assert!(out.contains("accessPolicy"), "got: {out}");
     }
 
 }

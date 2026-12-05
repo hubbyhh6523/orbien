@@ -258,12 +258,20 @@ components:
           items: { $ref: '#/components/schemas/TokenMetricsItem' }
     ConfigReloadResp:
       type: object
-      required: [changed]
+      required: [changed, applied, requiresRestart]
       properties:
         changed:
           type: array
           items: { type: string }
-          description: Top-level config keys that changed; empty means no observable change.
+          description: Top-level config keys that changed; empty means no observable change. Deprecated — prefer `applied` / `requiresRestart`.
+        applied:
+          type: array
+          items: { type: string }
+          description: Changed keys that took effect without a restart (token policies, deny/PROXY settings, API keys).
+        requiresRestart:
+          type: array
+          items: { type: string }
+          description: Changed keys that need a process restart to take effect (listen, ports, root_domain, gateway settings, the shared login token, …).
     AuthStatus:
       type: object
       required: [webauthn, password]
@@ -693,9 +701,11 @@ paths:
       summary: Re-read the config file recorded at startup.
       description: |
         The request body is ignored — no caller-chosen path is ever
-        read. Returns the top-level config keys that changed. A bad
-        config fails the whole reload atomically (422); error messages
-        never echo a file path or a line of the file.
+        read. Returns the top-level config keys that changed, split
+        into `applied` (took effect without a restart) and
+        `requiresRestart` (needs a process restart). A bad config fails
+        the whole reload atomically (422); error messages never echo a
+        file path or a line of the file.
       responses:
         '200':
           description: Config re-read.
@@ -710,7 +720,7 @@ paths:
               example:
                 code: 200
                 msg: success
-                data: { changed: [dashboard] }
+                data: { changed: [dashboard], applied: [], requiresRestart: [dashboard] }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }

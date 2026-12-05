@@ -286,23 +286,34 @@ async fn config_reload(
         return err_resp(
             400,
             "no config file path recorded at startup; reload is unavailable",
-            ConfigReloadResp { changed: vec![] },
+            ConfigReloadResp {
+                changed: vec![],
+                applied: vec![],
+                requires_restart: vec![],
+            },
         );
     };
 
     match state.svc.reload_config_file(&path).await {
-        Ok(changed) => {
-            tracing::info!(path = %path, ?changed, "config reloaded via dashboard");
-            audit::event(
+        Ok(report) => {
+            tracing::info!(path = %path, ?report.changed, "config reloaded via dashboard");
+            // #2: the audit entry carries the changed keys (names only,
+            // never values) alongside the outcome.
+            audit::event_detail(
                 "config.reload",
                 &AuditActor::from_request(&req),
                 "config",
                 "success",
                 audit::peer_of(&req),
+                &report.changed.join(","),
             );
             (
                 StatusCode::OK,
-                Json(ApiResponse::ok(ConfigReloadResp { changed })),
+                Json(ApiResponse::ok(ConfigReloadResp {
+                    changed: report.changed,
+                    applied: report.applied,
+                    requires_restart: report.requires_restart,
+                })),
             )
         }
         Err(e) => {
@@ -314,7 +325,15 @@ async fn config_reload(
                 "failure",
                 audit::peer_of(&req),
             );
-            err_resp(422, reload_error_msg(&e), ConfigReloadResp { changed: vec![] })
+            err_resp(
+                422,
+                reload_error_msg(&e),
+                ConfigReloadResp {
+                    changed: vec![],
+                    applied: vec![],
+                    requires_restart: vec![],
+                },
+            )
         }
     }
 }

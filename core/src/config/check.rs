@@ -1,8 +1,34 @@
 use super::{ClientConfig, ServerConfig};
+use std::path::Path;
 
 pub fn print_config_warnings(warnings: &[String]) {
     for warning in warnings {
         eprintln!("warning: {warning}");
+    }
+}
+
+/// #2: both config files hold secrets (the shared login token, per-token
+/// policies, the dashboard password), so they are expected to be readable
+/// only by their owner (mode 0600). Returns a warning when group or others
+/// have any access; `None` when the mode is fine, the metadata cannot be
+/// read, or the platform has no Unix permission bits (Windows).
+pub fn config_file_permission_warning(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Some(format!(
+                "[config-permissions] config file '{}' has mode {mode:03o}; it holds secrets and should be readable only by its owner (0600)",
+                path.display()
+            ));
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -159,5 +185,35 @@ impl ClientConfig {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_warning_flags_group_readable_file() {
+        // Unix-only behaviour: no permission bits exist on Windows.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("orbien-perm-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("c.toml");
+            std::fs::write(&path, "").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let warning = config_file_permission_warning(&path).expect("0644 warns");
+            assert!(warning.contains("644"), "{warning}");
+            assert!(warning.contains("0600"), "{warning}");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(config_file_permission_warning(&path).is_none());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let path = Path::new("c.toml");
+            assert!(config_file_permission_warning(path).is_none());
+        }
     }
 }
