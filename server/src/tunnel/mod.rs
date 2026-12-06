@@ -8,6 +8,7 @@ mod http;
 mod https;
 mod manager;
 mod tcp;
+mod tcpmux;
 mod udp;
 
 pub use gw::HttpGw;
@@ -16,4 +17,5 @@ pub use http::{run_http_gw_listener, HttpTunnel};
 pub use https::{run_https_gw_listener, HttpsGw, HttpsTunnel};
 pub use manager::{format_local_addr, RegisteredTunnel, TunnelManager, TunnelSummary};
 pub use tcp::TcpTunnel;
+pub use tcpmux::{TcpMux, TcpMuxTunnel};
 pub use udp::UdpTunnel;

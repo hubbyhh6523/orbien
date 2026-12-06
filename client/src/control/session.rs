@@ -475,6 +475,10 @@ impl Control {
                     name = %p.name, service = %p.service,
                     remote_port = p.remote_port, "sent NewTunnel udp"
                 ),
+                "tcpmux" => tracing::info!(
+                    name = %p.name, service = %p.service,
+                    remote_port = p.remote_port, "sent NewTunnel tcpmux"
+                ),
                 "http" => tracing::info!(
                     name = %p.name, service = %p.service,
                     domains = ?p.domains, "sent NewTunnel http"
@@ -1273,7 +1277,7 @@ fn new_tunnel_msg(p: &orbien_core::config::TunnelConfig) -> Result<Message> {
             p.name
         ));
     }
-    if p.remote_port == 0 && matches!(p.protocol.as_str(), "tcp" | "udp") {
+    if p.remote_port == 0 && matches!(p.protocol.as_str(), "tcp" | "udp" | "tcpmux") {
         return Err(anyhow!(
             "tunnel `{}` type {} requires remotePort > 0",
             p.name,
@@ -1287,6 +1291,13 @@ fn new_tunnel_msg(p: &orbien_core::config::TunnelConfig) -> Result<Message> {
         )),
         "udp" => Message::NewTunnel(new_tunnel_base(
             &p.name, "udp", p.remote_port as i32,
+            &local_ip, local_port, &p.transport, p.max_connections, |_| {},
+        )),
+        // #6 slice 2: a tcpmux tunnel registers like a TCP tunnel on
+        // the shared port; the server routes visitors by the prefix
+        // line instead of binding a dedicated listener.
+        "tcpmux" => Message::NewTunnel(new_tunnel_base(
+            &p.name, "tcpmux", p.remote_port as i32,
             &local_ip, local_port, &p.transport, p.max_connections, |_| {},
         )),
         "http" => Message::NewTunnel(new_tunnel_base(

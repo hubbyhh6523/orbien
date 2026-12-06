@@ -17,6 +17,8 @@ vi.mock('@/components/EmptyState.vue',    () => ({default: {template: '<div clas
 vi.mock('@/utils/format', () => ({
   formatTunnelEndpoint: (_type: string, addr: string) => addr ?? '',
   isHttpTunnelType: (type: string) => type === 'http' || type === 'https',
+  isSharedPortTunnelType: (type: string) =>
+    type === 'http' || type === 'https' || type === 'tcpmux',
 }))
 
 // ── mock useLocale ────────────────────────────────────────────────────────────
@@ -111,9 +113,9 @@ describe('Tunnels – empty state', () => {
 
 // ── filter chips ──────────────────────────────────────────────────────────────
 describe('Tunnels – filter chips', () => {
-  it('renders 6 protocol filter chips (all,tcp,udp,http,https,socks5)', async () => {
+  it('renders 7 protocol filter chips (all,tcp,udp,http,https,socks5,tcpmux)', async () => {
     const {wrapper} = await mountTunnels()
-    expect(wrapper.findAll('.filter-chip')).toHaveLength(6)
+    expect(wrapper.findAll('.filter-chip')).toHaveLength(7)
   })
 
   it('all chip is active by default', async () => {
@@ -397,6 +399,18 @@ describe('Tunnels – shared-port badge', () => {
     const {wrapper} = await mountTunnels()
     const badges = wrapper.findAll('.tunnel-shared')
     expect(badges).toHaveLength(2)
+    expect(badges[0].text()).toBe('tunnels.sharedPort')
+  })
+
+  // #6 slice 2: tcpmux tunnels share a port too, so they get the badge.
+  it('shows the shared-port badge on tcpmux tunnels', async () => {
+    mockStore.tunnels = [
+      makeTunnel({name: 'tun-mux', type: 'tcpmux'}),
+      makeTunnel({name: 'tun-tcp', type: 'tcp'}),
+    ]
+    const {wrapper} = await mountTunnels()
+    const badges = wrapper.findAll('.tunnel-shared')
+    expect(badges).toHaveLength(1)
     expect(badges[0].text()).toBe('tunnels.sharedPort')
   })
 })

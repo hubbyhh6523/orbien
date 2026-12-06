@@ -36,6 +36,11 @@ fn make_control(session_id: &str) -> (Arc<Control>, DuplexStream) {
         crate::access::AccessPolicy::from_server_config(&cfg)
             .expect("default config builds an access policy"),
     )));
+    let tcp_mux = Arc::new(crate::tunnel::TcpMux::new(
+        "127.0.0.1".to_string(),
+        Arc::clone(&access),
+        &cfg.limits,
+    ));
     let control = Arc::new(Control::new(
         session_id.into(),
         boxed_stream(stream),
@@ -43,6 +48,7 @@ fn make_control(session_id: &str) -> (Arc<Control>, DuplexStream) {
         1,
         None,
         None,
+        tcp_mux,
         access,
         "user".into(),
         "host".into(),

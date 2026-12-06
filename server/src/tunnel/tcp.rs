@@ -5,6 +5,7 @@ use anyhow::Result;
 use orbien_core::limit::{maybe_limit, BandwidthLimiter};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
@@ -147,6 +148,40 @@ async fn handle_ingress(
     access: Arc<AccessPolicy>,
 ) -> Result<()> {
     let ingress = prepare_ingress(stream, peer, &access).await?;
+    handle_prepared_ingress(
+        control,
+        tunnel_name,
+        ingress.stream,
+        ingress.peer,
+        ingress.source,
+        ingress.local,
+        limiter,
+        "tcp",
+    )
+    .await
+}
+
+/// Shared tail of TCP ingress (#6 slice 2): the visitor connection is
+/// already prepared (PROXY protocol / deny rules applied) and any bytes
+/// buffered past a routing prefix are already prepended to the stream
+/// via `PrefixedStream`, so this only gates, opens the data connection
+/// and joins the two streams. The stream is generic so callers may
+/// pass a nested `PrefixedStream` (like the HTTPS gateway does);
+/// `tunnel_type` labels the metrics.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_prepared_ingress<S>(
+    control: Arc<Control>,
+    tunnel_name: &str,
+    stream: S,
+    peer: std::net::SocketAddr,
+    source: std::net::SocketAddr,
+    local: Option<std::net::SocketAddr>,
+    limiter: Option<Arc<BandwidthLimiter>>,
+    tunnel_type: &str,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // #4: an unhealthy backend is refused before a data connection is
     // opened. Closing the accepted stream is the only signal TCP can
     // give: the drop sends FIN (not RST — the client sees a clean
@@ -155,7 +190,7 @@ async fn handle_ingress(
     if control.health_state(tunnel_name).await.is_unhealthy() {
         tracing::debug!(
             tunnel = %tunnel_name,
-            peer = %ingress.peer,
+            peer = %peer,
             "tcp tunnel unhealthy, closing ingress"
         );
         return Ok(());
@@ -165,13 +200,10 @@ async fn handle_ingress(
         .start_data_conn(
             data,
             tunnel_name,
-            ingress.source.ip().to_string(),
-            ingress.source.port(),
-            ingress
-                .local
-                .map(|a| a.ip().to_string())
-                .unwrap_or_default(),
-            ingress.local.map(|a| a.port()).unwrap_or(0),
+            source.ip().to_string(),
+            source.port(),
+            local.map(|a| a.ip().to_string()).unwrap_or_default(),
+            local.map(|a| a.port()).unwrap_or(0),
         )
         .await?;
 
@@ -179,17 +211,17 @@ async fn handle_ingress(
 
     tracing::debug!(
         tunnel = %tunnel_name,
-        peer = %ingress.peer,
-        source = %ingress.source,
+        peer = %peer,
+        source = %source,
         "joining ingress <-> data"
     );
     let idle_timeout = control.idle_timeout();
     let _ = metrics::join_and_record_idle(
         &control.metrics,
         tunnel_name,
-        "tcp",
-        Some(ingress.source),
-        ingress.stream,
+        tunnel_type,
+        Some(source),
+        stream,
         data,
         idle_timeout,
     )

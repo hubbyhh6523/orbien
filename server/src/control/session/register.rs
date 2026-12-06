@@ -2,7 +2,8 @@ use super::Control;
 use crate::metrics::ServerMetrics;
 use crate::sanitize::sanitize_for_logging;
 use crate::tunnel::{
-    format_local_addr, HttpTunnel, HttpsTunnel, RegisteredTunnel, TcpTunnel, UdpTunnel,
+    format_local_addr, HttpTunnel, HttpsTunnel, RegisteredTunnel, TcpMuxTunnel, TcpTunnel,
+    UdpTunnel,
 };
 use anyhow::{anyhow, Result};
 use orbien_core::msg::{self, CloseTunnel, Message, NewTunnel, NewTunnelResp};
@@ -84,6 +85,7 @@ impl Control {
         )?;
         match np.protocol.as_str() {
             "tcp" => self.register_tcp_tunnel(np).await,
+            "tcpmux" => self.register_tcpmux_tunnel(np).await,
             "http" => self.register_http_tunnel(np).await,
             "https" => self.register_https_tunnel(np).await,
             "udp" => self.register_udp_tunnel(np).await,
@@ -144,6 +146,46 @@ impl Control {
             .await;
         self.note_tunnel_registered(&name, "tcp");
         tracing::info!(tunnel = %np.tunnel_name, port = remote_port, "tcp tunnel registered");
+        Ok(remote_addr)
+    }
+
+    async fn register_tcpmux_tunnel(self: &Arc<Self>, np: &NewTunnel) -> Result<String> {
+        if np.remote_port <= 0 || np.remote_port > 65535 {
+            return Err(anyhow!("invalid remote_port"));
+        }
+
+        let limiter = orbien_core::limit::limiter_if_side(
+            np.bandwidth,
+            &np.bandwidth_limit_side,
+            orbien_core::limit::BandwidthLimitSide::Server,
+        )?;
+        if let Some(ref l) = limiter {
+            tracing::info!(
+                tunnel = %np.tunnel_name,
+                bytes_per_sec = l.bytes_per_sec(),
+                mode = "server",
+                "bandwidth limit enabled"
+            );
+        }
+
+        let name = np.tunnel_name.clone();
+        // #6 slice 2: no tm.remove here — TcpMux::register is atomic
+        // (a name conflict adds no route), and TunnelManager::insert
+        // below closes the old tunnel only after the new one succeeds,
+        // so a failed registration keeps the previous tunnel of the
+        // same name, like HTTP/HTTPS.
+        let tunnel =
+            TcpMuxTunnel::register(np, Arc::clone(self), Arc::clone(&self.tcp_mux), limiter)
+                .await?;
+
+        let remote_addr = format!(":{}", np.remote_port);
+        let local_addr = format_local_addr(&np.local_ip, np.local_port);
+        let mut tm = self.tunnels.lock().await;
+        let _ = tm
+            .insert(name.clone(), RegisteredTunnel::TcpMux(tunnel), local_addr)
+            .await;
+        self.note_tunnel_registered(&name, "tcpmux");
+        tracing::info!(tunnel = %np.tunnel_name, port = np.remote_port, "tcpmux tunnel registered");
         Ok(remote_addr)
     }
 

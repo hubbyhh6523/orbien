@@ -175,6 +175,7 @@ impl Service {
             pool_count,
             self.http_gw.clone(),
             self.https_gw.clone(),
+            Arc::clone(&self.tcp_mux),
             Arc::clone(&self.access),
             login.user.clone(),
             login.hostname.clone(),

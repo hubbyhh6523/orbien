@@ -226,6 +226,11 @@ mod tests {
             crate::access::AccessPolicy::from_server_config(&cfg)
                 .expect("default config builds an access policy"),
         )));
+        let tcp_mux = Arc::new(crate::tunnel::TcpMux::new(
+            "127.0.0.1".to_string(),
+            Arc::clone(&access),
+            &cfg.limits,
+        ));
         (
             Arc::new(Control::new(
                 "test-session".into(),
@@ -234,6 +239,7 @@ mod tests {
                 pool_count,
                 None,
                 None,
+                tcp_mux,
                 access,
                 "user".into(),
                 "host".into(),

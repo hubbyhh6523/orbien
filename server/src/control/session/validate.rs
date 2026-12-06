@@ -75,7 +75,10 @@ pub fn validate_login(login: &Login) -> Result<(), String> {
     Ok(())
 }
 
-fn valid_tunnel_name(name: &str) -> bool {
+/// Tunnel names are at most 64 chars of `[A-Za-z0-9_-]` (#11). The
+/// TCPMUX prefix parser (#6 slice 2) reuses this rule, so a prefix
+/// line can never address a name registration could not have created.
+pub fn valid_tunnel_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_TUNNEL_NAME_LEN
         && name

@@ -8,7 +8,7 @@ use crate::metrics::{MemMetrics, ServerMetrics};
 use crate::service::ReconnectReason;
 use orbien_core::ratelimit::LogThrottle;
 use crate::tunnel::{
-    definition_hash, HealthStore, HttpGw, HttpsGw, TunnelManager, TunnelSummary,
+    definition_hash, HealthStore, HttpGw, HttpsGw, TcpMux, TunnelManager, TunnelSummary,
 };
 use anyhow::{anyhow, Result};
 use orbien_core::config::ServerConfig;
@@ -78,6 +78,9 @@ pub struct Control {
     pool_count: usize,
     http_gw: Option<Arc<HttpGw>>,
     https_gw: Option<Arc<HttpsGw>>,
+    /// #6 slice 2: the shared TCPMUX registry (one per server, unlike
+    /// the http/https gateways which are port-gated and optional).
+    tcp_mux: Arc<TcpMux>,
     /// Live policy reference (#11): registrations read the current policy
     /// on every call, so a reload applies to existing sessions immediately
     /// instead of only to sessions logged in after the reload.
@@ -124,6 +127,7 @@ impl Control {
         pool_count: usize,
         http_gw: Option<Arc<HttpGw>>,
         https_gw: Option<Arc<HttpsGw>>,
+        tcp_mux: Arc<TcpMux>,
         access: Arc<RwLock<Arc<AccessPolicy>>>,
         user: String,
         hostname: String,
@@ -175,6 +179,7 @@ impl Control {
             pool_count: pool_count.max(1),
             http_gw,
             https_gw,
+            tcp_mux,
             access,
             token_id,
             session_secret,

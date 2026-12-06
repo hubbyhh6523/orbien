@@ -598,7 +598,10 @@ impl ClientConfig {
                 return Err(anyhow!("duplicate tunnel name `{}`", t.name));
             }
             let proto = t.protocol.trim().to_ascii_lowercase();
-            if !matches!(proto.as_str(), "tcp" | "udp" | "http" | "https") {
+            if !matches!(
+                proto.as_str(),
+                "tcp" | "udp" | "http" | "https" | "tcpmux"
+            ) {
                 return Err(anyhow!(
                     "tunnel `{}` unsupported protocol {:?}",
                     t.name,
@@ -621,9 +624,9 @@ impl ClientConfig {
                 ));
             }
             // #4: a health check probes the local TCP service, so it
-            // only makes sense on tcp/http/https tunnels with a local
-            // backend. UDP has no TCP service to connect to, and a
-            // plugin tunnel's backend is the plugin itself — reject
+            // only makes sense on tcp/tcpmux/http/https tunnels with a
+            // local backend. UDP has no TCP service to connect to, and
+            // a plugin tunnel's backend is the plugin itself — reject
             // both at load instead of silently never probing.
             if let Some(hc) = &t.health_check {
                 if proto == "udp" {
@@ -641,7 +644,11 @@ impl ClientConfig {
                 Self::validate_health_check(t.name.as_str(), hc)?;
             }
             match proto.as_str() {
-                "tcp" | "udp" => {
+                // #6 slice 2: a tcpmux tunnel is a TCP tunnel whose
+                // remote port is shared via the prefix protocol, so it
+                // validates exactly like tcp (remotePort required,
+                // local service, plugin rules).
+                "tcp" | "udp" | "tcpmux" => {
                     if t.remote_port == 0 {
                         return Err(anyhow!(
                             "tunnel `{}` remotePort is required for {}",

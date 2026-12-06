@@ -11,12 +11,12 @@ import {useDashboardStore} from '@/stores/dashboard'
 import {useLocale} from '@/composables/useLocale'
 import {usePresence} from '@/composables/usePresence'
 import {useToast} from '@/composables/useToast'
-import {formatTunnelEndpoint, isHttpTunnelType} from '@/utils/format'
+import {formatTunnelEndpoint, isHttpTunnelType, isSharedPortTunnelType} from '@/utils/format'
 import {kickProxy} from '@/api'
 
-type ProtocolFilter = 'all' | 'tcp' | 'udp' | 'http' | 'https' | 'socks5'
+type ProtocolFilter = 'all' | 'tcp' | 'udp' | 'http' | 'https' | 'socks5' | 'tcpmux'
 
-const PROTOCOLS: ProtocolFilter[] = ['all', 'tcp', 'udp', 'http', 'https', 'socks5']
+const PROTOCOLS: ProtocolFilter[] = ['all', 'tcp', 'udp', 'http', 'https', 'socks5', 'tcpmux']
 
 const store = useDashboardStore()
 const {t} = useLocale()
@@ -62,6 +62,7 @@ const typeCounts = computed(() => {
     http: 0,
     https: 0,
     socks5: 0,
+    tcpmux: 0,
   }
   for (const tunnel of store.tunnels) {
     const ty = (tunnel.type || '').toLowerCase() as ProtocolFilter
@@ -193,7 +194,7 @@ async function onDelete(name: string, evt: Event) {
           <h3 class="tunnel-name">{{ tunnel.name }}</h3>
           <span class="tunnel-type">{{ (tunnel.type || '—').toUpperCase() }}</span>
           <span
-              v-if="isHttpTunnelType(tunnel.type)"
+              v-if="isSharedPortTunnelType(tunnel.type)"
               class="tunnel-shared"
               :title="t('tunnels.sharedPort')"
           >{{ t('tunnels.sharedPort') }}</span>

@@ -6,6 +6,7 @@ import {
   formatPort,
   formatText,
   isHttpTunnelType,
+  isSharedPortTunnelType,
   formatTunnelEndpoint,
 } from '../format'
 
@@ -80,6 +81,18 @@ describe('isHttpTunnelType', () => {
   it('false for empty string', () => expect(isHttpTunnelType('')).toBe(false))
 })
 
+describe('isSharedPortTunnelType', () => {
+  it('true for "http"', () => expect(isSharedPortTunnelType('http')).toBe(true))
+  it('true for "https"', () => expect(isSharedPortTunnelType('https')).toBe(true))
+  // #6 slice 2: tcpmux tunnels share a port by prefix, like http by domain.
+  it('true for "tcpmux"', () => expect(isSharedPortTunnelType('tcpmux')).toBe(true))
+  it('true for mixed case "TCPMUX"', () => expect(isSharedPortTunnelType('TCPMUX')).toBe(true))
+  it('false for "tcp"', () => expect(isSharedPortTunnelType('tcp')).toBe(false))
+  it('false for "udp"', () => expect(isSharedPortTunnelType('udp')).toBe(false))
+  it('false for null', () => expect(isSharedPortTunnelType(null)).toBe(false))
+  it('false for undefined', () => expect(isSharedPortTunnelType(undefined)).toBe(false))
+})
+
 describe('formatTunnelEndpoint', () => {
   it('returns "\u2014" for empty remoteAddr', () => expect(formatTunnelEndpoint('tcp', '')).toBe('\u2014'))
   it('returns "\u2014" for null remoteAddr', () => expect(formatTunnelEndpoint('tcp', null)).toBe('\u2014'))
@@ -88,6 +101,7 @@ describe('formatTunnelEndpoint', () => {
   it('returns raw for http type', () => expect(formatTunnelEndpoint('http', 'example.com')).toBe('example.com'))
   it('returns raw for https type', () => expect(formatTunnelEndpoint('https', 'example.com')).toBe('example.com'))
   it('strips leading colon for non-http', () => expect(formatTunnelEndpoint('tcp', ':9000')).toBe('9000'))
+  it('strips leading colon for tcpmux (a shared port, shown as a port)', () => expect(formatTunnelEndpoint('tcpmux', ':9000')).toBe('9000'))
   it('returns addr as-is for non-http without colon', () => expect(formatTunnelEndpoint('tcp', '0.0.0.0:9000')).toBe('0.0.0.0:9000'))
   it('returns "\u2014" when only colon remains after strip', () => expect(formatTunnelEndpoint('tcp', ':')).toBe('\u2014'))
   it('returns "\u2014" when type is null and remoteAddr is empty', () => expect(formatTunnelEndpoint(null, '')).toBe('\u2014'))

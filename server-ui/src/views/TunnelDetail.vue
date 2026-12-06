@@ -15,7 +15,7 @@ import {useDashboardStore} from '@/stores/dashboard'
 import {useLocale} from '@/composables/useLocale'
 import {usePresence} from '@/composables/usePresence'
 import {useToast} from '@/composables/useToast'
-import {formatTunnelEndpoint, isHttpTunnelType} from '@/utils/format'
+import {formatTunnelEndpoint, isHttpTunnelType, isSharedPortTunnelType} from '@/utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -163,7 +163,7 @@ async function confirmAndDelete() {
               <h2 class="name">{{ tunnel?.name || name }}</h2>
               <span class="type-badge">{{ (tunnel?.type || '—').toUpperCase() }}</span>
               <span
-                  v-if="isHttpTunnelType(tunnel?.type)"
+                  v-if="isSharedPortTunnelType(tunnel?.type)"
                   class="type-badge shared-badge"
                   :title="t('tunnels.sharedPort')"
               >{{ t('tunnels.sharedPort') }}</span>
