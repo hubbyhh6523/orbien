@@ -166,6 +166,11 @@ impl ServerConfig {
         if self.limits.idle_timeout_secs == 0 {
             out.push("[no-idle-timeout] limits.idleTimeoutSecs is 0; joined connections have no idle timeout".into());
         }
+        // #6: httpHeadTimeoutSecs == 0 is a deliberate opt-out, but a
+        // slow client can then hold a gateway task indefinitely.
+        if self.limits.http_head_timeout_secs == 0 {
+            out.push("[no-http-head-timeout] limits.httpHeadTimeoutSecs is 0; a slow client can hold an HTTP gateway task indefinitely".into());
+        }
         out
     }
 }

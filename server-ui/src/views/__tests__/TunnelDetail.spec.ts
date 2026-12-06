@@ -416,3 +416,17 @@ describe('TunnelDetail – health dot', () => {
     expect(dots[0].props('health')).toBe('unhealthy')
   })
 })
+
+// ── #6: shared-port badge ─────────────────────────────────────────────────────
+describe('TunnelDetail – shared-port badge', () => {
+  it('shows the shared-port badge for http tunnels, not for tcp', async () => {
+    mockStore.tunnels = [makeTunnel({type: 'http'})]
+    const http = await mountDetail()
+    expect(http.wrapper.findAll('.shared-badge')).toHaveLength(1)
+    expect(http.wrapper.find('.shared-badge').text()).toBe('tunnels.sharedPort')
+
+    mockStore.tunnels = [makeTunnel({type: 'tcp'})]
+    const tcp = await mountDetail()
+    expect(tcp.wrapper.findAll('.shared-badge')).toHaveLength(0)
+  })
+})

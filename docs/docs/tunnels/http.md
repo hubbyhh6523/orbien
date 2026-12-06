@@ -91,6 +91,18 @@ domains = ["web.example.com"]
 hostHeaderRewrite = "127.0.0.1"
 ```
 
+## 网关行为
+
+- **请求头超时**：服务端在 `[limits]` 用 `httpHeadTimeoutSecs`（默认 `10`，单位秒）限制读取请求头的时间；超时后连接直接关闭，不返回响应。设为 `0` 表示不限时（`orbien-server --check-config` 会给出警告）。
+- **并发上限**：`[limits]` 的 `httpGwMaxConnsPerIp`（默认 `64`）限制同一来源 IP 的并发网关连接，`httpGwMaxConnsPerRoute`（默认 `256`）限制同一隧道（路由）的并发连接；超出返回 `503`。设为 `0` 表示不限。
+- **路径归一化**：匹配前去掉查询串，对路径做百分号解码（仅解码非保留字符）、消除 `.` / `..` 段、合并重复斜杠。匹配按路径段进行、区分大小写：`/app` 不匹配 `/apple`。大小写变体（如已注册 `/admin` 时请求 `/Admin`）返回 `404`，不会落到更短的开放路由。
+- **绝对形式**：请求行写绝对 URI（如 `GET http://web.example.com/admin HTTP/1.1`）时按 URI 的 authority 选路由，`Host` 头只作后备。`CONNECT` 仍只用 `Host` 头。
+- **逐连接路由**：每个连接只处理第一个请求，随后关闭（`Connection: close`）；不支持同一连接上的多请求复用。
+- **错误响应**：请求头畸形（重复 `Host`、`Content-Length` 与 `Transfer-Encoding` 冲突、头部过多或超大、非法请求行）返回 `400`；缺失 `Host` 与未知域名返回完全相同的固定 `404`，两者不可区分。
+- **Basic 鉴权**：凭证用恒定时间比较；同一来源 IP 连续 5 次凭证错误后锁定 600 秒，锁定期间正确凭证也返回 `401`。用户名不会出现在日志中。
+- **PROXY Protocol**：客户端用 `transport.proxyProtocolVersion = "v1"` / `"v2"` 可让服务端把真实来源地址以 PROXY Protocol 头透传给本地后端。
+- **TCPMUX**：多 TCP 服务共享一个外部端口的前缀协议，见后续版本（#6 的第二部分）。
+
 ## 参数
 
 | 参数                               | 必填  | 默认值         | 说明                                                    |

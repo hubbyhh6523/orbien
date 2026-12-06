@@ -70,6 +70,13 @@ maxIncomingStreams = 1000
 #maxUdpVisitorsPerTunnel = 1024
 #udpPacketsPerSecPerSource = 1000
 #udpPacketsPerSecPerTunnel = 10000
+# HTTP gateway limits (#6). httpHeadTimeoutSecs caps how long the
+# gateway waits for a request head (0 = no timeout, warns on check).
+# httpGwMaxConnsPerIp / httpGwMaxConnsPerRoute cap concurrent gateway
+# connections per source IP / per tunnel; 0 = unlimited.
+#httpHeadTimeoutSecs = 10
+#httpGwMaxConnsPerIp = 64
+#httpGwMaxConnsPerRoute = 256
 
 [transport.tls]
 force = true

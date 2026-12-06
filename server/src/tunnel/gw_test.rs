@@ -5,9 +5,12 @@
 //! against main (1853371e) and must pass once the fix lands. Each test
 //! names the reproduction it covers.
 
-use super::gw::{HttpGw, HttpRoute};
+use super::gw::{normalize_host, normalize_path, HttpGw, HttpRoute};
+use super::http::HttpTunnel;
 use super::https::{HttpsGw, HttpsRoute};
+use super::manager::{RegisteredTunnel, TunnelManager};
 use crate::control::Control;
+use orbien_core::msg::NewTunnel;
 use orbien_core::transport::boxed_stream;
 use std::sync::{Arc, Weak};
 
@@ -399,4 +402,290 @@ async fn http_same_session_reregister_drops_removed_location() {
         gw.lookup("app.example.com", "/v2", "").await.is_some(),
         "new location must resolve"
     );
+}
+
+// ── #6: path normalization and segment matching ─────────────────────────
+
+#[test]
+fn normalize_path_forms() {
+    // Query strings are not part of the path.
+    assert_eq!(normalize_path("/admin?x=1"), "/admin");
+    assert_eq!(normalize_path("/admin?x=1&y=2"), "/admin");
+    // Repeated slashes collapse.
+    assert_eq!(normalize_path("//admin"), "/admin");
+    assert_eq!(normalize_path("/a//b///c"), "/a/b/c");
+    // Dot segments resolve.
+    assert_eq!(normalize_path("/./admin"), "/admin");
+    assert_eq!(normalize_path("/a/./b"), "/a/b");
+    assert_eq!(normalize_path("/a/../admin"), "/admin");
+    assert_eq!(normalize_path("/../admin"), "/admin");
+    // Percent-decoding covers unreserved characters only.
+    assert_eq!(normalize_path("/%61dmin"), "/admin");
+    assert_eq!(normalize_path("/%2e/admin"), "/admin");
+    // Reserved escapes stay encoded: %2F must not smuggle a segment.
+    assert_eq!(normalize_path("/a%2fb"), "/a%2fb");
+    assert_eq!(normalize_path("/a%25b"), "/a%25b");
+    // A trailing slash is kept, so /admin/ still differs from /admin.
+    assert_eq!(normalize_path("/admin/"), "/admin/");
+    assert_eq!(normalize_path("/"), "/");
+    assert_eq!(normalize_path(""), "/");
+}
+
+#[test]
+fn normalize_host_forms() {
+    assert_eq!(normalize_host("App.Example.COM"), "app.example.com");
+    assert_eq!(normalize_host("app.example.com:8080"), "app.example.com");
+    assert_eq!(normalize_host("app.example.com."), "app.example.com");
+    assert_eq!(normalize_host("[::1]:8080"), "::1");
+    assert_eq!(normalize_host("[2001:db8::1]"), "2001:db8::1");
+    assert_eq!(normalize_host("  app.example.com  "), "app.example.com");
+}
+
+/// A route with an authenticated location and an open catch-all: the
+/// evasive path forms must reach the authenticated route, never fall
+/// through to the open one — except the case variant, which gets a
+/// 404 rather than the open route.
+#[tokio::test]
+async fn http_path_forms_reach_authenticated_location() {
+    let gw = HttpGw::new(8080);
+    let a = make_control("sess-a");
+    let mut authed = http_route("admin", &a, "/admin", "");
+    authed.basic_auth_user = "alice".into();
+    authed.basic_auth_password = "secret".into();
+    http_register(&gw, "app.example.com", authed)
+        .await
+        .expect("register admin route");
+    http_register(&gw, "app.example.com", http_route("open", &a, "", ""))
+        .await
+        .expect("register catch-all route");
+
+    for path in ["//admin", "/./admin", "/%61dmin", "/admin?x=1", "/admin/", "/admin/x"] {
+        let found = gw
+            .lookup("app.example.com", path, "")
+            .await
+            .unwrap_or_else(|| panic!("{path} must resolve"));
+        assert_eq!(found.tunnel_name, "admin", "path {path}");
+    }
+    // Case-sensitive matching: /Admin matches no location exactly,
+    // and must not fall through to the open catch-all.
+    assert!(
+        gw.lookup("app.example.com", "/Admin", "").await.is_none(),
+        "/Admin must 404, not fall through to the open route"
+    );
+}
+
+/// Segment matching: /app never matches /apple; overlapping
+/// prefixes pick the longest applicable route.
+#[tokio::test]
+async fn http_location_segment_matching() {
+    let gw = HttpGw::new(8080);
+    let a = make_control("sess-a");
+    http_register(&gw, "app.example.com", http_route("app", &a, "/app", ""))
+        .await
+        .expect("register /app");
+    http_register(&gw, "app.example.com", http_route("ab", &a, "/ab", ""))
+        .await
+        .expect("register /ab");
+    http_register(&gw, "app.example.com", http_route("a-b", &a, "/a/b", ""))
+        .await
+        .expect("register /a/b");
+    http_register(&gw, "app.example.com", http_route("a", &a, "/a", ""))
+        .await
+        .expect("register /a");
+
+    // /apple matches no location on segments: /app and /a are both
+    // prefix strings of it, but neither is a segment prefix.
+    assert!(
+        gw.lookup("app.example.com", "/apple", "").await.is_none(),
+        "/apple must not match /app or /a"
+    );
+    assert!(
+        gw.lookup("app.example.com", "/app", "")
+            .await
+            .expect("/app must resolve")
+            .tunnel_name
+            == "app"
+    );
+    assert_eq!(
+        gw.lookup("app.example.com", "/app/x", "")
+            .await
+            .expect("/app/x must resolve")
+            .tunnel_name,
+        "app"
+    );
+    assert_eq!(
+        gw.lookup("app.example.com", "/a/b/c", "")
+            .await
+            .expect("/a/b/c must resolve")
+            .tunnel_name,
+        "a-b"
+    );
+    assert_eq!(
+        gw.lookup("app.example.com", "/ab/c", "")
+            .await
+            .expect("/ab/c must resolve")
+            .tunnel_name,
+        "ab"
+    );
+    assert_eq!(
+        gw.lookup("app.example.com", "/a", "")
+            .await
+            .expect("/a must resolve")
+            .tunnel_name,
+        "a"
+    );
+    assert_eq!(
+        gw.lookup("app.example.com", "/a/x", "")
+            .await
+            .expect("/a/x must resolve")
+            .tunnel_name,
+        "a"
+    );
+}
+
+// ── #6: route auth limiter ──────────────────────────────────────────────
+
+/// Five failures lock a source out for the lockout window, even with
+/// correct credentials afterwards; a good login clears the failures.
+#[test]
+fn route_auth_limiter_lockout() {
+    use super::gw::RouteAuthLimiter;
+    use std::net::IpAddr;
+    use std::time::Duration;
+    let limiter = RouteAuthLimiter::new(5, Duration::from_secs(600));
+    let src: IpAddr = "192.0.2.10".parse().unwrap();
+    assert!(!limiter.is_locked(src));
+    for _ in 0..4 {
+        limiter.record_failure(src);
+        assert!(!limiter.is_locked(src));
+    }
+    limiter.record_failure(src);
+    assert!(limiter.is_locked(src));
+    limiter.record_success(src);
+    assert!(!limiter.is_locked(src));
+}
+
+/// `check_route_auth` enforces the lockout end to end: five wrong
+/// passwords, then even the right one fails.
+#[tokio::test]
+async fn route_auth_lockout_end_to_end() {
+    use std::net::IpAddr;
+    let gw = HttpGw::new(8080);
+    let a = make_control("sess-a");
+    let mut route = http_route("web", &a, "", "");
+    route.basic_auth_user = "alice".into();
+    route.basic_auth_password = "secret".into();
+    let src: IpAddr = "192.0.2.10".parse().unwrap();
+    let wrong = Some("Basic YWxpY2U6d3Jvbmc=");
+    let right = Some("Basic YWxpY2U6c2VjcmV0");
+    for _ in 0..5 {
+        assert!(!gw.check_route_auth(&route, src, false, wrong, None));
+    }
+    assert!(
+        !gw.check_route_auth(&route, src, false, right, None),
+        "locked-out source fails even with correct credentials"
+    );
+    // Another source is unaffected.
+    let other: IpAddr = "192.0.2.11".parse().unwrap();
+    assert!(gw.check_route_auth(&route, other, false, right, None));
+}
+
+// ── #6: failed registration keeps the previous tunnel ─────────────────
+
+fn new_http_tunnel(name: &str, domains: &[&str]) -> NewTunnel {
+    NewTunnel {
+        tunnel_name: name.into(),
+        protocol: "http".into(),
+        domains: domains.iter().map(|d| d.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+/// A re-registration that fails (second domain owned by another
+/// session) leaves no route of the new definition behind, and the
+/// previous tunnel of the same name keeps working.
+#[tokio::test]
+async fn http_failed_reregister_keeps_previous_tunnel() {
+    let gw = Arc::new(HttpGw::new(8080));
+    let a = make_control("sess-a");
+    let b = make_control("sess-b");
+    HttpTunnel::register(
+        &new_http_tunnel("web", &["app.example.com"]),
+        Arc::clone(&a),
+        Arc::clone(&gw),
+        "example.com",
+        None,
+    )
+    .await
+    .expect("first registration");
+    HttpTunnel::register(
+        &new_http_tunnel("other", &["taken.example.com"]),
+        Arc::clone(&b),
+        Arc::clone(&gw),
+        "example.com",
+        None,
+    )
+    .await
+    .expect("second session registers its domain");
+    let result = HttpTunnel::register(
+        &new_http_tunnel("web", &["app.example.com", "taken.example.com"]),
+        Arc::clone(&a),
+        Arc::clone(&gw),
+        "example.com",
+        None,
+    )
+    .await;
+    let err = match result {
+        Ok(_) => panic!("re-registration over a foreign domain must fail"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("taken.example.com"), "{err}");
+    // The previous tunnel still resolves, and the failed batch added
+    // nothing under either domain.
+    let found = gw
+        .lookup("app.example.com", "/", "")
+        .await
+        .expect("previous tunnel must keep working");
+    assert_eq!(found.tunnel_name, "web");
+    assert_eq!(found.owner_session_id, "sess-a");
+}
+
+/// Closing a session's tunnels removes every route that belongs to
+/// it; another client can then register the same domain.
+#[tokio::test]
+async fn http_session_end_removes_all_routes() {
+    let gw = Arc::new(HttpGw::new(8080));
+    let a = make_control("sess-a");
+    let tunnel = HttpTunnel::register(
+        &new_http_tunnel("web", &["app.example.com"]),
+        Arc::clone(&a),
+        Arc::clone(&gw),
+        "example.com",
+        None,
+    )
+    .await
+    .expect("first registration");
+    let mut tm = TunnelManager::new();
+    tm.insert(
+        "web".into(),
+        RegisteredTunnel::Http(tunnel),
+        "127.0.0.1:8080".into(),
+    )
+    .await;
+    assert!(gw.lookup("app.example.com", "/", "").await.is_some());
+    tm.close_all().await;
+    assert!(
+        gw.lookup("app.example.com", "/", "").await.is_none(),
+        "no route of the ended session may remain"
+    );
+    let b = make_control("sess-b");
+    HttpTunnel::register(
+        &new_http_tunnel("mine", &["app.example.com"]),
+        Arc::clone(&b),
+        Arc::clone(&gw),
+        "example.com",
+        None,
+    )
+    .await
+    .expect("domain is free again after the session ends");
 }

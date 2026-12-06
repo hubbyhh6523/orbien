@@ -6,11 +6,12 @@
 //! server waits up to 10s for the client to open a data conn).
 
 use super::gw::HttpGw;
-use super::http::run_http_gw_listener;
+use super::http::{run_http_gw_listener, HttpTunnel};
 use super::https::{run_https_gw_listener, HttpsGw};
 use super::tcp::TcpTunnel;
 use crate::access::{AccessPolicy, Cidr};
 use crate::control::Control;
+use orbien_core::msg::NewTunnel;
 use orbien_core::transport::boxed_stream;
 use orbien_core::udp::{forward_user_conn, UdpDropReason, UdpForwardHooks, UdpForwardLimits};
 use std::collections::HashMap;
@@ -20,7 +21,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, DuplexStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Notify, RwLock};
 
@@ -261,6 +262,282 @@ async fn https_gateway_allowed_visitor_waits_for_client_hello() {
     ));
     let client = connect_with_retry(port).await;
     read_stays_open(client).await;
+    shutdown.notify_waiters();
+    let _ = task.await;
+}
+
+// ── #6: HTTP gateway hardening, live listener ───────────────────────────
+
+/// Read until EOF or the deadline; the gateway closes the connection
+/// after every 400/404/503 answer, so EOF ends the read.
+async fn read_all_with_timeout(stream: &mut TcpStream, dur: Duration) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(dur, stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+    out
+}
+
+async fn send_request(port: u16, req: &[u8]) -> Vec<u8> {
+    let mut client = connect_with_retry(port).await;
+    client.write_all(req).await.unwrap();
+    read_all_with_timeout(&mut client, Duration::from_secs(2)).await
+}
+
+async fn start_http_listener(gw: Arc<HttpGw>) -> (u16, Arc<Notify>, tokio::task::JoinHandle<anyhow::Result<()>>) {
+    let port = free_port().await;
+    let shutdown = Arc::new(Notify::new());
+    let task = tokio::spawn(run_http_gw_listener(
+        "127.0.0.1".to_string(),
+        port,
+        gw,
+        policy_lock(&[]),
+        Arc::clone(&shutdown),
+    ));
+    (port, shutdown, task)
+}
+
+async fn register_http_route(
+    gw: &Arc<HttpGw>,
+    control: &Arc<Control>,
+    name: &str,
+    domains: &[&str],
+    user: &str,
+    pass: &str,
+) {
+    let np = NewTunnel {
+        tunnel_name: name.into(),
+        protocol: "http".into(),
+        domains: domains.iter().map(|d| d.to_string()).collect(),
+        basic_auth_user: user.into(),
+        basic_auth_password: pass.into(),
+        ..Default::default()
+    };
+    HttpTunnel::register(&np, Arc::clone(control), Arc::clone(gw), "example.com", None)
+        .await
+        .expect("register http route");
+}
+
+/// A client that sends a partial head and then stalls is cut off at
+/// the head timeout, and the listener keeps serving other connections.
+#[tokio::test]
+async fn http_gateway_slow_head_cut_off_at_timeout() {
+    let mut gw = HttpGw::new(0);
+    gw.set_head_timeout(Some(Duration::from_millis(300)));
+    let gw = Arc::new(gw);
+    let (port, shutdown, task) = start_http_listener(Arc::clone(&gw)).await;
+    let mut slow = connect_with_retry(port).await;
+    slow.write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\n")
+        .await
+        .unwrap();
+    read_closed_soon(slow).await;
+    // The listener is still alive: an unknown host gets its 404.
+    let resp = send_request(
+        port,
+        b"GET / HTTP/1.1\r\nHost: unknown.example.com\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp.starts_with(b"HTTP/1.1 404"),
+        "listener must still serve: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    shutdown.notify_waiters();
+    let _ = task.await;
+}
+
+/// Duplicate Host headers get a 400 and never reach a backend.
+#[tokio::test]
+async fn http_gateway_duplicate_host_gets_400() {
+    let (port, shutdown, task) = start_http_listener(Arc::new(HttpGw::new(0))).await;
+    let resp = send_request(
+        port,
+        b"GET / HTTP/1.1\r\nHost: a.example.com\r\nHost: b.example.com\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp.starts_with(b"HTTP/1.1 400"),
+        "duplicate Host must be a 400: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    shutdown.notify_waiters();
+    let _ = task.await;
+}
+
+/// Conflicting Content-Length / Transfer-Encoding gets a 400.
+#[tokio::test]
+async fn http_gateway_conflicting_framing_gets_400() {
+    let (port, shutdown, task) = start_http_listener(Arc::new(HttpGw::new(0))).await;
+    let resp = send_request(
+        port,
+        b"POST / HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp.starts_with(b"HTTP/1.1 400"),
+        "CL+TE conflict must be a 400: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    shutdown.notify_waiters();
+    let _ = task.await;
+}
+
+/// A missing Host and an unknown host get the same fixed 404, byte
+/// for byte — the two are indistinguishable.
+#[tokio::test]
+async fn http_gateway_missing_host_same_404_as_unknown_host() {
+    let (port, shutdown, task) = start_http_listener(Arc::new(HttpGw::new(0))).await;
+    let no_host = send_request(port, b"GET / HTTP/1.1\r\n\r\n").await;
+    let unknown = send_request(
+        port,
+        b"GET / HTTP/1.1\r\nHost: unknown.example.com\r\n\r\n",
+    )
+    .await;
+    assert!(
+        no_host.starts_with(b"HTTP/1.1 404"),
+        "missing Host must be a 404: {}",
+        String::from_utf8_lossy(&no_host)
+    );
+    assert_eq!(
+        no_host, unknown,
+        "missing-Host and unknown-host 404s must be byte-identical"
+    );
+    shutdown.notify_waiters();
+    let _ = task.await;
+}
+
+/// More headers than the parser allows gets a 400, not a silent close.
+#[tokio::test]
+async fn http_gateway_too_many_headers_gets_400() {
+    let (port, shutdown, task) = start_http_listener(Arc::new(HttpGw::new(0))).await;
+    let mut req = b"GET / HTTP/1.1\r\nHost: a.example.com\r\n".to_vec();
+    for i in 0..70 {
+        req.extend_from_slice(format!("X-Pad-{i}: v\r\n").as_bytes());
+    }
+    req.extend_from_slice(b"\r\n");
+    let resp = send_request(port, &req).await;
+    assert!(
+        resp.starts_with(b"HTTP/1.1 400"),
+        "too many headers must be a 400: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    shutdown.notify_waiters();
+    let _ = task.await;
+}
+
+/// A head larger than 64 KiB gets a 400.
+#[tokio::test]
+async fn http_gateway_oversize_head_gets_400() {
+    let (port, shutdown, task) = start_http_listener(Arc::new(HttpGw::new(0))).await;
+    let mut req = b"GET / HTTP/1.1\r\nHost: a.example.com\r\nX-Pad: ".to_vec();
+    req.extend(std::iter::repeat_n(b'A', 70_000));
+    req.extend_from_slice(b"\r\n\r\n");
+    let resp = send_request(port, &req).await;
+    assert!(
+        resp.starts_with(b"HTTP/1.1 400"),
+        "oversize head must be a 400: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    shutdown.notify_waiters();
+    let _ = task.await;
+}
+
+/// Route auth: five wrong passwords lock the source out, and the
+/// right password still fails while locked.
+#[tokio::test]
+async fn http_gateway_route_auth_lockout() {
+    let gw = Arc::new(HttpGw::new(0));
+    let (control, peer) = make_control("sess-auth");
+    drain_peer(peer);
+    register_http_route(
+        &gw,
+        &control,
+        "web",
+        &["app.example.com"],
+        "alice",
+        "secret",
+    )
+    .await;
+    let (port, shutdown, task) = start_http_listener(Arc::clone(&gw)).await;
+    // "alice:wrong" and "alice:secret" in Basic form.
+    let wrong = b"GET / HTTP/1.1\r\nHost: app.example.com\r\nAuthorization: Basic YWxpY2U6d3Jvbmc=\r\n\r\n";
+    let right = b"GET / HTTP/1.1\r\nHost: app.example.com\r\nAuthorization: Basic YWxpY2U6c2VjcmV0\r\n\r\n";
+    for _ in 0..5 {
+        let resp = send_request(port, wrong).await;
+        assert!(
+            resp.starts_with(b"HTTP/1.1 401"),
+            "wrong password must be a 401: {}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+    let resp = send_request(port, right).await;
+    assert!(
+        resp.starts_with(b"HTTP/1.1 401"),
+        "locked-out source fails even with correct credentials: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    shutdown.notify_waiters();
+    let _ = task.await;
+}
+
+/// Per-source cap: with a cap of 1, a second connection from the
+/// same source gets a 503 while the first is still mid-head.
+#[tokio::test]
+async fn http_gateway_per_source_cap() {
+    let mut gw = HttpGw::new(0);
+    gw.set_conn_caps(1, 0);
+    let gw = Arc::new(gw);
+    let (port, shutdown, task) = start_http_listener(Arc::clone(&gw)).await;
+    let first = connect_with_retry(port).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let resp = send_request(port, b"GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n").await;
+    assert!(
+        resp.starts_with(b"HTTP/1.1 503"),
+        "second connection over the per-source cap must be a 503: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let third = connect_with_retry(port).await;
+    read_stays_open(third).await;
+    shutdown.notify_waiters();
+    let _ = task.await;
+}
+
+/// Per-route cap: with a cap of 1, a second connection to the same
+/// tunnel gets a 503 while the first waits for a data connection.
+#[tokio::test]
+async fn http_gateway_per_route_cap() {
+    let mut gw = HttpGw::new(0);
+    gw.set_conn_caps(0, 1);
+    let gw = Arc::new(gw);
+    let (control, peer) = make_control("sess-cap");
+    drain_peer(peer);
+    register_http_route(&gw, &control, "web", &["app.example.com"], "", "").await;
+    let (port, shutdown, task) = start_http_listener(Arc::clone(&gw)).await;
+    let mut first = connect_with_retry(port).await;
+    first
+        .write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\n\r\n")
+        .await
+        .unwrap();
+    // Let the first connection reach the data-conn wait (holding the
+    // route slot) before the second one arrives.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let resp = send_request(
+        port,
+        b"GET / HTTP/1.1\r\nHost: app.example.com\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp.starts_with(b"HTTP/1.1 503"),
+        "second connection over the per-route cap must be a 503: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    drop(first);
     shutdown.notify_waiters();
     let _ = task.await;
 }

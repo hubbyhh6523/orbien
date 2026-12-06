@@ -123,7 +123,12 @@ impl Service {
             );
         }
         let http_gw = if cfg.http_gw_enabled() {
-            Some(Arc::new(HttpGw::new(cfg.http_gw_port)))
+            // #6: the gateway applies the operator's head timeout and
+            // connection caps from [limits] at startup; a config
+            // reload does not re-apply them.
+            let mut gw = HttpGw::new(cfg.http_gw_port);
+            gw.configure(&cfg.limits);
+            Some(Arc::new(gw))
         } else {
             None
         };
