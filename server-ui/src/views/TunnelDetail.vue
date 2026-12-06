@@ -162,6 +162,11 @@ async function confirmAndDelete() {
             <div class="title-row">
               <h2 class="name">{{ tunnel?.name || name }}</h2>
               <span class="type-badge">{{ (tunnel?.type || '—').toUpperCase() }}</span>
+              <span
+                  v-if="isHttpTunnelType(tunnel?.type)"
+                  class="type-badge shared-badge"
+                  :title="t('tunnels.sharedPort')"
+              >{{ t('tunnels.sharedPort') }}</span>
               <HealthDot :health="tunnel?.health"/>
               <StatusBadge
                   size="sm"

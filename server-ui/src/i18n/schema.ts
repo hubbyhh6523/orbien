@@ -151,6 +151,7 @@ export interface MessageSchema {
     tunnels: {
         port: string
         domain: string
+        sharedPort: string
         localAddr: string
         client: string
         empty: string

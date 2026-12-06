@@ -153,6 +153,7 @@ const enUS: MessageSchema = {
     tunnels: {
         port: 'Port',
         domain: 'Domain',
+        sharedPort: 'Shared port',
         localAddr: 'Local',
         client: 'Client',
         empty: 'No tunnels',

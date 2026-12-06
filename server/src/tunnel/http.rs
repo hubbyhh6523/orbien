@@ -1,11 +1,10 @@
 use super::gw::{
-    build_domains, expand_locations, normalize_host, route_basic_auth_ok, route_user_from_headers,
-    HttpGw, HttpRoute,
+    build_domains, expand_locations, normalize_host, route_user_from_headers, HttpGw, HttpRoute,
 };
 use crate::access::{prepare_ingress, AccessPolicy};
 use crate::control::Control;
 use crate::metrics::ServerMetrics;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use httparse::Status;
 use orbien_core::limit::{maybe_limit, BandwidthLimiter};
 use orbien_core::msg::NewTunnel;
@@ -15,6 +14,7 @@ use orbien_core::net::http_forward::{
 use orbien_core::net::http_head::{rewrite_request_head, Rewrite};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, RwLock};
@@ -164,7 +164,32 @@ async fn handle_http_ingress(
     access: Arc<AccessPolicy>,
 ) -> Result<()> {
     let mut ingress = prepare_ingress(stream, peer, &access).await?;
-    let head = read_http_request_head(&mut ingress.stream).await?;
+    // #6: one visitor cannot exhaust the listener. The slot is held
+    // for the whole exchange and released when this function returns.
+    let Some(_src_slot) = gw.try_acquire_source(ingress.source.ip()) else {
+        tracing::debug!(
+            peer = %ingress.peer,
+            source = %ingress.source,
+            "http gateway per-source connection cap reached"
+        );
+        write_service_unavailable(&mut ingress.stream).await;
+        return Ok(());
+    };
+    let head = match read_http_request_head(&mut ingress.stream, gw.head_timeout()).await {
+        Ok(head) => head,
+        Err(HeadError::Malformed) => {
+            tracing::debug!(peer = %ingress.peer, "http gateway malformed request head");
+            write_bad_request(&mut ingress.stream).await;
+            return Ok(());
+        }
+        Err(HeadError::MissingHost) => {
+            // #6: a missing Host gets the same fixed 404 as an unknown
+            // host, byte for byte — the two are indistinguishable.
+            write_not_found(&mut ingress.stream).await;
+            return Ok(());
+        }
+        Err(HeadError::Closed) => return Ok(()),
+    };
 
     let route_user = route_user_from_headers(
         head.is_proxy_request,
@@ -173,24 +198,32 @@ async fn handle_http_ingress(
     );
 
     let Some(route) = gw.lookup(&head.host, &head.path, &route_user).await else {
+        // #6: the Basic user name is not written to logs.
         tracing::debug!(
             peer = %ingress.peer,
             source = %ingress.source,
             host = %head.host,
             path = %head.path,
-            %route_user,
             "http no route"
         );
         write_not_found(&mut ingress.stream).await;
         return Ok(());
     };
 
-    if !route_basic_auth_ok(
-        &route,
-        head.is_proxy_request,
-        head.authorization.as_deref(),
-        head.proxy_authorization.as_deref(),
-    ) {
+    // #6: constant-time comparison with per-source failure limiting;
+    // a locked-out source fails even with correct credentials, and
+    // the answer is the same 401 either way. Routes without auth skip
+    // the limiter entirely.
+    let has_auth = !route.basic_auth_user.is_empty() || !route.basic_auth_password.is_empty();
+    if has_auth
+        && !gw.check_route_auth(
+            &route,
+            ingress.source.ip(),
+            head.is_proxy_request,
+            head.authorization.as_deref(),
+            head.proxy_authorization.as_deref(),
+        )
+    {
         tracing::debug!(
             tunnel = %route.tunnel_name,
             peer = %ingress.peer,
@@ -228,8 +261,25 @@ async fn handle_http_ingress(
         return Ok(());
     }
 
+    // #6: the per-route slot is taken after the health gate, so an
+    // unhealthy tunnel does not consume one.
+    let Some(_route_slot) = gw.try_acquire_route(&route.owner_session_id, &route.tunnel_name)
+    else {
+        tracing::debug!(
+            tunnel = %route.tunnel_name,
+            peer = %ingress.peer,
+            "http gateway per-route connection cap reached"
+        );
+        write_service_unavailable(&mut ingress.stream).await;
+        return Ok(());
+    };
+
     let mut raw = head.raw;
-    rewrite_request_head(
+    // #6: a head that fails the strict rewrite/validation here is a
+    // 400, not a silent close. (The head was already validated once
+    // while reading, so this normally only trips on a bad rewrite
+    // configuration.)
+    if let Err(e) = rewrite_request_head(
         &mut raw,
         &Rewrite {
             host: if route.host_header_rewrite.is_empty() {
@@ -239,14 +289,26 @@ async fn handle_http_ingress(
             },
             ..Default::default()
         },
-    )?;
+    ) {
+        tracing::debug!(tunnel = %route.tunnel_name, error = %e, "http head rewrite failed");
+        write_bad_request(&mut ingress.stream).await;
+        return Ok(());
+    }
 
-    orbien_core::net::apply_x_forwarded_for(
+    if let Err(e) = orbien_core::net::apply_x_forwarded_for(
         &mut raw,
         &ingress.source.ip().to_string(),
         "http",
-    )?;
-    validate_single_request(&raw)?;
+    ) {
+        tracing::debug!(tunnel = %route.tunnel_name, error = %e, "http X-Forwarded-For failed");
+        write_bad_request(&mut ingress.stream).await;
+        return Ok(());
+    }
+    if let Err(e) = validate_single_request(&raw) {
+        tracing::debug!(tunnel = %route.tunnel_name, error = %e, "http request validation failed");
+        write_bad_request(&mut ingress.stream).await;
+        return Ok(());
+    }
 
     let data = match control.get_data_conn(&route.tunnel_name).await {
         Ok(w) => w,
@@ -306,55 +368,93 @@ async fn handle_http_ingress(
     Ok(())
 }
 
+/// What went wrong while reading the request head (#6). The mapping
+/// to a response is deliberate: a malformed head gets a 400, a
+/// missing Host gets the same fixed 404 as an unknown host, and a
+/// client that went away — or was cut off by the head timeout — gets
+/// nothing, because there is nobody left to answer.
+enum HeadError {
+    Malformed,
+    MissingHost,
+    Closed,
+}
+
 async fn read_http_request_head<R: AsyncRead + Unpin>(
     stream: &mut R,
-) -> Result<ParsedHttpHead> {
+    timeout: Option<Duration>,
+) -> Result<ParsedHttpHead, HeadError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
+    // #6: one total deadline from the first read, not a per-read
+    // timeout — a peer dripping one byte at a time must not hold the
+    // connection open indefinitely (same shape as the #15 PROXY
+    // protocol header deadline).
+    let deadline = timeout.map(|t| Instant::now() + t);
 
     loop {
-        let n = stream.read(&mut tmp).await?;
+        let n = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(remaining, stream.read(&mut tmp)).await {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) => return Err(HeadError::Closed),
+                    Err(_) => return Err(HeadError::Closed),
+                }
+            }
+            None => stream.read(&mut tmp).await.map_err(|_| HeadError::Closed)?,
+        };
         if n == 0 {
-            bail!("client closed before http headers completed");
+            return Err(HeadError::Closed);
         }
         buf.extend_from_slice(&tmp[..n]);
         if buf.len() > 64 * 1024 {
-            bail!("http headers too large");
+            return Err(HeadError::Malformed);
         }
 
-        let mut headers = [httparse::EMPTY_HEADER; 64];
-        let mut req = httparse::Request::new(&mut headers);
-
-        match req.parse(&buf)? {
-            Status::Complete(_) => {
-                let method = req.method.unwrap_or("").to_string();
-                let target = req.path.unwrap_or("/").to_string();
-                let (is_proxy_request, path) =
-                    classify_request_target(&method, &target);
-
-                let host = req
-                    .headers
-                    .iter()
-                    .find(|h| h.name.eq_ignore_ascii_case("host"))
-                    .map(|h| String::from_utf8_lossy(h.value).into_owned())
-                    .or_else(|| host_from_absolute_target(&target))
-                    .ok_or_else(|| anyhow!("missing Host header"))?;
-
-                let authorization = header_value(&req, "authorization");
-                let proxy_authorization =
-                    header_value(&req, "proxy-authorization");
-
-                return Ok(ParsedHttpHead {
-                    raw: buf,
-                    host: normalize_host(&host),
-                    path,
-                    is_proxy_request,
-                    authorization,
-                    proxy_authorization,
-                });
+        // The parse block borrows `buf` through `req`; it ends here,
+        // so the strict rewrite below can mutate the buffer.
+        let parsed = {
+            let mut headers = [httparse::EMPTY_HEADER; 64];
+            let mut req = httparse::Request::new(&mut headers);
+            match req.parse(&buf) {
+                Err(_) => return Err(HeadError::Malformed),
+                Ok(Status::Complete(_)) => {
+                    let method = req.method.unwrap_or("").to_string();
+                    let target = req.path.unwrap_or("/").to_string();
+                    let authorization = header_value(&req, "authorization");
+                    let proxy_authorization = header_value(&req, "proxy-authorization");
+                    let host_header = header_value(&req, "host");
+                    (method, target, authorization, proxy_authorization, host_header)
+                }
+                Ok(Status::Partial) => continue,
             }
-            Status::Partial => continue,
-        }
+        };
+        let (method, target, authorization, proxy_authorization, host_header) = parsed;
+        // #6: strict validation — duplicate Host, conflicting
+        // Content-Length / Transfer-Encoding, too many
+        // headers, invalid values — is a 400, not a silent
+        // close. The strict parser rebuilds the head
+        // byte-for-byte when it is valid.
+        rewrite_request_head(&mut buf, &Rewrite::default())
+            .map_err(|_| HeadError::Malformed)?;
+        let (is_proxy_request, path) = classify_request_target(&method, &target);
+        // #6: for an absolute-form target the target authority
+        // is the routing host (proxy semantics); the Host
+        // header is only a fallback. CONNECT keeps its current
+        // behavior (Host header only: an authority target has
+        // no scheme for `host_from_absolute_target` to find).
+        let host = host_from_absolute_target(&target)
+            .or(host_header)
+            .ok_or(HeadError::MissingHost)?;
+
+        return Ok(ParsedHttpHead {
+            raw: buf,
+            host: normalize_host(&host),
+            path,
+            is_proxy_request,
+            authorization,
+            proxy_authorization,
+        });
     }
 }
 
@@ -402,6 +502,17 @@ pub async fn write_not_found<W: AsyncWrite + Unpin>(stream: &mut W) {
     let body = "Not Found\n";
     let resp = format!(
         "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+}
+
+/// #6: a malformed request head is answered, not silently dropped.
+async fn write_bad_request<W: AsyncWrite + Unpin>(stream: &mut W) {
+    let body = "Bad Request\n";
+    let resp = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );

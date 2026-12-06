@@ -153,6 +153,7 @@ const zhCN: MessageSchema = {
     tunnels: {
         port: '端口',
         domain: '域名',
+        sharedPort: '共享端口',
         localAddr: '本地地址',
         client: '客户端',
         empty: '暂无隙道',

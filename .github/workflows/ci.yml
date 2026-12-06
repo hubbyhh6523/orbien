@@ -204,6 +204,8 @@ jobs:
             script: 10-health.sh
           - name: Reconnect history
             script: 11-reconnects.sh
+          - name: HTTP gateway hardening
+            script: 12-gateway.sh
 
     steps:
       - uses: actions/checkout@v5

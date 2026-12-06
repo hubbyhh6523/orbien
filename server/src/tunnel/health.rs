@@ -280,8 +280,10 @@ mod tests {
         let h2 = definition_hash("127.0.0.1:8080", &None);
         let h3 = definition_hash("127.0.0.1:8081", &None);
         let h4 = definition_hash("127.0.0.1:8080", &Some(HealthCheckConfig::default()));
-        let mut hc = HealthCheckConfig::default();
-        hc.interval_secs = 30;
+        let hc = HealthCheckConfig {
+            interval_secs: 30,
+            ..Default::default()
+        };
         let h5 = definition_hash("127.0.0.1:8080", &Some(hc));
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);

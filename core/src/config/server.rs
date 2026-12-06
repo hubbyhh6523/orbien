@@ -193,6 +193,33 @@ pub struct LimitsConfig {
         alias = "udp_packets_per_sec_per_tunnel"
     )]
     pub udp_packets_per_sec_per_tunnel: u64,
+
+    /// Max seconds to read one HTTP gateway request head (#6).
+    /// A slow client is cut off at this deadline; 0 = no timeout.
+    #[serde(
+        default = "default_http_head_timeout",
+        rename = "httpHeadTimeoutSecs",
+        alias = "http_head_timeout_secs"
+    )]
+    pub http_head_timeout_secs: u64,
+
+    /// Max concurrent HTTP gateway connections from one source IP (#6).
+    /// One visitor cannot exhaust the listener; 0 = no cap.
+    #[serde(
+        default = "default_http_gw_max_conns_per_ip",
+        rename = "httpGwMaxConnsPerIp",
+        alias = "http_gw_max_conns_per_ip"
+    )]
+    pub http_gw_max_conns_per_ip: usize,
+
+    /// Max concurrent HTTP gateway connections per tunnel (#6).
+    /// 0 = no cap.
+    #[serde(
+        default = "default_http_gw_max_conns_per_route",
+        rename = "httpGwMaxConnsPerRoute",
+        alias = "http_gw_max_conns_per_route"
+    )]
+    pub http_gw_max_conns_per_route: usize,
 }
 
 impl Default for LimitsConfig {
@@ -209,6 +236,9 @@ impl Default for LimitsConfig {
             max_udp_visitors_per_tunnel: default_max_udp_visitors(),
             udp_packets_per_sec_per_source: default_udp_pps_per_source(),
             udp_packets_per_sec_per_tunnel: default_udp_pps_per_tunnel(),
+            http_head_timeout_secs: default_http_head_timeout(),
+            http_gw_max_conns_per_ip: default_http_gw_max_conns_per_ip(),
+            http_gw_max_conns_per_route: default_http_gw_max_conns_per_route(),
         }
     }
 }
@@ -223,6 +253,18 @@ impl LimitsConfig {
             None
         } else {
             Some(Duration::from_secs(self.idle_timeout_secs))
+        }
+    }
+
+    /// Deadline for reading one HTTP gateway request head (#6).
+    /// `None` (0 configured) keeps the old behavior of waiting
+    /// indefinitely; the default is 10 s, matching the pre-login
+    /// timeout.
+    pub fn http_head_timeout(&self) -> Option<Duration> {
+        if self.http_head_timeout_secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(self.http_head_timeout_secs))
         }
     }
 
@@ -627,6 +669,18 @@ fn default_udp_pps_per_source() -> u64 {
 }
 fn default_udp_pps_per_tunnel() -> u64 {
     10_000
+}
+
+fn default_http_head_timeout() -> u64 {
+    10
+}
+
+fn default_http_gw_max_conns_per_ip() -> usize {
+    64
+}
+
+fn default_http_gw_max_conns_per_route() -> usize {
+    256
 }
 fn default_udp_packet_size() -> usize {
     1500

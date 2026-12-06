@@ -192,6 +192,11 @@ async function onDelete(name: string, evt: Event) {
         <div class="tunnel-title">
           <h3 class="tunnel-name">{{ tunnel.name }}</h3>
           <span class="tunnel-type">{{ (tunnel.type || '—').toUpperCase() }}</span>
+          <span
+              v-if="isHttpTunnelType(tunnel.type)"
+              class="tunnel-shared"
+              :title="t('tunnels.sharedPort')"
+          >{{ t('tunnels.sharedPort') }}</span>
         </div>
         <div class="tunnel-meta">
           <span class="meta-endpoint">
@@ -430,6 +435,15 @@ async function onDelete(name: string, evt: Event) {
   font-size: 0.72rem;
   font-weight: 700;
   letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.tunnel-shared {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.1rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
   color: var(--muted);
 }
 
