@@ -18,6 +18,11 @@ pub struct TokenAccessPolicy {
     /// Normalized `allowed_domains` patterns: exact lowercase domains and
     /// `*.suffix` wildcards. Empty = only names under `rootDomain`.
     pub allowed_domains: HashSet<String>,
+    /// Per-token bandwidth cap in Mbps (#5 slice 2). 0 = no per-token cap.
+    pub max_bandwidth_mbps: f64,
+    /// Per-token cap on concurrent connections per tunnel (#5 slice 2).
+    /// 0 = no per-token cap.
+    pub max_connections_per_tunnel: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +87,16 @@ impl AccessPolicy {
                 .iter()
                 .map(|s| normalize_domain_pattern(s))
                 .collect::<Result<HashSet<_>>>()?;
+            // #5 slice 2: a per-token bandwidth cap must be a usable
+            // rate; a negative or non-finite value fails startup (and
+            // `--check-config`) instead of silently meaning unlimited.
+            if !policy.max_bandwidth_mbps.is_finite() || policy.max_bandwidth_mbps < 0.0 {
+                bail!(
+                    "token_policies entry for token id {} has an invalid maxBandwidthMbps: {}",
+                    &id[..16.min(id.len())],
+                    policy.max_bandwidth_mbps
+                );
+            }
             token_policies.insert(
                 id,
                 TokenAccessPolicy {
@@ -89,6 +104,8 @@ impl AccessPolicy {
                     allowed_protocols: protocols,
                     allowed_remote_ports: ports,
                     allowed_domains: domains,
+                    max_bandwidth_mbps: policy.max_bandwidth_mbps,
+                    max_connections_per_tunnel: policy.max_connections_per_tunnel,
                 },
             );
         }
@@ -111,6 +128,18 @@ impl AccessPolicy {
     pub fn is_denied(&self, ip: IpAddr) -> bool {
         let ip = normalize_ip(ip);
         !self.deny_src_cidrs.is_empty() && self.deny_src_cidrs.iter().any(|c| c.contains(ip))
+    }
+
+    /// Per-token operator caps for one session (#5 slice 2):
+    /// (bandwidth cap in Mbps, max connections per tunnel). 0 on both
+    /// means no per-token cap — an unlisted token falls back to the
+    /// global caps. `token` is the token id (SHA-256 hex), never the
+    /// raw token.
+    pub fn token_limits(&self, token: &str) -> (f64, usize) {
+        match self.token_policies.get(token) {
+            Some(p) => (p.max_bandwidth_mbps, p.max_connections_per_tunnel),
+            None => (0.0, 0),
+        }
     }
 
     /// Check a tunnel registration against the token's policy (#11).
@@ -434,6 +463,7 @@ mod tests {
             allowed_protocols: hs_str(&["tcp"]),
             allowed_remote_ports: hs_u16(&[3306]),
             allowed_domains: hs_str(&[]),
+            ..Default::default()
         });
         assert!(p.authorize_proxy("tok-a", "db", "tcp", Some(3306)).is_ok());
     }
@@ -628,6 +658,32 @@ mod tests {
         // Looked up by id, never by raw token.
         assert!(p.authorize_proxy(&token_id("tok-a"), "db", "tcp", None).is_ok());
         assert!(p.authorize_proxy("tok-a", "db", "tcp", None).is_err());
+    }
+
+    #[test]
+    fn from_server_config_parses_per_token_caps() {
+        use orbien_core::config::ServerConfig;
+        let cfg: ServerConfig = toml::from_str(
+            "[[auth.token_policies]]\ntoken = 'tok-a'\nmaxBandwidthMbps = 8\nmaxConnectionsPerTunnel = 4\n\
+             [[auth.token_policies]]\ntoken = 'tok-b'\n",
+        )
+        .unwrap();
+        let p = AccessPolicy::from_server_config(&cfg).unwrap();
+        assert_eq!(p.token_limits(&token_id("tok-a")), (8.0, 4));
+        // A token with no caps configured gets no per-token cap.
+        assert_eq!(p.token_limits(&token_id("tok-b")), (0.0, 0));
+        // An unlisted token falls back to the global caps (no per-token cap).
+        assert_eq!(p.token_limits(&token_id("tok-unknown")), (0.0, 0));
+    }
+
+    #[test]
+    fn from_server_config_rejects_bad_per_token_bandwidth() {
+        use orbien_core::config::ServerConfig;
+        let cfg: ServerConfig =
+            toml::from_str("[[auth.token_policies]]\ntoken = 'tok-a'\nmaxBandwidthMbps = -1\n")
+                .unwrap();
+        let err = AccessPolicy::from_server_config(&cfg).unwrap_err();
+        assert!(err.to_string().contains("maxBandwidthMbps"), "{err}");
     }
 
     #[test]

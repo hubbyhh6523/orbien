@@ -33,6 +33,10 @@ impl HttpTunnel {
         gw: Arc<HttpGw>,
         sub_domain_host: &str,
         limiter: Option<Arc<BandwidthLimiter>>,
+        // #5 slice 2: effective per-route concurrent-connection cap
+        // (min of client `maxConnections`, per-token cap, gateway
+        // operator cap); 0 = fall back to the gateway default.
+        max_connections: usize,
     ) -> Result<Self> {
         let domains = build_domains(&np.domains, sub_domain_host)?;
         let name = np.tunnel_name.clone();
@@ -67,6 +71,7 @@ impl HttpTunnel {
                         basic_auth_password: basic_auth_password.clone(),
                         route_by_http_user: route_by_http_user.clone(),
                         limiter: limiter.clone(),
+                        max_connections,
                     },
                 ));
             }
@@ -261,8 +266,11 @@ async fn handle_http_ingress(
 
     // #6: the per-route slot is taken after the health gate, so an
     // unhealthy tunnel does not consume one.
-    let Some(_route_slot) = gw.try_acquire_route(&route.owner_session_id, &route.tunnel_name)
-    else {
+    let Some(_route_slot) = gw.try_acquire_route(
+        &route.owner_session_id,
+        &route.tunnel_name,
+        route.max_connections,
+    ) else {
         tracing::debug!(
             tunnel = %route.tunnel_name,
             peer = %ingress.peer,
@@ -332,6 +340,9 @@ async fn handle_http_ingress(
 
     let data = maybe_limit(data, route.limiter.clone());
     let _guard = control.metrics.track_connection(&route.tunnel_name, "http", Some(ingress.source));
+    // #5 slice 2: count this connection against the session token;
+    // the guard decrements when the exchange ends.
+    let _token_guard = control.metrics.track_token_connection(control.token_id());
 
     // #5: live traffic accounting — the visitor and data streams are
     // wrapped in counting streams and the deltas flushed once a

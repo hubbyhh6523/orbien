@@ -83,6 +83,9 @@ pub struct TunnelTrafficHistory {
     pub history: Vec<TrafficPoint>,
 }
 
+/// Live connections counted against one session token (#5 slice 2).
+/// `token` is the token id (SHA-256 hex), never the raw token — the
+/// dashboard endpoint joins it against the configured policies by id.
 #[derive(Debug, Clone)]
 pub struct TokenConnSnapshot {
     pub token: String,
@@ -356,7 +359,6 @@ impl MemMetrics {
         }
     }
 
-    #[allow(dead_code)] // reserved accounting API; wired by future proxy paths
     pub fn inc_token_conn(&self, token: &str) {
         let token = token.trim();
         if token.is_empty() {
@@ -367,7 +369,6 @@ impl MemMetrics {
         g.token_conns.entry(token.to_string()).or_default().inc(1);
     }
 
-    #[allow(dead_code)] // reserved accounting API; wired by future proxy paths
     pub fn dec_token_conn(&self, token: &str) {
         let token = token.trim();
         if token.is_empty() {
@@ -401,6 +402,20 @@ impl MemMetrics {
                 .then_with(|| a.token.cmp(&b.token))
         });
         items
+    }
+
+    /// Count one live connection against its session token (#5 slice 2).
+    /// Returns a guard that decrements the count on drop; an empty
+    /// token is ignored (a session with no token has nothing to count
+    /// against). The dashboard's `GET /api/v1/system/tokens` reads the
+    /// snapshot this feeds. `token` is the token id (SHA-256 hex),
+    /// never the raw token.
+    pub fn track_token_connection(self: &Arc<Self>, token: &str) -> TokenConnGuard {
+        self.inc_token_conn(token);
+        TokenConnGuard {
+            metrics: Arc::clone(self),
+            token: token.trim().to_string(),
+        }
     }
 
     /// Count one connection and, when `remote` is `Some`, list it in the
@@ -440,6 +455,21 @@ impl Drop for ConnGuard {
             self.metrics.unregister_connection(&self.name, id);
         }
         self.metrics.close_connection(&self.name, &self.tunnel_type);
+    }
+}
+
+/// One live connection counted against its session token (#5 slice 2);
+/// dropping it decrements the token's active-connection count, so a
+/// connection that ends any way at all — clean close, error, idle
+/// timeout — is always uncounted. Modeled on `ConnGuard`.
+pub struct TokenConnGuard {
+    metrics: Arc<MemMetrics>,
+    token: String,
+}
+
+impl Drop for TokenConnGuard {
+    fn drop(&mut self) {
+        self.metrics.dec_token_conn(&self.token);
     }
 }
 

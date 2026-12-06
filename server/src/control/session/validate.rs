@@ -98,6 +98,16 @@ pub fn validate_new_tunnel(
             "invalid tunnel_name: at most {MAX_TUNNEL_NAME_LEN} chars of [A-Za-z0-9_-]"
         ));
     }
+    // #5 slice 2: a non-finite or negative bandwidth must not reach
+    // the limiter — `mbps_to_bytes_per_sec` maps both to 0
+    // (unlimited), so a client sending -1 or NaN would get an
+    // unlimited tunnel. 0 is the explicit "no limit".
+    if !np.bandwidth.is_finite() || np.bandwidth < 0.0 {
+        return Err(format!(
+            "invalid bandwidth: must be >= 0, got {}",
+            np.bandwidth
+        ));
+    }
     if np.domains.len() > MAX_DOMAINS_PER_TUNNEL {
         return Err(format!(
             "too many domains: {} > {MAX_DOMAINS_PER_TUNNEL}",
@@ -238,5 +248,19 @@ mod tests {
         assert!(validate_new_tunnel(&t, 31, false).is_ok());
         assert!(validate_new_tunnel(&t, 32, false).is_err());
         assert!(validate_new_tunnel(&t, 32, true).is_ok()); // re-register exempt
+    }
+
+    #[test]
+    fn bandwidth_must_be_finite_and_non_negative() {
+        let mut t = tunnel();
+        assert!(validate_new_tunnel(&t, 0, false).is_ok()); // 0 = unlimited
+        t.bandwidth = 8.0;
+        assert!(validate_new_tunnel(&t, 0, false).is_ok());
+        t.bandwidth = -1.0;
+        assert!(validate_new_tunnel(&t, 0, false).is_err());
+        t.bandwidth = f64::NAN;
+        assert!(validate_new_tunnel(&t, 0, false).is_err());
+        t.bandwidth = f64::INFINITY;
+        assert!(validate_new_tunnel(&t, 0, false).is_err());
     }
 }

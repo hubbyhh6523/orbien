@@ -434,6 +434,7 @@ mod tests {
             allowed_protocols: vec!["http".into()],
             allowed_remote_ports: vec![],
             allowed_domains: vec!["app.example.com".into()],
+            ..Default::default()
         }];
         let svc = Arc::new(Service::new(cfg).expect("Service::new"));
         let state = Arc::new(DashState {

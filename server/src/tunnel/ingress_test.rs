@@ -147,6 +147,7 @@ async fn start_tcp_tunnel(
         Arc::clone(&control),
         None,
         access,
+        0,
     )
     .await
     .expect("tcp tunnel binds");
@@ -480,7 +481,7 @@ async fn register_http_route(
         basic_auth_password: pass.into(),
         ..Default::default()
     };
-    HttpTunnel::register(&np, Arc::clone(control), Arc::clone(gw), "example.com", None)
+    HttpTunnel::register(&np, Arc::clone(control), Arc::clone(gw), "example.com", None, 0)
         .await
         .expect("register http route");
 }

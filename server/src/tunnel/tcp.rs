@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
 pub struct TcpTunnel {
@@ -29,6 +29,10 @@ impl TcpTunnel {
         control: Arc<Control>,
         limiter: Option<Arc<BandwidthLimiter>>,
         access: Arc<RwLock<Arc<AccessPolicy>>>,
+        // #5 slice 2: effective per-tunnel concurrent-connection cap
+        // (min of client `maxConnections`, per-token cap, operator
+        // cap); 0 = unlimited.
+        max_connections: usize,
     ) -> Result<Self> {
         let addr = format!("{bind_addr}:{remote_port}");
         let listener = TcpListener::bind(&addr).await?;
@@ -42,6 +46,14 @@ impl TcpTunnel {
         let notify_wait = Arc::clone(&notify);
         let tunnel_name = name.clone();
         let limiter_spawn = limiter.clone();
+        // #5 slice 2: one permit per live connection, held by the
+        // connection task and released when it ends. `None` when the
+        // tunnel is uncapped.
+        let conn_sem = if max_connections == 0 {
+            None
+        } else {
+            Some(Arc::new(Semaphore::new(max_connections)))
+        };
 
         let control_weak = Arc::downgrade(&control);
 
@@ -61,6 +73,30 @@ impl TcpTunnel {
                                 if closed_flag.load(Ordering::SeqCst) {
                                     break;
                                 }
+                                // #5 slice 2: at the cap, accept then
+                                // close immediately — raw TCP has no
+                                // response channel, so the close is
+                                // silent, like TCPMUX.
+                                let permit = match &conn_sem {
+                                    Some(sem) => match sem.clone().try_acquire_owned() {
+                                        Ok(p) => Some(p),
+                                        Err(_) => {
+                                            if let Some(ctl) = control_weak.upgrade() {
+                                                ctl.metrics.inc_limit_reject("tcp_conn_cap");
+                                            }
+                                            tracing::debug!(
+                                                tunnel = %tunnel_name,
+                                                peer = %peer,
+                                                "tcp per-tunnel connection cap reached"
+                                            );
+                                            // Drop the accepted socket:
+                                            // the close is the refusal.
+                                            drop(stream);
+                                            continue;
+                                        }
+                                    },
+                                    None => None,
+                                };
                                 let Some(ctl) = control_weak.upgrade() else {
                                     break;
                                 };
@@ -71,6 +107,9 @@ impl TcpTunnel {
                                 // connections of existing tunnels.
                                 let access = Arc::clone(&*access.read().await);
                                 tokio::spawn(async move {
+                                    // The permit is held for the whole
+                                    // connection and released on drop.
+                                    let _permit = permit;
                                     if let Err(e) = handle_ingress(
                                         ctl,
                                         &pname,
@@ -216,6 +255,11 @@ where
         "joining ingress <-> data"
     );
     let idle_timeout = control.idle_timeout();
+    // #5 slice 2: count this connection against the session token;
+    // the guard decrements when the join ends. TCPMUX joins here too,
+    // so it is covered by the same guard; UDP has no connections and
+    // never calls this.
+    let _token_guard = control.metrics.track_token_connection(control.token_id());
     let _ = metrics::join_and_record_idle(
         &control.metrics,
         tunnel_name,

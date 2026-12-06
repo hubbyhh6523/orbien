@@ -275,6 +275,27 @@ pub struct LimitsConfig {
         alias = "https_gw_max_conns_per_route"
     )]
     pub https_gw_max_conns_per_route: usize,
+
+    /// Operator bandwidth cap for every tunnel (#5 slice 2), in Mbps.
+    /// The effective rate is the minimum of this, the per-token cap,
+    /// and the client's `server`-side value; a client can never raise
+    /// it. 0 = no operator cap.
+    #[serde(
+        default = "default_max_bandwidth",
+        rename = "maxBandwidthMbps",
+        alias = "max_bandwidth_mbps"
+    )]
+    pub max_bandwidth_mbps: f64,
+
+    /// Operator cap on concurrent connections per TCP tunnel (#5 slice 2).
+    /// The effective cap is the minimum of this, the per-token cap,
+    /// and the client's `maxConnections`. 0 = no operator cap.
+    #[serde(
+        default = "default_max_tcp_conns_per_tunnel",
+        rename = "maxTcpConnsPerTcpTunnel",
+        alias = "max_tcp_conns_per_tunnel"
+    )]
+    pub max_tcp_conns_per_tcp_tunnel: usize,
 }
 
 impl Default for LimitsConfig {
@@ -300,6 +321,8 @@ impl Default for LimitsConfig {
             https_client_hello_timeout_secs: default_https_client_hello_timeout(),
             https_gw_max_conns_per_ip: default_https_gw_max_conns_per_ip(),
             https_gw_max_conns_per_route: default_https_gw_max_conns_per_route(),
+            max_bandwidth_mbps: default_max_bandwidth(),
+            max_tcp_conns_per_tcp_tunnel: default_max_tcp_conns_per_tunnel(),
         }
     }
 }
@@ -376,6 +399,17 @@ pub struct TokenPolicy {
     /// Empty means only names under the server `rootDomain` (#11).
     #[serde(default, alias = "allowedDomains")]
     pub allowed_domains: Vec<String>,
+    /// Per-token bandwidth cap in Mbps (#5 slice 2). 0 = no per-token
+    /// cap; the effective rate is the minimum of this, the global
+    /// `limits.maxBandwidthMbps`, and the client's `server`-side value.
+    #[serde(default, alias = "maxBandwidthMbps")]
+    pub max_bandwidth_mbps: f64,
+    /// Per-token cap on concurrent connections per tunnel (#5 slice 2).
+    /// 0 = no per-token cap; the effective cap is the minimum of this,
+    /// the operator's per-protocol cap, and the client's
+    /// `maxConnections`.
+    #[serde(default, alias = "maxConnectionsPerTunnel")]
+    pub max_connections_per_tunnel: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -791,6 +825,14 @@ fn default_https_gw_max_conns_per_route() -> usize {
     256
 }
 
+fn default_max_bandwidth() -> f64 {
+    0.0
+}
+
+fn default_max_tcp_conns_per_tunnel() -> usize {
+    0
+}
+
 fn default_udp_packet_size() -> usize {
     1500
 }
@@ -1045,6 +1087,15 @@ impl ServerConfig {
         }
         if limits.max_udp_visitors_per_tunnel == 0 {
             anyhow::bail!("limits.maxUdpVisitorsPerTunnel must be > 0");
+        }
+        // #5 slice 2: the operator bandwidth cap must be a usable
+        // rate; a negative or non-finite value is a config error, not
+        // a silent "unlimited" (0 is the explicit unlimited).
+        if !limits.max_bandwidth_mbps.is_finite() || limits.max_bandwidth_mbps < 0.0 {
+            anyhow::bail!(
+                "limits.maxBandwidthMbps must be >= 0 (got {})",
+                limits.max_bandwidth_mbps
+            );
         }
         let quic = &self.transport.quic;
         if quic.stream_recv_window == 0 {
