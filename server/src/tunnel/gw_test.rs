@@ -113,8 +113,7 @@ async fn data_pool_full_refuses_second_stream() {
     );
 }
 
-/// Repro 2 (HTTP): a second session must not take over a tunnel name.
-#[tokio::test]
+/// Repro 2 (HTTP): a second session must not take over a tunnel name.#[tokio::test]
 async fn http_same_name_takeover_by_other_session_rejected() {
     let gw = HttpGw::new(8080);
     let a = make_control("sess-a");
@@ -694,4 +693,30 @@ async fn http_session_end_removes_all_routes() {
     )
     .await
     .expect("domain is free again after the session ends");
+}
+
+/// #9: a registered domain must be a name a ClientHello SNI can ever
+/// match. Over-long or invalid names can never be routed to, so
+/// registration refuses them instead of creating a dead route.
+#[tokio::test]
+async fn https_register_rejects_unroutable_domain() {
+    let gw = HttpsGw::new(8443);
+    let control = make_control("sess-a");
+    for bad in [
+        "under_score.example.com",
+        &"a".repeat(64),
+        "double..dot.example",
+    ] {
+        assert!(
+            https_register(&gw, bad, https_route("web", &control))
+                .await
+                .is_err(),
+            "{bad} must be rejected"
+        );
+    }
+    // A valid name still registers, and a trailing dot is normalized.
+    https_register(&gw, "Web.Example.COM.", https_route("web", &control))
+        .await
+        .expect("valid domain must register");
+    assert!(gw.lookup("web.example.com").await.is_some());
 }

@@ -783,6 +783,20 @@ async fn prometheus_metrics(State(state): State<Arc<DashState>>) -> Response {
         out.push_str(&format!("orbien_proxy_traffic_in_bytes_total{{proxy=\"{name}\"}} {}\n", p.today_traffic_in));
         out.push_str(&format!("orbien_proxy_traffic_out_bytes_total{{proxy=\"{name}\"}} {}\n", p.today_traffic_out));
     }
+    out.push_str("# HELP orbien_https_gateway_failures_total HTTPS gateway connections closed without reaching a backend, by fixed reason.\\n");
+    out.push_str("# TYPE orbien_https_gateway_failures_total counter\\n");
+    for reason in [
+        "https_no_match",
+        "https_no_sni",
+        "https_invalid_hello",
+        "https_tunnel_unavailable",
+        "https_conn_cap",
+    ] {
+        out.push_str(&format!(
+            "orbien_https_gateway_failures_total{{reason=\"{reason}\"}} {}\\n",
+            snap.limit_rejections.get(reason).copied().unwrap_or(0)
+        ));
+    }
     bytes_response("text/plain; version=0.0.4; charset=utf-8", out.into_bytes())
 }
 

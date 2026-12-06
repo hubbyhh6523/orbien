@@ -208,6 +208,8 @@ jobs:
             script: 12-gateway.sh
           - name: TCPMUX shared port
             script: 13-tcpmux.sh
+          - name: HTTPS SNI gateway hardening
+            script: 14-https-sni.sh
 
     steps:
       - uses: actions/checkout@v5
@@ -243,3 +245,23 @@ jobs:
           path: .e2e/logs/
           if-no-files-found: ignore
           retention-days: 7
+
+  # ── Fuzz the ClientHello parser (#9, nightly libFuzzer, 60 s) ─────────────
+  fuzz:
+    name: Fuzz SNI parser
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      # Pinned to commit SHA to prevent supply-chain attacks via mutable ref
+      - uses: dtolnay/rust-toolchain@21dc36fb71dd22e3317045c0c31a3f4249868b17
+        with:
+          toolchain: nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz the ClientHello parser
+        working-directory: fuzz
+        run: cargo fuzz run sni -- -max_total_time=60

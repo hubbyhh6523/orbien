@@ -84,6 +84,13 @@ maxIncomingStreams = 1000
 #tcpMuxPrefixTimeoutSecs = 10
 #tcpMuxMaxConnsPerIp = 64
 #tcpMuxMaxConnsPerRoute = 256
+# HTTPS gateway limits (#9). httpsClientHelloTimeoutSecs caps how long
+# the gateway waits for the ClientHello (0 = no timeout, warns on
+# check). httpsGwMaxConnsPerIp / httpsGwMaxConnsPerRoute cap concurrent
+# gateway connections per source IP / per tunnel; 0 = unlimited.
+#httpsClientHelloTimeoutSecs = 10
+#httpsGwMaxConnsPerIp = 64
+#httpsGwMaxConnsPerRoute = 256
 
 [transport.tls]
 force = true

@@ -171,6 +171,10 @@ impl ServerConfig {
         if self.limits.http_head_timeout_secs == 0 {
             out.push("[no-http-head-timeout] limits.httpHeadTimeoutSecs is 0; a slow client can hold an HTTP gateway task indefinitely".into());
         }
+        // #9: same for the HTTPS gateway ClientHello read.
+        if self.limits.https_client_hello_timeout_secs == 0 {
+            out.push("[no-https-hello-timeout] limits.httpsClientHelloTimeoutSecs is 0; a slow client can hold an HTTPS gateway task indefinitely".into());
+        }
         out
     }
 }

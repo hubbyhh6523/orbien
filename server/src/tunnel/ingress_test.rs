@@ -247,6 +247,7 @@ async fn https_gateway_denied_visitor_closed() {
         Arc::new(HttpsGw::new(port)),
         access,
         Arc::clone(&shutdown),
+        crate::metrics::MemMetrics::new(),
     ));
     let client = connect_with_retry(port).await;
     read_closed_soon(client).await;
@@ -265,9 +266,165 @@ async fn https_gateway_allowed_visitor_waits_for_client_hello() {
         Arc::new(HttpsGw::new(port)),
         access,
         Arc::clone(&shutdown),
+        crate::metrics::MemMetrics::new(),
     ));
     let client = connect_with_retry(port).await;
     read_stays_open(client).await;
+    shutdown.notify_waiters();
+    let _ = task.await;
+}
+
+/// Minimal ClientHello record for tests; `None` builds a hello with
+/// no SNI extension.
+fn client_hello_record(sni: Option<&str>) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&0x0303u16.to_be_bytes());
+    body.extend_from_slice(&[0x42; 32]); // random
+    body.push(0); // session id length
+    body.extend_from_slice(&4u16.to_be_bytes()); // cipher suites length
+    body.extend_from_slice(&[0x13, 0x01, 0x13, 0x02]);
+    body.push(1); // compression methods length
+    body.push(0); // null compression
+    let mut exts = Vec::new();
+    if let Some(name) = sni {
+        let mut list = Vec::new();
+        list.push(0u8);
+        list.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        list.extend_from_slice(name.as_bytes());
+        let mut sni_body = Vec::new();
+        sni_body.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        sni_body.extend_from_slice(&list);
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&(sni_body.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sni_body);
+    }
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+    let mut msg = Vec::new();
+    msg.push(0x01); // ClientHello
+    let len = body.len() as u32;
+    msg.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+    msg.extend_from_slice(&body);
+    let mut record = Vec::new();
+    record.push(0x16);
+    record.extend_from_slice(&0x0301u16.to_be_bytes());
+    record.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+    record.extend_from_slice(&msg);
+    record
+}
+
+/// Connect, send `bytes`, and return everything the server sends back
+/// before closing (must be empty: the gateway never answers).
+async fn connect_send_and_read(port: u16, bytes: &[u8]) -> Vec<u8> {
+    let mut stream = connect_with_retry(port).await;
+    stream.write_all(bytes).await.unwrap();
+    read_all_with_timeout(&mut stream, Duration::from_secs(2)).await
+}
+
+// ── #9: HTTPS SNI gateway hardening, live listener ─────────────────────
+
+#[tokio::test]
+async fn https_gateway_slow_client_cut_off_by_hello_timeout() {
+    let port = free_port().await;
+    let access = policy_lock(&[]);
+    let shutdown = Arc::new(Notify::new());
+    let mut gw = HttpsGw::new(port);
+    gw.set_hello_timeout(Some(Duration::from_millis(100)));
+    let task = tokio::spawn(run_https_gw_listener(
+        "127.0.0.1".to_string(),
+        port,
+        Arc::new(gw),
+        access,
+        Arc::clone(&shutdown),
+        crate::metrics::MemMetrics::new(),
+    ));
+    // Sends nothing: cut off at the deadline.
+    let client = connect_with_retry(port).await;
+    read_closed_soon(client).await;
+    // Sends a partial hello, then stalls: same deadline, not per read.
+    let mut partial = connect_with_retry(port).await;
+    let hello = client_hello_record(Some("example.com"));
+    partial.write_all(&hello[..10]).await.unwrap();
+    read_closed_soon(partial).await;
+    shutdown.notify_waiters();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn https_gateway_uniform_failures_close_silently() {
+    let port = free_port().await;
+    let access = policy_lock(&[]);
+    let shutdown = Arc::new(Notify::new());
+    let metrics = crate::metrics::MemMetrics::new();
+    let task = tokio::spawn(run_https_gw_listener(
+        "127.0.0.1".to_string(),
+        port,
+        Arc::new(HttpsGw::new(port)),
+        access,
+        Arc::clone(&shutdown),
+        Arc::clone(&metrics),
+    ));
+    // Unknown name, missing SNI, and a malformed hello all end the
+    // same way: the connection closes and nothing is sent.
+    assert!(
+        connect_send_and_read(port, &client_hello_record(Some("unknown.example.com")))
+            .await
+            .is_empty()
+    );
+    assert!(connect_send_and_read(port, &client_hello_record(None))
+        .await
+        .is_empty());
+    assert!(
+        connect_send_and_read(port, b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .is_empty()
+    );
+    // Each case is counted under its fixed reason; no host name is a label.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let rejections = metrics.server_snapshot().limit_rejections;
+        if rejections.get("https_no_match").copied().unwrap_or(0) == 1
+            && rejections.get("https_no_sni").copied().unwrap_or(0) == 1
+            && rejections.get("https_invalid_hello").copied().unwrap_or(0) == 1
+        {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("https failure counters did not reach 1 each: {rejections:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    shutdown.notify_waiters();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn https_gateway_per_source_cap() {
+    let port = free_port().await;
+    let access = policy_lock(&[]);
+    let shutdown = Arc::new(Notify::new());
+    let mut gw = HttpsGw::new(port);
+    gw.set_conn_limits(1, 256);
+    let task = tokio::spawn(run_https_gw_listener(
+        "127.0.0.1".to_string(),
+        port,
+        Arc::new(gw),
+        access,
+        Arc::clone(&shutdown),
+        crate::metrics::MemMetrics::new(),
+    ));
+    // First connection holds the single per-source slot; it sends
+    // nothing, and this gateway has no hello timeout configured.
+    let first = connect_with_retry(port).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Second connection from the same source is closed at once.
+    let second = connect_with_retry(port).await;
+    read_closed_soon(second).await;
+    // Releasing the first connection frees the slot again.
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let third = connect_with_retry(port).await;
+    read_stays_open(third).await;
     shutdown.notify_waiters();
     let _ = task.await;
 }

@@ -137,7 +137,12 @@ impl Service {
             None
         };
         let https_gw = if cfg.https_gw_enabled() {
-            Some(Arc::new(HttpsGw::new(cfg.https_gw_port)))
+            // #9: the gateway applies the operator's ClientHello
+            // timeout and connection caps from [limits] at startup; a
+            // config reload does not re-apply them.
+            let mut gw = HttpsGw::new(cfg.https_gw_port);
+            gw.configure(&cfg.limits);
+            Some(Arc::new(gw))
         } else {
             None
         };
@@ -220,7 +225,10 @@ impl Service {
             let gw = Arc::clone(gw);
             let access = Arc::clone(&this.access);
             let shutdown = Arc::clone(&gw_shutdown);
-            set.spawn(async move { run_https_gw_listener(bind, port, gw, access, shutdown).await });
+            let metrics = Arc::clone(&this.metrics);
+            set.spawn(async move {
+                run_https_gw_listener(bind, port, gw, access, shutdown, metrics).await
+            });
         }
 
         if this.cfg.quic_enabled() {

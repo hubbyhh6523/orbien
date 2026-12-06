@@ -35,7 +35,9 @@ pub struct ServerSnapshot {
     /// pre_login_timeout, first_message_too_large, pre_login_cap,
     /// waiting_visitors, idle_timeout, unexpected_message, deny_src_cidrs,
     /// udp_no_visitor, udp_session_cap, udp_rate_limited, udp_channel_full,
-    /// udp_send_error, udp_truncated, udp_recv_reset.
+    /// udp_send_error, udp_truncated, udp_recv_reset, and the #9 HTTPS
+    /// gateway failures: https_no_match, https_no_sni, https_invalid_hello,
+    /// https_tunnel_unavailable, https_conn_cap.
     pub limit_rejections: HashMap<String, u64>,
 }
 
@@ -223,8 +225,9 @@ impl MemMetrics {
         out
     }
 
-    /// Count one rejection by a #13/#14/#15 limit. `reason` must be one of the
-    /// fixed reasons listed on [`ServerSnapshot::limit_rejections`].
+    /// Count one rejection by a #13/#14/#15 limit, or one #9 HTTPS
+    /// gateway failure. `reason` must be one of the fixed reasons
+    /// listed on [`ServerSnapshot::limit_rejections`].
     pub fn inc_limit_reject(&self, reason: &'static str) {
         let mut g = self.state.lock().expect("metrics lock");
         *g.limit_rejections.entry(reason).or_insert(0) += 1;
