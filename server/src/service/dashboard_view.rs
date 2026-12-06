@@ -7,6 +7,8 @@ pub struct DashboardSnapshot {
     pub tunnel_type_count: BTreeMap<String, usize>,
     pub active_connections: usize,
     pub total_client_counts: usize,
+    /// #5: cumulative accepted connections since process start.
+    pub connections_total: u64,
     pub total_traffic_in: u64,
     pub total_traffic_out: u64,
 }
@@ -56,6 +58,9 @@ impl Service {
                         .to_string(),
                     today_traffic_in: traffic.as_ref().map(|t| t.today_traffic_in).unwrap_or(0),
                     today_traffic_out: traffic.as_ref().map(|t| t.today_traffic_out).unwrap_or(0),
+                    total_traffic_in: traffic.as_ref().map(|t| t.total_traffic_in).unwrap_or(0),
+                    total_traffic_out: traffic.as_ref().map(|t| t.total_traffic_out).unwrap_or(0),
+                    connections_total: traffic.as_ref().map(|t| t.connections_total).unwrap_or(0),
                     active_connections: tunnel_conns,
                     last_start_time: traffic
                         .as_ref()
@@ -109,6 +114,10 @@ impl Service {
             // `tunnel_type_count`, which still counts online tunnels
             // only (Monitor's tunnelTotal is unchanged).
             for s in &rec.tunnels {
+                // #5: the metrics entry survives the disconnect, so
+                // the cumulative totals are still shown; today's
+                // traffic stays 0 here, as before (no live traffic).
+                let traffic = self.metrics.tunnel_snapshot(&s.name);
                 tunnels.push(TunnelInfo {
                     name: s.name.clone(),
                     tunnel_type: s.tunnel_type.clone(),
@@ -119,6 +128,9 @@ impl Service {
                     health: "offline".into(),
                     today_traffic_in: 0,
                     today_traffic_out: 0,
+                    total_traffic_in: traffic.as_ref().map(|t| t.total_traffic_in).unwrap_or(0),
+                    total_traffic_out: traffic.as_ref().map(|t| t.total_traffic_out).unwrap_or(0),
+                    connections_total: traffic.as_ref().map(|t| t.connections_total).unwrap_or(0),
                     active_connections: 0,
                     last_start_time: None,
                 });
@@ -141,6 +153,7 @@ impl Service {
             tunnel_type_count,
             active_connections: server_stats.active_connections,
             total_client_counts: total_clients,
+            connections_total: server_stats.connections_total,
             total_traffic_in: server_stats.total_traffic_in,
             total_traffic_out: server_stats.total_traffic_out,
         }

@@ -1,9 +1,12 @@
+use super::ClockFn;
 use chrono::{DateTime, Local, Timelike};
 use std::sync::Mutex;
 
 #[derive(Debug)]
 pub struct HourCounter {
     inner: Mutex<Inner>,
+    /// #5: injected clock, same as [`super::date_counter::DateCounter`].
+    clock: ClockFn,
 }
 
 #[derive(Debug)]
@@ -14,20 +17,21 @@ struct Inner {
 }
 
 impl HourCounter {
-    pub fn new(reserve_hours: usize) -> Self {
+    pub fn with_clock(reserve_hours: usize, clock: ClockFn) -> Self {
         let reserve_hours = reserve_hours.max(1);
         Self {
             inner: Mutex::new(Inner {
                 reserve_hours,
                 counts: vec![0; reserve_hours],
-                last_hour: truncate_hour(Local::now()),
+                last_hour: truncate_hour(clock.now()),
             }),
+            clock,
         }
     }
 
     pub fn last_hours(&self, hours: usize) -> Vec<i64> {
         let mut g = self.inner.lock().expect("hour counter lock");
-        g.rotate(Local::now());
+        g.rotate(self.clock.now());
         let n = hours.min(g.reserve_hours);
         g.counts[..n].to_vec()
     }
@@ -44,7 +48,7 @@ impl HourCounter {
 
     pub fn inc(&self, delta: i64) {
         let mut g = self.inner.lock().expect("hour counter lock");
-        g.rotate(Local::now());
+        g.rotate(self.clock.now());
         g.counts[0] = g.counts[0].saturating_add(delta);
     }
 }

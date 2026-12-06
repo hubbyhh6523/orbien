@@ -5,7 +5,9 @@ use super::model::{
     SystemStats, SystemStatus, TunnelInfo, TunnelTrafficPoint, TunnelTrafficResp,
 };
 use super::DashState;
-use crate::metrics::{ConnRecord, TrafficWindow, TunnelTrafficHistory};
+use crate::metrics::{
+    ConnRecord, ServerSnapshot, TrafficWindow, TunnelSnapshot, TunnelTrafficHistory,
+};
 use crate::service::ReconnectEvent;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -368,6 +370,7 @@ async fn system_info(State(state): State<Arc<DashState>>) -> Json<ApiResponse<Sy
             total_client_counts: snap.total_client_counts,
             tunnel_type_count: snap.tunnel_type_count,
             active_connections: snap.active_connections,
+            connections_total: snap.connections_total,
             total_traffic_in: snap.total_traffic_in,
             total_traffic_out: snap.total_traffic_out,
         },
@@ -381,6 +384,7 @@ async fn system_stats(State(state): State<Arc<DashState>>) -> Json<ApiResponse<S
         clients_total: snap.total_client_counts,
         tunnels_total: snap.tunnels.len(),
         active_connections: snap.active_connections,
+        connections_total: snap.connections_total,
         total_traffic_in: snap.total_traffic_in,
         total_traffic_out: snap.total_traffic_out,
     }))
@@ -743,48 +747,102 @@ async fn prometheus_metrics(State(state): State<Arc<DashState>>) -> Response {
     // every scrape cost O(offline records). It now reads only the
     // metrics registry (bounded: 1000 seen clients, 4096 tunnel
     // names), so scrape time no longer grows with offline records.
-    // `orbien_clients_total` is the cumulative unique session ids the
+    // `orbien_clients_seen` is the cumulative unique session ids the
     // registry has seen (its HELP already said "Total clients seen");
     // the dashboard's online+offline record count stays on
-    // `system/stats` as `clientsTotal`.
+    // `system/stats` as `clientsTotal`. #5: the name used to be
+    // `orbien_clients_total`, but the value is a gauge — it can fall
+    // when the 1000-entry cap evicts old ids — and a gauge must not
+    // carry a `_total` suffix (promtool rejects the whole endpoint).
     let snap = state.svc.metrics().server_snapshot();
     let tunnels = state.svc.metrics().tunnel_snapshots();
+    let out = render_prometheus_metrics(&snap, &tunnels);
+    bytes_response("text/plain; version=0.0.4; charset=utf-8", out.into_bytes())
+}
+
+/// Render the `/metrics` body from a metrics snapshot (#5). Kept
+/// pure so unit tests can assert the exposition format: one metric
+/// family at a time (all samples of a family are contiguous, after
+/// its HELP and TYPE lines), cumulative `*_total` values, and
+/// escaped label values.
+fn render_prometheus_metrics(snap: &ServerSnapshot, tunnels: &[TunnelSnapshot]) -> String {
     let mut out = String::new();
     out.push_str("# HELP orbien_clients_online Current number of online clients.\n");
     out.push_str("# TYPE orbien_clients_online gauge\n");
     out.push_str(&format!("orbien_clients_online {}\n", snap.client_counts));
-    out.push_str("# HELP orbien_clients_total Total clients seen.\n");
-    out.push_str("# TYPE orbien_clients_total gauge\n");
+    out.push_str("# HELP orbien_clients_seen Total clients seen.\n");
+    out.push_str("# TYPE orbien_clients_seen gauge\n");
     out.push_str(&format!(
-        "orbien_clients_total {}\n",
+        "orbien_clients_seen {}\n",
         snap.total_client_counts
     ));
     out.push_str("# HELP orbien_connections_current Current active connections.\n");
     out.push_str("# TYPE orbien_connections_current gauge\n");
-    out.push_str(&format!("orbien_connections_current {}\n", snap.active_connections));
+    out.push_str(&format!(
+        "orbien_connections_current {}\n",
+        snap.active_connections
+    ));
+    // #5: cumulative accepted connections since process start.
+    out.push_str("# HELP orbien_connections_total Total accepted connections.\n");
+    out.push_str("# TYPE orbien_connections_total counter\n");
+    out.push_str(&format!(
+        "orbien_connections_total {}\n",
+        snap.connections_total
+    ));
+    // #5: cumulative bytes since process start — the old code
+    // exported today's values here, which dropped to zero at local
+    // midnight even though the metric is declared a counter.
     out.push_str("# HELP orbien_traffic_in_bytes_total Total bytes received.\n");
     out.push_str("# TYPE orbien_traffic_in_bytes_total counter\n");
-    out.push_str(&format!("orbien_traffic_in_bytes_total {}\n", snap.total_traffic_in));
+    out.push_str(&format!(
+        "orbien_traffic_in_bytes_total {}\n",
+        snap.total_traffic_in
+    ));
     out.push_str("# HELP orbien_traffic_out_bytes_total Total bytes sent.\n");
     out.push_str("# TYPE orbien_traffic_out_bytes_total counter\n");
-    out.push_str(&format!("orbien_traffic_out_bytes_total {}\n", snap.total_traffic_out));
+    out.push_str(&format!(
+        "orbien_traffic_out_bytes_total {}\n",
+        snap.total_traffic_out
+    ));
     out.push_str("# HELP orbien_proxy_connections_current Current connections per proxy.\n");
     out.push_str("# TYPE orbien_proxy_connections_current gauge\n");
-    for p in &tunnels {
+    for p in tunnels {
         let name = prom_escape(&p.name);
         out.push_str(&format!("orbien_proxy_connections_current{{proxy=\"{name}\",type=\"{}\"}} {}\n", prom_escape(&p.tunnel_type), p.active_connections));
     }
+    // #5: cumulative accepted connections per proxy.
+    out.push_str("# HELP orbien_proxy_connections_total Total accepted connections per proxy.\n");
+    out.push_str("# TYPE orbien_proxy_connections_total counter\n");
+    for p in tunnels {
+        let name = prom_escape(&p.name);
+        out.push_str(&format!(
+            "orbien_proxy_connections_total{{proxy=\"{name}\"}} {}\n",
+            p.connections_total
+        ));
+    }
+    // #5: one family at a time — the old code interleaved the in/out
+    // samples of both per-proxy traffic metrics in a single loop,
+    // which strict parsers may reject.
     out.push_str("# HELP orbien_proxy_traffic_in_bytes_total Total bytes received per proxy.\n");
     out.push_str("# TYPE orbien_proxy_traffic_in_bytes_total counter\n");
+    for p in tunnels {
+        let name = prom_escape(&p.name);
+        out.push_str(&format!(
+            "orbien_proxy_traffic_in_bytes_total{{proxy=\"{name}\"}} {}\n",
+            p.total_traffic_in
+        ));
+    }
     out.push_str("# HELP orbien_proxy_traffic_out_bytes_total Total bytes sent per proxy.\n");
     out.push_str("# TYPE orbien_proxy_traffic_out_bytes_total counter\n");
-    for p in &tunnels {
+    for p in tunnels {
         let name = prom_escape(&p.name);
-        out.push_str(&format!("orbien_proxy_traffic_in_bytes_total{{proxy=\"{name}\"}} {}\n", p.today_traffic_in));
-        out.push_str(&format!("orbien_proxy_traffic_out_bytes_total{{proxy=\"{name}\"}} {}\n", p.today_traffic_out));
+        out.push_str(&format!(
+            "orbien_proxy_traffic_out_bytes_total{{proxy=\"{name}\"}} {}\n",
+            p.total_traffic_out
+        ));
     }
-    out.push_str("# HELP orbien_https_gateway_failures_total HTTPS gateway connections closed without reaching a backend, by fixed reason.\\n");
-    out.push_str("# TYPE orbien_https_gateway_failures_total counter\\n");
+    out.push_str("# HELP orbien_https_gateway_failures_total HTTPS gateway connections closed without reaching a backend, by fixed reason.\n");
+    out.push_str("# TYPE orbien_https_gateway_failures_total counter\n");
     for reason in [
         "https_no_match",
         "https_no_sni",
@@ -793,11 +851,11 @@ async fn prometheus_metrics(State(state): State<Arc<DashState>>) -> Response {
         "https_conn_cap",
     ] {
         out.push_str(&format!(
-            "orbien_https_gateway_failures_total{{reason=\"{reason}\"}} {}\\n",
+            "orbien_https_gateway_failures_total{{reason=\"{reason}\"}} {}\n",
             snap.limit_rejections.get(reason).copied().unwrap_or(0)
         ));
     }
-    bytes_response("text/plain; version=0.0.4; charset=utf-8", out.into_bytes())
+    out
 }
 
 fn prom_escape(s: &str) -> String {

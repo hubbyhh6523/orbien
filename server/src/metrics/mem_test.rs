@@ -431,3 +431,114 @@ fn track_connection_with_none_registers_nothing() {
     }
     assert_eq!(m.server_snapshot().active_connections, 0);
 }
+
+// ── cumulative counters (#5) ──────────────────────────────────────────────────
+
+use super::ClockFn;
+use chrono::{DateTime, Local, TimeZone};
+
+/// A controllable clock for #5 tests: the returned cell is the
+/// current time; advance it to cross a day boundary or age out
+/// closed entries.
+fn fake_clock(
+    start: DateTime<Local>,
+) -> (ClockFn, std::sync::Arc<std::sync::Mutex<DateTime<Local>>>) {
+    let cell = std::sync::Arc::new(std::sync::Mutex::new(start));
+    let cell2 = std::sync::Arc::clone(&cell);
+    let clock = ClockFn::new(move || *cell2.lock().unwrap());
+    (clock, cell)
+}
+
+#[test]
+fn cumulative_counters_survive_a_day_boundary() {
+    let start = Local.with_ymd_and_hms(2026, 12, 6, 23, 0, 0).unwrap();
+    let (clock, cell) = fake_clock(start);
+    let m = MemMetrics::new_with_clock(clock);
+    m.new_tunnel("svc", "tcp", "user", "s1");
+    m.open_connection("svc", "tcp");
+    m.add_traffic_in("svc", "tcp", 1000);
+    m.add_traffic_out("svc", "tcp", 500);
+    let before = m.server_snapshot();
+    assert_eq!(before.total_traffic_in, 1000);
+    assert_eq!(before.total_traffic_out, 500);
+    assert_eq!(before.connections_total, 1);
+    let t = m.tunnel_snapshot("svc").unwrap();
+    assert_eq!(t.today_traffic_in, 1000);
+    assert_eq!(t.total_traffic_in, 1000);
+    assert_eq!(t.connections_total, 1);
+
+    // Cross midnight and keep going: the day bucket rotates, the
+    // cumulative totals only grow.
+    *cell.lock().unwrap() = start + chrono::Duration::hours(2);
+    m.add_traffic_in("svc", "tcp", 2000);
+    m.add_traffic_out("svc", "tcp", 700);
+    let after = m.server_snapshot();
+    assert_eq!(after.total_traffic_in, 3000);
+    assert_eq!(after.total_traffic_out, 1200);
+    assert!(after.total_traffic_in >= before.total_traffic_in);
+    assert!(after.total_traffic_out >= before.total_traffic_out);
+    let t = m.tunnel_snapshot("svc").unwrap();
+    assert_eq!(t.today_traffic_in, 2000);
+    assert_eq!(t.today_traffic_out, 700);
+    assert_eq!(t.total_traffic_in, 3000);
+    assert_eq!(t.total_traffic_out, 1200);
+    assert_eq!(t.connections_total, 1);
+}
+
+#[test]
+fn connections_total_counts_accepted_and_equals_sum_over_tunnels() {
+    let m = make();
+    m.new_tunnel("a", "tcp", "u", "s1");
+    m.new_tunnel("b", "http", "u", "s1");
+    m.open_connection("a", "tcp");
+    m.open_connection("a", "tcp");
+    m.open_connection("b", "http");
+    m.close_connection("a", "tcp");
+    let s = m.server_snapshot();
+    assert_eq!(s.connections_total, 3);
+    assert_eq!(s.active_connections, 2);
+    assert_eq!(m.tunnel_snapshot("a").unwrap().connections_total, 2);
+    assert_eq!(m.tunnel_snapshot("b").unwrap().connections_total, 1);
+    let sum: u64 = m
+        .tunnel_snapshots()
+        .iter()
+        .map(|t| t.connections_total)
+        .sum();
+    assert_eq!(s.connections_total, sum);
+}
+
+#[test]
+fn reregister_with_different_type_keeps_cumulative() {
+    let m = make();
+    m.new_tunnel("svc", "tcp", "u", "s1");
+    m.add_traffic_in("svc", "tcp", 1000);
+    m.open_connection("svc", "tcp");
+    m.new_tunnel("svc", "http", "u", "s1");
+    let t = m.tunnel_snapshot("svc").unwrap();
+    assert_eq!(t.tunnel_type, "http");
+    assert_eq!(t.total_traffic_in, 1000);
+    assert_eq!(t.connections_total, 1);
+    let s = m.server_snapshot();
+    assert_eq!(s.tunnel_type_counts.get("tcp"), None);
+    assert_eq!(s.tunnel_type_counts.get("http"), Some(&1));
+}
+
+#[test]
+fn closed_tunnel_entries_pruned_after_retention() {
+    let start = Local.with_ymd_and_hms(2026, 12, 6, 12, 0, 0).unwrap();
+    let (clock, cell) = fake_clock(start);
+    let m = MemMetrics::new_with_clock(clock);
+    m.new_tunnel("gone", "tcp", "u", "s1");
+    m.new_tunnel("live", "tcp", "u", "s1");
+    m.close_tunnel("gone", "tcp");
+    // 23 h later: still there.
+    *cell.lock().unwrap() = start + chrono::Duration::hours(23);
+    m.new_tunnel("other", "tcp", "u", "s1");
+    assert!(m.tunnel_snapshot("gone").is_some());
+    // 25 h after the close: pruned on the next registration, while
+    // the running tunnel stays.
+    *cell.lock().unwrap() = start + chrono::Duration::hours(25);
+    m.new_tunnel("other2", "tcp", "u", "s1");
+    assert!(m.tunnel_snapshot("gone").is_none());
+    assert!(m.tunnel_snapshot("live").is_some());
+}

@@ -132,7 +132,7 @@ components:
         reconnectCount: { type: integer, description: Total reconnects ever recorded for this client (uncapped; the history list keeps the last 100). }
     TunnelInfo:
       type: object
-      required: [name, type, remoteAddr, localAddr, sessionId, status, health, todayTrafficIn, todayTrafficOut, activeConnections]
+      required: [name, type, remoteAddr, localAddr, sessionId, status, health, todayTrafficIn, todayTrafficOut, totalTrafficIn, totalTrafficOut, connectionsTotal, activeConnections]
       properties:
         name: { type: string }
         type: { type: string, description: 'Tunnel type, e.g. tcp, udp, http, https.' }
@@ -146,6 +146,9 @@ components:
           description: "Backend health as last reported by the owning client. `unknown`: no probe result yet, or no `healthCheck` configured. `offline`: the owning client is disconnected."
         todayTrafficIn: { type: integer }
         todayTrafficOut: { type: integer }
+        totalTrafficIn: { type: integer, description: "Cumulative bytes received for this tunnel since process start (monotonic; survives midnight and re-registration)." }
+        totalTrafficOut: { type: integer, description: "Cumulative bytes sent for this tunnel since process start." }
+        connectionsTotal: { type: integer, description: "Cumulative accepted connections for this tunnel since process start." }
         activeConnections: { type: integer }
         lastStartTime: { type: string, description: "Local time `%m-%d %H:%M:%S`; absent when never started." }
     ConnectionInfo:
@@ -199,7 +202,7 @@ components:
         heartbeatTimeout: { type: integer }
     SystemStatus:
       type: object
-      required: [clientCounts, totalClientCounts, tunnelTypeCount, activeConnections, totalTrafficIn, totalTrafficOut]
+      required: [clientCounts, totalClientCounts, tunnelTypeCount, activeConnections, connectionsTotal, totalTrafficIn, totalTrafficOut]
       properties:
         clientCounts: { type: integer, description: Online clients. }
         totalClientCounts: { type: integer, description: Clients seen (online + retained offline records). }
@@ -207,8 +210,9 @@ components:
           type: object
           additionalProperties: { type: integer }
         activeConnections: { type: integer }
-        totalTrafficIn: { type: integer }
-        totalTrafficOut: { type: integer }
+        connectionsTotal: { type: integer, description: "Cumulative accepted connections since process start." }
+        totalTrafficIn: { type: integer, description: "Cumulative bytes received since process start (monotonic; restarts from zero after a restart)." }
+        totalTrafficOut: { type: integer, description: "Cumulative bytes sent since process start." }
     SystemInfo:
       type: object
       required: [version, config, status]
@@ -218,14 +222,15 @@ components:
         status: { $ref: '#/components/schemas/SystemStatus' }
     SystemStats:
       type: object
-      required: [clientsOnline, clientsTotal, tunnelsTotal, activeConnections, totalTrafficIn, totalTrafficOut]
+      required: [clientsOnline, clientsTotal, tunnelsTotal, activeConnections, connectionsTotal, totalTrafficIn, totalTrafficOut]
       properties:
         clientsOnline: { type: integer }
         clientsTotal: { type: integer }
         tunnelsTotal: { type: integer }
         activeConnections: { type: integer }
-        totalTrafficIn: { type: integer }
-        totalTrafficOut: { type: integer }
+        connectionsTotal: { type: integer, description: "Cumulative accepted connections since process start." }
+        totalTrafficIn: { type: integer, description: "Cumulative bytes received since process start (monotonic; restarts from zero after a restart)." }
+        totalTrafficOut: { type: integer, description: "Cumulative bytes sent since process start." }
     HealthResp:
       type: object
       required: [status, uptimeSecs, version, onlineClients, activeConnections]
@@ -621,6 +626,7 @@ paths:
                     totalClientCounts: 1
                     tunnelTypeCount: { tcp: 1 }
                     activeConnections: 0
+                    connectionsTotal: 0
                     totalTrafficIn: 0
                     totalTrafficOut: 0
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -672,6 +678,7 @@ paths:
                   clientsTotal: 1
                   tunnelsTotal: 1
                   activeConnections: 0
+                  connectionsTotal: 0
                   totalTrafficIn: 0
                   totalTrafficOut: 0
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -762,7 +769,7 @@ paths:
       summary: Prometheus metrics (text format).
       description: |
         Same authentication as `/api/`; unauthenticated scrapes get 401.
-        `orbien_clients_total` counts the cumulative unique session ids
+        `orbien_clients_seen` counts the cumulative unique session ids
         the server has seen (capped at 1000); the dashboard's online +
         offline record count is `clientsTotal` on `system/stats`.
       responses:
@@ -957,6 +964,9 @@ paths:
                       health: healthy
                       todayTrafficIn: 0
                       todayTrafficOut: 0
+                      totalTrafficIn: 0
+                      totalTrafficOut: 0
+                      connectionsTotal: 0
                       activeConnections: 0
         '401': { $ref: '#/components/responses/Unauthorized' }
   /api/v1/tunnels/{name}:

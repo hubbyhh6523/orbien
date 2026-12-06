@@ -105,6 +105,47 @@ jobs:
           python3 -m pip install -q pyyaml jsonschema
           python3 scripts/check-openapi.py
 
+      # #5: /metrics must parse as valid Prometheus exposition text.
+      # promtool 3.x reads metrics from stdin. The step deliberately
+      # uses a live server (not a fixture) so a broken route or a
+      # bad sample is caught here, not by a user scraping the endpoint.
+      # Note: promtool does NOT reject interleaved samples of one
+      # family — the grouping is enforced by a Rust unit test
+      # (metrics_exports_cumulative_totals_grouped_by_family).
+      - name: Prometheus metrics parse (#5)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          PROM_VERSION=3.7.2
+          PROM_SHA256=6558bcc43c1d3df5ce24f0fe82e605ce8fd9da0d9e779fdfbaf5e97972215571
+          curl -fsSL -o /tmp/prometheus.tar.gz \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/prometheus-${PROM_VERSION}.linux-amd64.tar.gz"
+          echo "${PROM_SHA256}  /tmp/prometheus.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/prometheus.tar.gz -C /tmp \
+            "prometheus-${PROM_VERSION}.linux-amd64/promtool"
+          cat > /tmp/prom-metrics.toml <<'EOF'
+          listen = "127.0.0.1:49999"
+
+          # Throwaway test token (loopback-only server, lives for seconds).
+          [auth]
+          type = "token"
+          token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+          [dashboard]
+          addr = "127.0.0.1"
+          port = 49998
+          disableAuth = true
+          EOF
+          ./target/debug/orbien-server -c /tmp/prom-metrics.toml > /tmp/prom-server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID || true' EXIT
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:49998/metrics >/dev/null 2>&1 && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:49998/metrics \
+            | /tmp/prometheus-${PROM_VERSION}.linux-amd64/promtool check metrics
+
       - name: cargo test
         run: cargo test --workspace --locked
 
@@ -210,6 +251,8 @@ jobs:
             script: 13-tcpmux.sh
           - name: HTTPS SNI gateway hardening
             script: 14-https-sni.sh
+          - name: Traffic accounting
+            script: 15-accounting.sh
 
     steps:
       - uses: actions/checkout@v5

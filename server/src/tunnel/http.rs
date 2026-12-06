@@ -3,14 +3,12 @@ use super::gw::{
 };
 use crate::access::{prepare_ingress, AccessPolicy};
 use crate::control::Control;
-use crate::metrics::ServerMetrics;
+use crate::metrics::{LiveTraffic, ServerMetrics};
 use anyhow::{anyhow, Result};
 use httparse::Status;
 use orbien_core::limit::{maybe_limit, BandwidthLimiter};
 use orbien_core::msg::NewTunnel;
-use orbien_core::net::http_forward::{
-    forward_one, validate_single_request, ForwardLimits,
-};
+use orbien_core::net::http_forward::{forward_one, validate_single_request, ForwardLimits};
 use orbien_core::net::http_head::{rewrite_request_head, Rewrite};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -335,8 +333,17 @@ async fn handle_http_ingress(
     let data = maybe_limit(data, route.limiter.clone());
     let _guard = control.metrics.track_connection(&route.tunnel_name, "http", Some(ingress.source));
 
-    let stats = match forward_one(
-        ingress.stream,
+    // #5: live traffic accounting — the visitor and data streams are
+    // wrapped in counting streams and the deltas flushed once a
+    // second (see `LiveTraffic`), so bytes of a still-open exchange
+    // are visible while it runs. The request head was already read
+    // before this point, so its bytes are added explicitly below.
+    let live = LiveTraffic::new(&control.metrics, &route.tunnel_name, "http");
+    let data = live.wrap_egress(data);
+    let head_len = raw.len() as u64;
+
+    if let Err(e) = forward_one(
+        live.wrap_ingress(ingress.stream),
         data,
         raw,
         ForwardLimits {
@@ -346,25 +353,18 @@ async fn handle_http_ingress(
     )
     .await
     {
-        Ok(stats) => stats,
-        Err(e) => {
-            if e.to_string().contains("idle timeout") {
-                control.metrics.inc_limit_reject("idle_timeout");
-            }
-            return Err(e);
+        if e.to_string().contains("idle timeout") {
+            control.metrics.inc_limit_reject("idle_timeout");
         }
-    };
+        return Err(e);
+    }
 
-    control.metrics.add_traffic_in(
-        &route.tunnel_name,
-        "http",
-        stats.to_upstream,
-    );
-    control.metrics.add_traffic_out(
-        &route.tunnel_name,
-        "http",
-        stats.to_visitor,
-    );
+    // The head bytes were read before the counting wrap; the body
+    // bytes were already flushed by `live` (including on drop, so an
+    // exchange that ends with an error still counts what it moved).
+    control
+        .metrics
+        .add_traffic_in(&route.tunnel_name, "http", head_len);
     Ok(())
 }
 
