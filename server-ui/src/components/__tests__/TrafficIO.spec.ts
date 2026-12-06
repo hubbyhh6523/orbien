@@ -98,3 +98,16 @@ describe('TrafficIO', () => {
     })
   })
 })
+
+describe('TrafficIO – suffix', () => {
+  it('appends the suffix to both values', () => {
+    const wrapper = w({trafficOut: 1024, trafficIn: 512, suffix: '/s'})
+    expect(wrapper.find('.row.out .val').text()).toBe('1024B/s')
+    expect(wrapper.find('.row.in .val').text()).toBe('512B/s')
+  })
+
+  it('appends nothing by default', () => {
+    const wrapper = w({trafficOut: 1024, trafficIn: 512})
+    expect(wrapper.find('.row.out .val').text()).toBe('1024B')
+  })
+})

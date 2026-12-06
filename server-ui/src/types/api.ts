@@ -90,6 +90,15 @@ export interface TunnelInfo {
     health?: HealthState
     todayTrafficIn: number
     todayTrafficOut: number
+    /** #5, slice 1: cumulative bytes for this tunnel since process start.
+        Absent from an old server; treat as 0. */
+    totalTrafficIn?: number
+    /** #5, slice 1: cumulative bytes for this tunnel since process start.
+        Absent from an old server; treat as 0. */
+    totalTrafficOut?: number
+    /** #5, slice 1: cumulative accepted connections since process start.
+        Absent from an old server; treat as 0. */
+    connectionsTotal?: number
     activeConnections: number
     lastStartTime?: string
     historyConns?: number

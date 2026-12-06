@@ -15,7 +15,7 @@ import {useDashboardStore} from '@/stores/dashboard'
 import {useLocale} from '@/composables/useLocale'
 import {usePresence} from '@/composables/usePresence'
 import {useToast} from '@/composables/useToast'
-import {formatTunnelEndpoint, isHttpTunnelType, isSharedPortTunnelType} from '@/utils/format'
+import {formatTunnelEndpoint, isHttpTunnelType, isSharedPortTunnelType, computeLiveRate} from '@/utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -97,12 +97,44 @@ watch([connPage, connPageSize], () => {
   loadConnections()
 })
 
+// ── live rate (#5, slice 3) ────────────────────────────────────────────────────
+// The rate is derived from two polls of the cumulative counters (issue test
+// plan: clamp to zero when a counter goes down, e.g. after a server restart).
+// Sampling is driven by the 2s refresh timer, so an idle tunnel's rate
+// decays to zero instead of going stale.
+const liveRateIn = ref(0)
+const liveRateOut = ref(0)
+let prevTotals: {at: number, trafficIn: number, trafficOut: number} | null = null
+let rateRefreshTimer: number | null = null
+
+function sampleLiveRate() {
+  const t = tunnel.value
+  const now = Date.now()
+  if (!t) {
+    prevTotals = null
+    liveRateIn.value = 0
+    liveRateOut.value = 0
+    return
+  }
+  const cur = {at: now, trafficIn: t.totalTrafficIn ?? 0, trafficOut: t.totalTrafficOut ?? 0}
+  if (prevTotals) {
+    const r = computeLiveRate(prevTotals.trafficIn, prevTotals.trafficOut, cur.trafficIn, cur.trafficOut, now - prevTotals.at)
+    liveRateIn.value = r.inRate
+    liveRateOut.value = r.outRate
+  }
+  prevTotals = cur
+}
+
 onMounted(async () => {
   await loadConnections()
   connReady.value = true
   connRefreshTimer = window.setInterval(() => {
     loadConnections()
   }, 5000)
+  rateRefreshTimer = window.setInterval(() => {
+    void store.refresh()
+    sampleLiveRate()
+  }, 2000)
 })
 
 onUnmounted(() => {
@@ -110,6 +142,10 @@ onUnmounted(() => {
   if (connRefreshTimer !== null) {
     window.clearInterval(connRefreshTimer)
     connRefreshTimer = null
+  }
+  if (rateRefreshTimer !== null) {
+    window.clearInterval(rateRefreshTimer)
+    rateRefreshTimer = null
   }
 })
 
@@ -252,12 +288,27 @@ async function confirmAndDelete() {
           <div class="metric-value">{{ tunnel?.activeConnections ?? 0 }}</div>
         </div>
         <div class="metric" role="listitem">
-          <em>{{ t('tunnels.traffic') }}</em>
+          <em>{{ t('tunnels.totalTraffic') }}</em>
           <div class="metric-value">
             <TrafficIO
                 layout="inline"
-                :traffic-in="tunnel?.todayTrafficIn"
-                :traffic-out="tunnel?.todayTrafficOut"
+                :traffic-in="tunnel?.totalTrafficIn"
+                :traffic-out="tunnel?.totalTrafficOut"
+            />
+          </div>
+        </div>
+        <div class="metric" role="listitem">
+          <em>{{ t('tunnels.totalConnections') }}</em>
+          <div class="metric-value">{{ tunnel?.connectionsTotal ?? 0 }}</div>
+        </div>
+        <div class="metric" role="listitem">
+          <em>{{ t('tunnels.liveRate') }}</em>
+          <div class="metric-value">
+            <TrafficIO
+                layout="inline"
+                :traffic-in="liveRateIn"
+                :traffic-out="liveRateOut"
+                suffix="/s"
             />
           </div>
         </div>

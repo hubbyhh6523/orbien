@@ -1,6 +1,8 @@
 import {describe, expect, it} from 'vitest'
 import {
   formatFileSize,
+  computeLiveRate,
+  formatRate,
   isUnsetPort,
   isUnsetText,
   formatPort,
@@ -107,4 +109,31 @@ describe('formatTunnelEndpoint', () => {
   it('returns "\u2014" when type is null and remoteAddr is empty', () => expect(formatTunnelEndpoint(null, '')).toBe('\u2014'))
   it('strips leading colon when type is null (non-http fallback)', () => expect(formatTunnelEndpoint(null, ':8080')).toBe('8080'))
   it('strips leading colon when type is undefined', () => expect(formatTunnelEndpoint(undefined, ':443')).toBe('443'))
+})
+
+describe('computeLiveRate', () => {
+  it('divides the delta by elapsed seconds', () => {
+    expect(computeLiveRate(0, 0, 2048, 4096, 2000)).toEqual({inRate: 1024, outRate: 2048})
+  })
+  it('returns zero when nothing moved', () => {
+    expect(computeLiveRate(100, 200, 100, 200, 2000)).toEqual({inRate: 0, outRate: 0})
+  })
+  it('clamps to zero when a counter went down (server restart)', () => {
+    expect(computeLiveRate(4096, 8192, 0, 0, 2000)).toEqual({inRate: 0, outRate: 0})
+  })
+  it('clamps only the direction that went down', () => {
+    expect(computeLiveRate(4096, 0, 0, 2048, 2000)).toEqual({inRate: 0, outRate: 1024})
+  })
+  it('returns zero for zero or negative elapsed time', () => {
+    expect(computeLiveRate(0, 0, 2048, 4096, 0)).toEqual({inRate: 0, outRate: 0})
+    expect(computeLiveRate(0, 0, 2048, 4096, -5)).toEqual({inRate: 0, outRate: 0})
+  })
+})
+
+describe('formatRate', () => {
+  it('formats bytes per second', () => {
+    expect(formatRate(1024)).toBe('1.00 KB/s')
+    expect(formatRate(0)).toBe('0 B/s')
+    expect(formatRate(null)).toBe('0 B/s')
+  })
 })

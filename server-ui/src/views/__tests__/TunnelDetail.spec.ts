@@ -1,8 +1,10 @@
-import {describe, it, expect, vi, beforeEach} from 'vitest'
-import {mount, flushPromises} from '@vue/test-utils'
+import {describe, it, expect, vi, beforeEach, afterEach} from 'vitest'
+import {reactive} from 'vue'
+import {mount, flushPromises, enableAutoUnmount} from '@vue/test-utils'
 import {createPinia, setActivePinia} from 'pinia'
 import {createRouter, createMemoryHistory} from 'vue-router'
 import TunnelDetail from '../TunnelDetail.vue'
+import TrafficIO from '@/components/TrafficIO.vue'
 import * as api from '@/api'
 
 // ── stub child components ──────────────────────────────────────────────────────
@@ -12,7 +14,7 @@ vi.mock('@/components/SectionCard.vue', () => ({default: {template: '<div class=
 vi.mock('@/components/StatusBadge.vue', () => ({default: {template: '<span class="stub-status-badge"/>',  props: ['status','label','size']}}))
 vi.mock('@/components/HealthDot.vue', () => ({default: {name: 'HealthDot', template: '<span class="stub-health-dot"/>', props: ['health']}}))
 vi.mock('@/components/TrafficChart.vue',() => ({default: {template: '<div class="stub-traffic-chart"/>',  props: ['tunnelName','range','variant','refreshMs']}}))
-vi.mock('@/components/TrafficIO.vue',   () => ({default: {template: '<div class="stub-traffic-io"/>',     props: ['trafficIn','trafficOut','layout']}}))
+vi.mock('@/components/TrafficIO.vue',   () => ({default: {template: '<div class="stub-traffic-io"/>',     props: ['trafficIn','trafficOut','layout','suffix']}}))
 
 // ── mock useLocale ────────────────────────────────────────────────────────────
 vi.mock('@/composables/useLocale', () => ({
@@ -40,7 +42,9 @@ vi.mock('@/api', () => ({
 }))
 
 // ── mock dashboard store ─────────────────────────────────────────────────────
-const mockStore = {tunnels: [] as unknown[]}
+const mockRefresh = vi.fn()
+// Reactive so tests can change the tunnel totals after mount (live-rate polls).
+const mockStore = reactive({tunnels: [] as unknown[], refresh: mockRefresh})
 vi.mock('@/stores/dashboard', () => ({useDashboardStore: () => mockStore}))
 
 // ── fixtures ──────────────────────────────────────────────────────────────────
@@ -55,6 +59,9 @@ function makeTunnel(overrides: Record<string, unknown> = {}) {
     activeConnections: 4,
     todayTrafficIn: 512,
     todayTrafficOut: 1024,
+    totalTrafficIn: 10240,
+    totalTrafficOut: 20480,
+    connectionsTotal: 7,
     lastStartTime: null as unknown,
     ...overrides,
   }
@@ -105,6 +112,15 @@ beforeEach(() => {
   vi.mocked(api.kickProxy).mockResolvedValue(undefined)
   vi.mocked(api.fetchConnections).mockResolvedValue(makeConnPage())
 })
+
+afterEach(() => {
+  vi.useRealTimers()
+  mockRefresh.mockReset()
+})
+
+// Unmount after each test so the 2s refresh / 5s connections timers of one
+// test cannot fire into the next test's assertions.
+enableAutoUnmount(afterEach)
 
 // ── tunnel not found ──────────────────────────────────────────────────────────
 describe('TunnelDetail – tunnel not found', () => {
@@ -436,5 +452,76 @@ describe('TunnelDetail – shared-port badge', () => {
     const mux = await mountDetail()
     expect(mux.wrapper.findAll('.shared-badge')).toHaveLength(1)
     expect(mux.wrapper.find('.shared-badge').text()).toBe('tunnels.sharedPort')
+  })
+})
+
+// ── #5 slice 3: cumulative traffic + live rate ───────────────────────────────
+describe('TunnelDetail – cumulative traffic and live rate', () => {
+  it('shows cumulative totals instead of today traffic', async () => {
+    mockStore.tunnels = [makeTunnel({totalTrafficIn: 10240, totalTrafficOut: 20480})]
+    const {wrapper} = await mountDetail()
+    expect(wrapper.text()).toContain('tunnels.totalTraffic')
+    const ios = wrapper.findAllComponents(TrafficIO)
+    expect(ios.length).toBeGreaterThanOrEqual(1)
+    expect(ios[0].props('trafficIn')).toBe(10240)
+    expect(ios[0].props('trafficOut')).toBe(20480)
+  })
+
+  it('shows total connections', async () => {
+    mockStore.tunnels = [makeTunnel({connectionsTotal: 42})]
+    const {wrapper} = await mountDetail()
+    const metrics = wrapper.findAll('.metric')
+    const cell = metrics.find((m) => m.text().includes('tunnels.totalConnections'))
+    expect(cell?.exists()).toBe(true)
+    expect(cell?.text()).toContain('42')
+  })
+
+  it('shows zero totals when the server omits the cumulative fields', async () => {
+    mockStore.tunnels = [makeTunnel({totalTrafficIn: undefined, totalTrafficOut: undefined, connectionsTotal: undefined})]
+    const {wrapper} = await mountDetail()
+    const metrics = wrapper.findAll('.metric')
+    const cell = metrics.find((m) => m.text().includes('tunnels.totalConnections'))
+    expect(cell?.exists()).toBe(true)
+    expect(cell?.text()).toContain('0')
+  })
+
+  it('refreshes the store every 2s while mounted', async () => {
+    vi.useFakeTimers()
+    mockStore.tunnels = [makeTunnel()]
+    await mountDetail()
+    expect(mockRefresh).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(mockRefresh).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(mockRefresh).toHaveBeenCalledTimes(2)
+  })
+
+  it('computes a live rate from two polls and clamps to zero on counter reset', async () => {
+    vi.useFakeTimers()
+    mockStore.tunnels = [makeTunnel({totalTrafficIn: 0, totalTrafficOut: 0})]
+    let calls = 0
+    mockRefresh.mockImplementation(() => {
+      calls++
+      if (calls === 1) mockStore.tunnels = [makeTunnel({totalTrafficIn: 2048, totalTrafficOut: 4096})]
+      else if (calls === 2) mockStore.tunnels = [makeTunnel({totalTrafficIn: 4096, totalTrafficOut: 8192})]
+      else mockStore.tunnels = [makeTunnel({totalTrafficIn: 0, totalTrafficOut: 0})]
+    })
+    const {wrapper} = await mountDetail()
+    // 1st poll records the baseline; the rate is still zero.
+    await vi.advanceTimersByTimeAsync(2000)
+    let ios = wrapper.findAllComponents(TrafficIO)
+    expect(ios).toHaveLength(2)
+    expect(ios[1].props('trafficIn')).toBe(0)
+    // 2nd poll: +2048 in / +4096 out over 2s → 1024 B/s in, 2048 B/s out.
+    await vi.advanceTimersByTimeAsync(2000)
+    ios = wrapper.findAllComponents(TrafficIO)
+    expect(ios[1].props('trafficIn')).toBe(1024)
+    expect(ios[1].props('trafficOut')).toBe(2048)
+    expect(ios[1].props('suffix')).toBe('/s')
+    // Counter reset (server restart) clamps the rate to zero, not negative.
+    await vi.advanceTimersByTimeAsync(2000)
+    ios = wrapper.findAllComponents(TrafficIO)
+    expect(ios[1].props('trafficIn')).toBe(0)
+    expect(ios[1].props('trafficOut')).toBe(0)
   })
 })
