@@ -1,0 +1,6 @@
+target/
+artifacts/
+# libFuzzer grows the corpus on every run; only the five golden seed
+# captures (named *.bin) are committed.
+corpus/sni/*
+!corpus/sni/*.bin

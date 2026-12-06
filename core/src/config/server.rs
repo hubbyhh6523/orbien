@@ -248,6 +248,33 @@ pub struct LimitsConfig {
         alias = "tcp_mux_max_conns_per_route"
     )]
     pub tcp_mux_max_conns_per_route: usize,
+
+    /// Max seconds to read one HTTPS gateway ClientHello (#9).
+    /// A slow client is cut off at this deadline; 0 = no timeout.
+    #[serde(
+        default = "default_https_client_hello_timeout",
+        rename = "httpsClientHelloTimeoutSecs",
+        alias = "https_client_hello_timeout_secs"
+    )]
+    pub https_client_hello_timeout_secs: u64,
+
+    /// Max concurrent HTTPS gateway connections from one source IP (#9).
+    /// One visitor cannot exhaust the listener; 0 = no cap.
+    #[serde(
+        default = "default_https_gw_max_conns_per_ip",
+        rename = "httpsGwMaxConnsPerIp",
+        alias = "https_gw_max_conns_per_ip"
+    )]
+    pub https_gw_max_conns_per_ip: usize,
+
+    /// Max concurrent HTTPS gateway connections per tunnel (#9).
+    /// 0 = no cap.
+    #[serde(
+        default = "default_https_gw_max_conns_per_route",
+        rename = "httpsGwMaxConnsPerRoute",
+        alias = "https_gw_max_conns_per_route"
+    )]
+    pub https_gw_max_conns_per_route: usize,
 }
 
 impl Default for LimitsConfig {
@@ -270,6 +297,9 @@ impl Default for LimitsConfig {
             tcp_mux_prefix_timeout_secs: default_tcpmux_prefix_timeout(),
             tcp_mux_max_conns_per_ip: default_tcpmux_max_conns_per_ip(),
             tcp_mux_max_conns_per_route: default_tcpmux_max_conns_per_route(),
+            https_client_hello_timeout_secs: default_https_client_hello_timeout(),
+            https_gw_max_conns_per_ip: default_https_gw_max_conns_per_ip(),
+            https_gw_max_conns_per_route: default_https_gw_max_conns_per_route(),
         }
     }
 }
@@ -296,6 +326,18 @@ impl LimitsConfig {
             None
         } else {
             Some(Duration::from_secs(self.http_head_timeout_secs))
+        }
+    }
+
+    /// Deadline for reading one HTTPS gateway ClientHello (#9).
+    /// `None` (0 configured) keeps the old behavior of waiting
+    /// indefinitely; the default is 10 s, matching the HTTP head
+    /// timeout.
+    pub fn https_client_hello_timeout(&self) -> Option<Duration> {
+        if self.https_client_hello_timeout_secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(self.https_client_hello_timeout_secs))
         }
     }
 
@@ -734,6 +776,18 @@ fn default_tcpmux_max_conns_per_ip() -> usize {
 }
 
 fn default_tcpmux_max_conns_per_route() -> usize {
+    256
+}
+
+fn default_https_client_hello_timeout() -> u64 {
+    10
+}
+
+fn default_https_gw_max_conns_per_ip() -> usize {
+    64
+}
+
+fn default_https_gw_max_conns_per_route() -> usize {
     256
 }
 

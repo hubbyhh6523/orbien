@@ -1,14 +1,16 @@
-use super::gw::{build_domains, normalize_host};
+use super::gw::{build_domains, normalize_host, GatewayConnLimits};
 use crate::access::{prepare_ingress, AccessPolicy};
 use crate::control::Control;
-use crate::metrics;
+use crate::metrics::{self, MemMetrics};
 use anyhow::{anyhow, Result};
+use orbien_core::config::LimitsConfig;
 use orbien_core::limit::{maybe_limit, BandwidthLimiter};
 use orbien_core::msg::NewTunnel;
-use orbien_core::tls::{peek_client_hello_sni, PrefixedStream};
+use orbien_core::tls::{normalize_sni_name, peek_client_hello_sni, PrefixedStream, SniError};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, RwLock};
 
@@ -27,6 +29,8 @@ pub struct HttpsGw {
     routes: Mutex<HashMap<String, HttpsRoute>>,
     next_generation: AtomicU64,
     pub listen_port: u16,
+    hello_timeout: Option<Duration>,
+    conn_limits: Arc<GatewayConnLimits>,
 }
 
 impl HttpsGw {
@@ -35,7 +39,48 @@ impl HttpsGw {
             routes: Mutex::new(HashMap::new()),
             next_generation: AtomicU64::new(1),
             listen_port,
+            hello_timeout: None,
+            conn_limits: Arc::new(GatewayConnLimits::new(0, 0)),
         }
+    }
+
+    /// Apply the operator's gateway limits (#9). Called once at
+    /// startup from `Service`; a config reload does not re-apply them.
+    pub fn configure(&mut self, limits: &LimitsConfig) {
+        self.hello_timeout = limits.https_client_hello_timeout();
+        self.conn_limits = Arc::new(GatewayConnLimits::new(
+            limits.https_gw_max_conns_per_ip,
+            limits.https_gw_max_conns_per_route,
+        ));
+    }
+
+    pub fn hello_timeout(&self) -> Option<Duration> {
+        self.hello_timeout
+    }
+
+    pub fn try_acquire_source(&self, ip: std::net::IpAddr) -> Option<super::gw::ConnSlot> {
+        self.conn_limits.try_acquire_source(ip)
+    }
+
+    pub fn try_acquire_route(
+        &self,
+        session_id: &str,
+        tunnel_name: &str,
+    ) -> Option<super::gw::ConnSlot> {
+        self.conn_limits.try_acquire_route(session_id, tunnel_name)
+    }
+
+    /// Test hook: read one ClientHello with a short deadline instead
+    /// of the configured one.
+    #[cfg(test)]
+    pub fn set_hello_timeout(&mut self, timeout: Option<Duration>) {
+        self.hello_timeout = timeout;
+    }
+
+    /// Test hook: small caps so a test can trip them with few sockets.
+    #[cfg(test)]
+    pub fn set_conn_limits(&mut self, max_per_source: usize, max_per_route: usize) {
+        self.conn_limits = Arc::new(GatewayConnLimits::new(max_per_source, max_per_route));
     }
 
     /// Validate every (domain, route) pair first, then add all of them
@@ -53,6 +98,13 @@ impl HttpsGw {
             let key = normalize_host(&domain);
             if key.is_empty() {
                 return Err(anyhow!("empty https domain"));
+            }
+            // #9: a registered domain must be a name a ClientHello SNI
+            // can ever match — over-long or invalid names can never be
+            // routed to, so refuse them here instead of registering a
+            // dead route.
+            if normalize_sni_name(&key).is_none() {
+                return Err(anyhow!("invalid https domain: {key}"));
             }
             pending.push((key, route));
         }
@@ -184,6 +236,7 @@ pub async fn run_https_gw_listener(
     gw: Arc<HttpsGw>,
     access: Arc<RwLock<Arc<AccessPolicy>>>,
     shutdown: Arc<Notify>,
+    metrics: Arc<MemMetrics>,
 ) -> Result<()> {
     let addr = format!("{bind_addr}:{port}");
     let listener = TcpListener::bind(&addr).await?;
@@ -201,10 +254,13 @@ pub async fn run_https_gw_listener(
                         backoff.reset();
                         orbien_core::net::enable_nodelay(&stream);
                         let gw = Arc::clone(&gw);
+                        let metrics = Arc::clone(&metrics);
                         // Snapshot current policy; hot-reload swaps this on the next connection.
                         let access = Arc::clone(&*access.read().await);
                         tokio::spawn(async move {
-                            if let Err(e) = handle_https_ingress(gw, stream, peer, access).await {
+                            if let Err(e) =
+                                handle_https_ingress(gw, stream, peer, access, metrics).await
+                            {
                                 tracing::debug!(%peer, error = %e, "https ingress ended");
                             }
                         });
@@ -219,27 +275,83 @@ pub async fn run_https_gw_listener(
     Ok(())
 }
 
+/// Why one HTTPS gateway connection was closed without reaching a
+/// backend (#9). Every failure maps to exactly one of these fixed
+/// reasons: the client always sees the same closed connection, and
+/// only the server log and the counter tell them apart. Host names
+/// never appear in a log line or a metric label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpsFailReason {
+    /// No route registered for the (normalized) SNI.
+    NoMatch,
+    /// The ClientHello carries no SNI extension.
+    NoSni,
+    /// The ClientHello is missing, malformed, or unreadable — or the
+    /// read timed out.
+    InvalidHello,
+    /// The tunnel is gone, unhealthy, or its backend is unreachable.
+    TunnelUnavailable,
+    /// A gateway concurrency cap was reached.
+    ConnCap,
+}
+
+impl HttpsFailReason {
+    fn as_str(&self) -> &'static str {
+        match self {
+            HttpsFailReason::NoMatch => "https_no_match",
+            HttpsFailReason::NoSni => "https_no_sni",
+            HttpsFailReason::InvalidHello => "https_invalid_hello",
+            HttpsFailReason::TunnelUnavailable => "https_tunnel_unavailable",
+            HttpsFailReason::ConnCap => "https_conn_cap",
+        }
+    }
+}
+
+/// Count one uniform gateway failure and log it with its reason.
+/// The log line carries the peer address and the fixed reason only —
+/// never the SNI, which is attacker-controlled input.
+fn reject(metrics: &MemMetrics, peer: std::net::SocketAddr, reason: HttpsFailReason) {
+    metrics.inc_limit_reject(reason.as_str());
+    tracing::debug!(%peer, reason = reason.as_str(), "https ingress rejected");
+}
+
 async fn handle_https_ingress(
     gw: Arc<HttpsGw>,
     stream: TcpStream,
     peer: std::net::SocketAddr,
     access: Arc<AccessPolicy>,
+    metrics: Arc<MemMetrics>,
 ) -> Result<()> {
     let mut ingress = prepare_ingress(stream, peer, &access).await?;
-    let (sni, prefix) = peek_client_hello_sni(&mut ingress.stream).await?;
+    // #9: one visitor cannot exhaust the listener. The slot is held
+    // for the whole exchange and released when this function returns.
+    let Some(_src_slot) = gw.try_acquire_source(ingress.source.ip()) else {
+        reject(&metrics, ingress.peer, HttpsFailReason::ConnCap);
+        return Ok(());
+    };
+    // #9: the ClientHello read has a total deadline (default 10 s);
+    // a slow or silent peer is cut off instead of holding a task
+    // indefinitely. A peer that went away mid-hello just closes.
+    let (sni, prefix) = match peek_client_hello_sni(&mut ingress.stream, gw.hello_timeout()).await {
+        Ok(v) => v,
+        Err(SniError::Closed) => return Ok(()),
+        Err(SniError::MissingSni) => {
+            reject(&metrics, ingress.peer, HttpsFailReason::NoSni);
+            return Ok(());
+        }
+        Err(SniError::InvalidHello) => {
+            reject(&metrics, ingress.peer, HttpsFailReason::InvalidHello);
+            return Ok(());
+        }
+    };
     let Some(route) = gw.lookup(&sni).await else {
-        tracing::debug!(
-            peer = %ingress.peer,
-            source = %ingress.source,
-            %sni,
-            "https no route for SNI"
-        );
-
+        reject(&metrics, ingress.peer, HttpsFailReason::NoMatch);
         return Ok(());
     };
 
     let Some(control) = route.control.upgrade() else {
-        return Err(anyhow!("https tunnel client gone: {}", route.tunnel_name));
+        reject(&metrics, ingress.peer, HttpsFailReason::TunnelUnavailable);
+        return Ok(());
     };
 
     // #4: an unhealthy backend is refused before a data connection is
@@ -251,16 +363,32 @@ async fn handle_https_ingress(
         .await
         .is_unhealthy()
     {
-        tracing::debug!(
-            tunnel = %route.tunnel_name,
-            peer = %ingress.peer,
-            "https tunnel unhealthy, closing ingress"
-        );
+        reject(&metrics, ingress.peer, HttpsFailReason::TunnelUnavailable);
         return Ok(());
     }
 
-    let data = control.get_data_conn(&route.tunnel_name).await?;
-    let data = control
+    // #9: the per-route slot is taken after the health gate, so an
+    // unhealthy tunnel does not consume one.
+    let Some(_route_slot) = gw.try_acquire_route(&route.owner_session_id, &route.tunnel_name)
+    else {
+        reject(&metrics, ingress.peer, HttpsFailReason::ConnCap);
+        return Ok(());
+    };
+
+    let data = match control.get_data_conn(&route.tunnel_name).await {
+        Ok(data) => data,
+        Err(e) => {
+            tracing::debug!(
+                tunnel = %route.tunnel_name,
+                peer = %ingress.peer,
+                error = %e,
+                "https backend unreachable"
+            );
+            reject(&metrics, ingress.peer, HttpsFailReason::TunnelUnavailable);
+            return Ok(());
+        }
+    };
+    let data = match control
         .start_data_conn(
             data,
             &route.tunnel_name,
@@ -272,7 +400,20 @@ async fn handle_https_ingress(
                 .unwrap_or_default(),
             ingress.local.map(|a| a.port()).unwrap_or(0),
         )
-        .await?;
+        .await
+    {
+        Ok(data) => data,
+        Err(e) => {
+            tracing::debug!(
+                tunnel = %route.tunnel_name,
+                peer = %ingress.peer,
+                error = %e,
+                "https backend unreachable"
+            );
+            reject(&metrics, ingress.peer, HttpsFailReason::TunnelUnavailable);
+            return Ok(());
+        }
+    };
 
     let data = maybe_limit(data, route.limiter.clone());
     let user = PrefixedStream::new(prefix, ingress.stream);

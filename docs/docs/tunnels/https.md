@@ -121,3 +121,17 @@ X-From = "orbien"
 | `transport.bandwidth`            | 否  | `0`         | 带宽上限（Mbps）；`0` 表示不限制                                 |
 | `transport.bandwidthLimitSide`   | 否  | `client`    | 限速端：`client` / `server`                               |
 | `transport.proxyProtocolVersion` | 否  |             | PROXY Protocol：`v1` / `v2`（`tls-term` 不可用）            |
+
+## 网关行为
+
+透传模式下服务端不解密流量，只读 ClientHello 里的 SNI 选路由，再把字节原样转发给后端。
+
+- **ClientHello 超时**：服务端在 `[limits]` 用 `httpsClientHelloTimeoutSecs`（默认 `10`，单位秒）限制读取 ClientHello 的时间；超时后连接直接关闭。设为 `0` 表示不限时（`orbien-server --check-config` 会给出警告）。一个字节一个字节慢慢发的客户端同样受这个总时限约束。
+- **多记录 ClientHello**：ClientHello 拆到多个 TLS 记录里也接受，最多重组 64 KiB；超过则拒绝。单个记录仍不得超过 16 KiB。
+- **SNI 归一化**：路由用的名字先转小写、去掉尾部的点，再按 DNS 规则校验（单个 label 最多 63 字符、总长最多 253、只允许字母数字与连字符，punycode 可用）；不合格的名字按无效 ClientHello 处理，多个名字时跳过不合格的、用第一个合格的。注册域名同样校验：过长或含非法字符的域名注册时直接拒绝。
+- **统一失败行为**：未知域名、缺失 SNI、无效 ClientHello、隧道不可用（客户端已断开、后端不健康、后端连不上）对访问者看起来完全一样：连接直接关闭，不返回任何字节。原因只记在服务端：一条日志与 `orbien_https_gateway_failures_total{reason}` 计数器（`reason` 为 `https_no_match` / `https_no_sni` / `https_invalid_hello` / `https_tunnel_unavailable` / `https_conn_cap` 之一），SNI 不会出现在日志或指标 label 里。
+- **并发上限**：`[limits]` 的 `httpsGwMaxConnsPerIp`（默认 `64`）限制同一来源 IP 的并发网关连接，`httpsGwMaxConnsPerRoute`（默认 `256`）限制同一隧道的并发连接；超出时连接直接关闭。设为 `0` 表示不限。
+- **ECH**：Encrypted Client Hello 只看外层 ClientHello 的 SNI 路由；外层没有 SNI 时按缺失 SNI 处理。服务端不解密 ECH。
+- **证书重叠**：两个后端不要用重叠的证书（如通配符证书覆盖了对方的域名），否则浏览器可能把两个域名的 HTTP/2 连接复用到同一个后端，走到错误的服务。
+- **PROXY Protocol 回后端**：客户端配 `transport.proxyProtocolVersion = "v1"` / `"v2"` 时，连上本地后端后先写 PROXY 头（访客地址来自服务端的 `StartDataConn`），再转发 ClientHello 及后续字节；`tls-term` 模式不可用。
+- **健康门禁**：后端被健康检查标为 `unhealthy` 时新连接直接关闭；`unknown` 不拦截。加入后端后空闲超时仍按 `limits.idleTimeoutSecs` 执行。

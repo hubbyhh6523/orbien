@@ -1,0 +1,21 @@
+[package]
+name = "orbien-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+libfuzzer-sys = "0.4"
+orbien-core = { path = "../core" }
+
+[[bin]]
+name = "sni"
+path = "fuzz_targets/sni.rs"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone crate: not a member of the workspace above, so the
+# normal stable/nightly CI builds never touch it (libFuzzer needs
+# nightly; see .github/workflows/ci.yml `fuzz` job).
+[workspace]
