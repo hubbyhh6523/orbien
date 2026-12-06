@@ -154,7 +154,7 @@ healthCheck = { type = "tcp", intervalSecs = 10, timeoutSecs = 3, unhealthyThres
   离线记录同上限；按隧道名记的指标表最多 4096 个名字，满了先逐
   出最早关闭的条目（全是运行中时逐最先开始的）。`/metrics` 不
   再拉整张客户端快照，只读指标注册表，所以抓取耗时不再随离线
-  记录数增长；`orbien_clients_total` 现在就是累计见过的不同
+  记录数增长；`orbien_clients_seen` 现在就是累计见过的不同
   session id（上限 1000），与它的 HELP 一致——之前它报的是当前
   在线+离线记录数，那个数仍在 `system/stats` 的 `clientsTotal`。
 
@@ -311,13 +311,17 @@ orbien_proxy_connections_current{proxy="web",type="http"} 5
 | 指标 | 类型 | 说明 |
 |------|------|------|
 | `orbien_clients_online` | gauge | 当前在线客户端数 |
-| `orbien_clients_total` | gauge | 累计见过的客户端数（不同 session id，上限 1000；不是当前在线+离线记录数，后者是 `system/stats` 的 `clientsTotal`） |
+| `orbien_clients_seen` | gauge | 累计见过的客户端数（不同 session id，上限 1000；不是当前在线+离线记录数，后者是 `system/stats` 的 `clientsTotal`） |
 | `orbien_connections_current` | gauge | 当前活跃连接数 |
-| `orbien_traffic_in_bytes_total` | counter | 累计接收字节数 |
-| `orbien_traffic_out_bytes_total` | counter | 累计发送字节数 |
+| `orbien_connections_total` | counter | 自启动以来累计接受的连接数（失败的 accept 不计入） |
+| `orbien_traffic_in_bytes_total` | counter | 自启动以来累计接收字节数 |
+| `orbien_traffic_out_bytes_total` | counter | 自启动以来累计发送字节数 |
 | `orbien_proxy_connections_current{proxy,type}` | gauge | 按代理的当前连接数 |
-| `orbien_proxy_traffic_in_bytes_total{proxy}` | counter | 按代理的累计接收字节数 |
-| `orbien_proxy_traffic_out_bytes_total{proxy}` | counter | 按代理的累计发送字节数 |
+| `orbien_proxy_connections_total{proxy}` | counter | 按代理自启动以来累计接受的连接数 |
+| `orbien_proxy_traffic_in_bytes_total{proxy}` | counter | 按代理自启动以来累计接收字节数 |
+| `orbien_proxy_traffic_out_bytes_total{proxy}` | counter | 按代理自启动以来累计发送字节数 |
+
+`_total` 计数器是**累计值**：从服务端启动开始单调递增，隧道重新注册（即使换协议）也不会清零；服务端重启后从 0 重新开始（不落盘持久化，这是 Prometheus 计数器的常规语义，`rate()` / `increase()` 不受影响）。长连接的字节数约每 1 秒刷新一次，不必等连接关闭；连接异常结束时已传输的字节数也会被计入。已关闭隧道的条目保留 24 小时，之后从 `/metrics` 与 API 中消失（上限 4096 条）。当日流量仍可通过 API 的 `todayTrafficIn` / `todayTrafficOut`（及 `trafficHistoryDays7`）查看。
 
 ### Prometheus 抓取配置
 

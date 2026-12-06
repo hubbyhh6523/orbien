@@ -2,7 +2,7 @@ use super::counter::Counter;
 use super::date_counter::DateCounter;
 use super::hour_counter::HourCounter;
 use super::traits::ServerMetrics;
-use super::{RESERVE_DAYS, RESERVE_HOURS};
+use super::{ClockFn, CLOSED_TUNNEL_RETENTION_SECS, RESERVE_DAYS, RESERVE_HOURS};
 use chrono::{Duration, Local, NaiveDate, Timelike};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -25,8 +25,14 @@ impl TrafficWindow {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ServerSnapshot {
+    /// #5: cumulative bytes since process start (monotonic — the old
+    /// "today" value dropped to zero at local midnight, so the
+    /// `*_bytes_total` metrics built on it were not real counters).
     pub total_traffic_in: u64,
     pub total_traffic_out: u64,
+    /// #5: accepted connections since process start (failed accepts
+    /// are not counted — only `open_connection` bumps this).
+    pub connections_total: u64,
     pub active_connections: usize,
     pub client_counts: usize,
     pub total_client_counts: usize,
@@ -50,6 +56,13 @@ pub struct TunnelSnapshot {
     pub session_id: String,
     pub today_traffic_in: u64,
     pub today_traffic_out: u64,
+    /// #5: cumulative bytes for this tunnel name since process start.
+    /// Unlike `today_traffic_*` these never reset at midnight; a
+    /// re-registration (even with a different type) keeps them.
+    pub total_traffic_in: u64,
+    pub total_traffic_out: u64,
+    /// #5: accepted connections for this tunnel since process start.
+    pub connections_total: u64,
     pub active_connections: usize,
     pub last_start_at: Option<i64>,
     pub last_close_at: Option<i64>,
@@ -108,21 +121,30 @@ struct TunnelStats {
     traffic_out: DateCounter,
     traffic_in_hourly: HourCounter,
     traffic_out_hourly: HourCounter,
+    /// #5: cumulative bytes and accepted connections since process
+    /// start. `Counter` is atomic, so these are monotonic even though
+    /// the day/hour buckets rotate; they are only reset by a restart.
+    total_in: Counter,
+    total_out: Counter,
+    total_connections: Counter,
     active_connections: Counter,
     last_start_unix: Option<i64>,
     last_close_unix: Option<i64>,
 }
 
 impl TunnelStats {
-    fn new(tunnel_type: &str, user: &str, session_id: &str) -> Self {
+    fn new(tunnel_type: &str, user: &str, session_id: &str, clock: &ClockFn) -> Self {
         Self {
             tunnel_type: tunnel_type.to_string(),
             user: user.to_string(),
             session_id: session_id.to_string(),
-            traffic_in: DateCounter::new(RESERVE_DAYS),
-            traffic_out: DateCounter::new(RESERVE_DAYS),
-            traffic_in_hourly: HourCounter::new(RESERVE_HOURS),
-            traffic_out_hourly: HourCounter::new(RESERVE_HOURS),
+            traffic_in: DateCounter::with_clock(RESERVE_DAYS, clock.clone()),
+            traffic_out: DateCounter::with_clock(RESERVE_DAYS, clock.clone()),
+            traffic_in_hourly: HourCounter::with_clock(RESERVE_HOURS, clock.clone()),
+            traffic_out_hourly: HourCounter::with_clock(RESERVE_HOURS, clock.clone()),
+            total_in: Counter::new(),
+            total_out: Counter::new(),
+            total_connections: Counter::new(),
             active_connections: Counter::new(),
             last_start_unix: None,
             last_close_unix: None,
@@ -135,6 +157,11 @@ struct State {
     total_traffic_out: DateCounter,
     total_traffic_in_hourly: HourCounter,
     total_traffic_out_hourly: HourCounter,
+    /// #5: cumulative server-wide bytes and accepted connections
+    /// since process start (see `ServerSnapshot`).
+    total_in: Counter,
+    total_out: Counter,
+    total_connections: Counter,
     active_connections: Counter,
     client_counts: Counter,
     token_conns: HashMap<String, Counter>,
@@ -149,16 +176,28 @@ struct State {
 
 pub struct MemMetrics {
     state: Mutex<State>,
+    /// #5: injected clock (wall time in production).
+    clock: ClockFn,
 }
 
 impl MemMetrics {
     pub fn new() -> Arc<Self> {
+        Self::new_with_clock(ClockFn::real())
+    }
+
+    /// Test constructor: `clock` is consulted for day/hour rotation
+    /// and for tunnel start/close timestamps, so tests can cross a
+    /// day boundary and age out closed entries without waiting.
+    pub fn new_with_clock(clock: ClockFn) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
-                total_traffic_in: DateCounter::new(RESERVE_DAYS),
-                total_traffic_out: DateCounter::new(RESERVE_DAYS),
-                total_traffic_in_hourly: HourCounter::new(RESERVE_HOURS),
-                total_traffic_out_hourly: HourCounter::new(RESERVE_HOURS),
+                total_traffic_in: DateCounter::with_clock(RESERVE_DAYS, clock.clone()),
+                total_traffic_out: DateCounter::with_clock(RESERVE_DAYS, clock.clone()),
+                total_traffic_in_hourly: HourCounter::with_clock(RESERVE_HOURS, clock.clone()),
+                total_traffic_out_hourly: HourCounter::with_clock(RESERVE_HOURS, clock.clone()),
+                total_in: Counter::new(),
+                total_out: Counter::new(),
+                total_connections: Counter::new(),
                 active_connections: Counter::new(),
                 client_counts: Counter::new(),
                 token_conns: HashMap::new(),
@@ -169,8 +208,10 @@ impl MemMetrics {
                 connections: HashMap::new(),
                 next_conn_id: 1,
             }),
+            clock,
         })
     }
+
 
     /// #3, slice 3: register one live connection for the dashboard's
     /// connections endpoint. Returns `None` when the per-tunnel cap is
@@ -198,7 +239,7 @@ impl MemMetrics {
             ConnRecord {
                 id,
                 remote_addr,
-                connected_at_unix: chrono::Local::now().timestamp(),
+                connected_at_unix: self.clock.now().timestamp(),
             },
         );
         Some(id)
@@ -243,8 +284,9 @@ impl MemMetrics {
             }
         }
         ServerSnapshot {
-            total_traffic_in: g.total_traffic_in.today_count().max(0) as u64,
-            total_traffic_out: g.total_traffic_out.today_count().max(0) as u64,
+            total_traffic_in: g.total_in.count().max(0) as u64,
+            total_traffic_out: g.total_out.count().max(0) as u64,
+            connections_total: g.total_connections.count().max(0) as u64,
             active_connections: g.active_connections.count().max(0) as usize,
             client_counts: g.client_counts.count().max(0) as usize,
             total_client_counts: g.seen_clients.len(),
@@ -432,12 +474,11 @@ impl ServerMetrics for MemMetrics {
 
     fn new_tunnel(&self, name: &str, tunnel_type: &str, user: &str, session_id: &str) {
         let mut g = self.state.lock().expect("metrics lock");
-        g.tunnel_type_counts
-            .entry(tunnel_type.to_string())
-            .or_default()
-            .inc(1);
+        let now_unix = self.clock.now().timestamp();
+        // #5: drop entries of tunnels closed longer than the
+        // retention period before inserting (see `prune_closed`).
+        prune_closed(&mut g, now_unix);
 
-        let now_unix = Local::now().timestamp();
         // #4, slice 2: cap distinct tracked tunnel names (see
         // `MAX_TUNNEL_METRICS`) before inserting a new one. Evict the
         // oldest closed entry; a live entry has no close time and is
@@ -458,18 +499,45 @@ impl ServerMetrics for MemMetrics {
                 g.tunnels.remove(&victim);
             }
         }
-        let entry = g
-            .tunnels
-            .entry(name.to_string())
-            .or_insert_with(|| TunnelStats::new(tunnel_type, user, session_id));
-
-        if entry.tunnel_type != tunnel_type {
-            *entry = TunnelStats::new(tunnel_type, user, session_id);
-        } else {
-            entry.user = user.to_string();
-            entry.session_id = session_id.to_string();
+        // #5: a re-registration keeps the entry — including its
+        // cumulative counters. The old code rebuilt the entry when
+        // the type changed, which zeroed the counters and broke the
+        // monotonicity the `*_total` metrics promise. Only the
+        // metadata moves; the type count follows the new type.
+        // The old type is read first so the entry borrow below never
+        // overlaps the type-count update.
+        let old_type = g.tunnels.get(name).map(|e| e.tunnel_type.clone());
+        match old_type {
+            Some(old) if old != tunnel_type => {
+                if let Some(c) = g.tunnel_type_counts.get(&old) {
+                    c.dec(1);
+                }
+                g.tunnel_type_counts
+                    .entry(tunnel_type.to_string())
+                    .or_default()
+                    .inc(1);
+                let entry = g.tunnels.get_mut(name).expect("entry checked above");
+                entry.tunnel_type = tunnel_type.to_string();
+                entry.user = user.to_string();
+                entry.session_id = session_id.to_string();
+                entry.last_start_unix = Some(now_unix);
+            }
+            Some(_) => {
+                let entry = g.tunnels.get_mut(name).expect("entry checked above");
+                entry.user = user.to_string();
+                entry.session_id = session_id.to_string();
+                entry.last_start_unix = Some(now_unix);
+            }
+            None => {
+                g.tunnel_type_counts
+                    .entry(tunnel_type.to_string())
+                    .or_default()
+                    .inc(1);
+                let mut stats = TunnelStats::new(tunnel_type, user, session_id, &self.clock);
+                stats.last_start_unix = Some(now_unix);
+                g.tunnels.insert(name.to_string(), stats);
+            }
         }
-        entry.last_start_unix = Some(now_unix);
     }
 
     fn close_tunnel(&self, name: &str, tunnel_type: &str) {
@@ -478,7 +546,7 @@ impl ServerMetrics for MemMetrics {
             counter.dec(1);
         }
         if let Some(entry) = g.tunnels.get_mut(name) {
-            entry.last_close_unix = Some(Local::now().timestamp());
+            entry.last_close_unix = Some(self.clock.now().timestamp());
         }
         // #3, slice 3: a closed tunnel has no live connections; drop any
         // registry entries whose guards never ran (e.g. UDP visitors).
@@ -488,8 +556,13 @@ impl ServerMetrics for MemMetrics {
     fn open_connection(&self, name: &str, _tunnel_type: &str) {
         let mut g = self.state.lock().expect("metrics lock");
         g.active_connections.inc(1);
+        // #5: every accepted connection bumps the cumulative total;
+        // failed accepts never reach `open_connection`, so they are
+        // not counted.
+        g.total_connections.inc(1);
         if let Some(p) = g.tunnels.get_mut(name) {
             p.active_connections.inc(1);
+            p.total_connections.inc(1);
         }
     }
 
@@ -509,9 +582,13 @@ impl ServerMetrics for MemMetrics {
         let mut g = self.state.lock().expect("metrics lock");
         g.total_traffic_in.inc(delta);
         g.total_traffic_in_hourly.inc(delta);
+        // #5: the cumulative counter moves with every add, so the
+        // exported `*_bytes_total` never drops at midnight.
+        g.total_in.inc(delta);
         if let Some(p) = g.tunnels.get_mut(name) {
             p.traffic_in.inc(delta);
             p.traffic_in_hourly.inc(delta);
+            p.total_in.inc(delta);
         }
     }
 
@@ -523,9 +600,11 @@ impl ServerMetrics for MemMetrics {
         let mut g = self.state.lock().expect("metrics lock");
         g.total_traffic_out.inc(delta);
         g.total_traffic_out_hourly.inc(delta);
+        g.total_out.inc(delta);
         if let Some(p) = g.tunnels.get_mut(name) {
             p.traffic_out.inc(delta);
             p.traffic_out_hourly.inc(delta);
+            p.total_out.inc(delta);
         }
     }
 }
@@ -538,10 +617,25 @@ fn to_tunnel_snapshot(name: &str, p: &TunnelStats) -> TunnelSnapshot {
         session_id: p.session_id.clone(),
         today_traffic_in: p.traffic_in.today_count().max(0) as u64,
         today_traffic_out: p.traffic_out.today_count().max(0) as u64,
+        total_traffic_in: p.total_in.count().max(0) as u64,
+        total_traffic_out: p.total_out.count().max(0) as u64,
+        connections_total: p.total_connections.count().max(0) as u64,
         active_connections: p.active_connections.count().max(0) as usize,
         last_start_at: p.last_start_unix,
         last_close_at: p.last_close_unix,
     }
+}
+
+/// #5: drop entries of tunnels closed longer than the retention
+/// period. Running tunnels (no close time) are never pruned, and
+/// the 4096-entry cap in `new_tunnel` is the backstop for entries
+/// that never close.
+fn prune_closed(g: &mut State, now_unix: i64) {
+    let cutoff = now_unix.saturating_sub(CLOSED_TUNNEL_RETENTION_SECS as i64);
+    g.tunnels.retain(|_, p| match p.last_close_unix {
+        Some(closed_at) => closed_at > cutoff,
+        None => true,
+    });
 }
 
 fn build_daily_history(name: &str, inbound: &[i64], outbound: &[i64]) -> TunnelTrafficHistory {

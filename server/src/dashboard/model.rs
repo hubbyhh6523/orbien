@@ -66,6 +66,11 @@ pub struct SystemStatus {
     pub tunnel_type_count: std::collections::BTreeMap<String, usize>,
     #[serde(rename = "activeConnections")]
     pub active_connections: usize,
+    /// #5: cumulative connections accepted since process start.
+    #[serde(rename = "connectionsTotal")]
+    pub connections_total: u64,
+    /// #5: cumulative bytes since process start (monotonic — the old
+    /// value was today's traffic and dropped to zero at midnight).
     #[serde(rename = "totalTrafficIn")]
     pub total_traffic_in: u64,
     #[serde(rename = "totalTrafficOut")]
@@ -82,6 +87,10 @@ pub struct SystemStats {
     pub tunnels_total: usize,
     #[serde(rename = "activeConnections")]
     pub active_connections: usize,
+    /// #5: cumulative connections accepted since process start.
+    #[serde(rename = "connectionsTotal")]
+    pub connections_total: u64,
+    /// #5: cumulative bytes since process start (see `SystemStatus`).
     #[serde(rename = "totalTrafficIn")]
     pub total_traffic_in: u64,
     #[serde(rename = "totalTrafficOut")]
@@ -133,6 +142,14 @@ pub struct TunnelInfo {
     pub today_traffic_in: u64,
     #[serde(rename = "todayTrafficOut")]
     pub today_traffic_out: u64,
+    /// #5: cumulative bytes for this tunnel since process start.
+    #[serde(rename = "totalTrafficIn")]
+    pub total_traffic_in: u64,
+    #[serde(rename = "totalTrafficOut")]
+    pub total_traffic_out: u64,
+    /// #5: cumulative accepted connections for this tunnel.
+    #[serde(rename = "connectionsTotal")]
+    pub connections_total: u64,
     #[serde(rename = "activeConnections")]
     pub active_connections: usize,
     #[serde(rename = "lastStartTime", skip_serializing_if = "Option::is_none")]

@@ -1,9 +1,13 @@
-use chrono::{Local, NaiveDate};
+use super::ClockFn;
+use chrono::NaiveDate;
 use std::sync::Mutex;
 
 #[derive(Debug)]
 pub struct DateCounter {
     inner: Mutex<Inner>,
+    /// #5: the clock is injected so tests can cross a day boundary
+    /// without waiting for midnight; production code uses wall time.
+    clock: ClockFn,
 }
 
 #[derive(Debug)]
@@ -14,33 +18,38 @@ struct Inner {
 }
 
 impl DateCounter {
-    pub fn new(reserve_days: usize) -> Self {
+    pub fn with_clock(reserve_days: usize, clock: ClockFn) -> Self {
         let reserve_days = reserve_days.max(1);
         Self {
             inner: Mutex::new(Inner {
                 reserve_days,
                 counts: vec![0; reserve_days],
-                last_date: Local::now().date_naive(),
+                last_date: clock.now().date_naive(),
             }),
+            clock,
         }
+    }
+
+    fn today(&self) -> NaiveDate {
+        self.clock.now().date_naive()
     }
 
     pub fn today_count(&self) -> i64 {
         let mut g = self.inner.lock().expect("date counter lock");
-        g.rotate(Local::now().date_naive());
+        g.rotate(self.today());
         g.counts[0]
     }
 
     pub fn last_days(&self, days: usize) -> Vec<i64> {
         let mut g = self.inner.lock().expect("date counter lock");
-        g.rotate(Local::now().date_naive());
+        g.rotate(self.today());
         let n = days.min(g.reserve_days);
         g.counts[..n].to_vec()
     }
 
     pub fn inc(&self, delta: i64) {
         let mut g = self.inner.lock().expect("date counter lock");
-        g.rotate(Local::now().date_naive());
+        g.rotate(self.today());
         g.counts[0] = g.counts[0].saturating_add(delta);
     }
 }

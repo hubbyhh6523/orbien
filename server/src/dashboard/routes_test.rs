@@ -926,13 +926,13 @@ mod tests {
             .to_bytes();
         let body = std::str::from_utf8(&bytes).expect("utf-8 body");
         assert!(body.contains("orbien_clients_online 0"), "online count wrong: {body}");
-        // #4, slice 2: `orbien_clients_total` counts cumulative unique
+        // #4, slice 2: `orbien_clients_seen` counts cumulative unique
         // session ids the server has *seen* (logins), matching its HELP
         // and the dashboard doc — an offline record created without a
         // login does not count. The record count is still 1 on
         // `system/stats` (`clientsTotal`, asserted above).
         assert!(
-            body.contains("orbien_clients_total 0"),
+            body.contains("orbien_clients_seen 0"),
             "total count wrong: {body}"
         );
     }
@@ -1486,4 +1486,74 @@ mod tests {
         assert!(out.contains("accessPolicy"), "got: {out}");
     }
 
+    // ── /metrics (#5) ─────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn metrics_exports_cumulative_totals_grouped_by_family() {
+        use crate::metrics::ServerMetrics;
+        let state = make_state();
+        let metrics = state.svc.metrics();
+        metrics.new_tunnel("web", "tcp", "u", "s1");
+        metrics.new_tunnel("we\"ird\nname", "http", "u", "s1");
+        metrics.open_connection("web", "tcp");
+        metrics.add_traffic_in("web", "tcp", 1000);
+        metrics.add_traffic_out("web", "tcp", 500);
+        metrics.add_traffic_in("we\"ird\nname", "http", 200);
+        // A closed tunnel's cumulative totals survive the close.
+        metrics.close_tunnel("web", "tcp");
+
+        let req = Request::builder()
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let resp = call_raw(state, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+
+        // Cumulative values, not today's: the totals include the
+        // traffic added before the close.
+        assert!(text.contains("orbien_traffic_in_bytes_total 1200\n"));
+        assert!(text.contains("orbien_traffic_out_bytes_total 500\n"));
+        assert!(text.contains("orbien_connections_total 1\n"));
+        assert!(text.contains("orbien_proxy_traffic_in_bytes_total{proxy=\"web\"} 1000\n"));
+        assert!(text.contains("orbien_proxy_connections_total{proxy=\"web\"} 1\n"));
+        // Label values are escaped.
+        assert!(
+            text.contains("orbien_proxy_traffic_in_bytes_total{proxy=\"we\\\"ird\\nname\"} 200\n")
+        );
+        // One family at a time: every in-sample comes before every
+        // out-sample of the per-proxy traffic metrics.
+        let first_out = text.find("orbien_proxy_traffic_out_bytes_total{").unwrap();
+        let last_in = text.rfind("orbien_proxy_traffic_in_bytes_total{").unwrap();
+        assert!(last_in < first_out);
+        // HELP/TYPE present for every family.
+        for name in [
+            "orbien_clients_online",
+            "orbien_clients_seen",
+            "orbien_connections_current",
+            "orbien_connections_total",
+            "orbien_traffic_in_bytes_total",
+            "orbien_traffic_out_bytes_total",
+            "orbien_proxy_connections_current",
+            "orbien_proxy_connections_total",
+            "orbien_proxy_traffic_in_bytes_total",
+            "orbien_proxy_traffic_out_bytes_total",
+            "orbien_https_gateway_failures_total",
+        ] {
+            assert!(
+                text.contains(&format!("# HELP {name} ")),
+                "{name} HELP missing"
+            );
+            assert!(
+                text.contains(&format!("# TYPE {name} ")),
+                "{name} TYPE missing"
+            );
+        }
+        // #5: every sample is its own line — a literal backslash-n
+        // (as #9 shipped for the SNI failures) makes promtool reject
+        // the whole endpoint, so assert real newlines here too.
+        assert!(text.contains("orbien_https_gateway_failures_total{reason=\"https_no_match\"} 0\n"));
+        assert!(!text.contains("\\norbien_https_gateway_failures_total"));
+    }
 }
