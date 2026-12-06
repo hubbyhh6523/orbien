@@ -253,6 +253,8 @@ jobs:
             script: 14-https-sni.sh
           - name: Traffic accounting
             script: 15-accounting.sh
+          - name: Operator-side rate limiting
+            script: 16-operator-limits.sh
 
     steps:
       - uses: actions/checkout@v5

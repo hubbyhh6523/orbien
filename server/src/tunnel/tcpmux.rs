@@ -53,6 +53,10 @@ pub struct TcpMuxRoute {
     pub port: u16,
     pub control: Weak<Control>,
     pub limiter: Option<Arc<BandwidthLimiter>>,
+    /// Effective per-route concurrent-connection cap (#5 slice 2):
+    /// min(client `maxConnections`, per-token cap, mux operator cap).
+    /// 0 = fall back to the mux default at acquire time.
+    pub max_connections: usize,
 }
 
 struct PortListener {
@@ -227,6 +231,10 @@ impl TcpMuxTunnel {
         control: Arc<Control>,
         mux: Arc<TcpMux>,
         limiter: Option<Arc<BandwidthLimiter>>,
+        // #5 slice 2: effective per-route concurrent-connection cap
+        // (min of client `maxConnections`, per-token cap, mux operator
+        // cap); 0 = fall back to the mux default.
+        max_connections: usize,
     ) -> Result<Self> {
         let name = np.tunnel_name.clone();
         let port = np.remote_port as u16;
@@ -236,6 +244,7 @@ impl TcpMuxTunnel {
             port,
             control: Arc::downgrade(&control),
             limiter,
+            max_connections,
         };
         let generation = mux.register(route).await?;
         Ok(Self {
@@ -335,8 +344,11 @@ async fn handle_tcpmux_ingress(
     };
     // The per-route slot is taken after the lookup, so an unknown
     // name does not consume one.
-    let Some(_route_slot) = limits.try_acquire_route(&route.owner_session_id, &route.tunnel_name)
-    else {
+    let Some(_route_slot) = limits.try_acquire_route(
+        &route.owner_session_id,
+        &route.tunnel_name,
+        route.max_connections,
+    ) else {
         tracing::debug!(
             tunnel = %name,
             peer = %ingress.peer,
@@ -560,6 +572,7 @@ mod tests {
             port,
             control: Weak::new(),
             limiter: None,
+            max_connections: 0,
         }
     }
 

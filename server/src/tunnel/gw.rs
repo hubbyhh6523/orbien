@@ -26,6 +26,10 @@ pub struct HttpRoute {
     pub basic_auth_password: String,
     pub route_by_http_user: String,
     pub limiter: Option<std::sync::Arc<orbien_core::limit::BandwidthLimiter>>,
+    /// Effective per-route concurrent-connection cap (#5 slice 2):
+    /// min(client `maxConnections`, per-token cap, gateway operator
+    /// cap). 0 = fall back to the gateway default at acquire time.
+    pub max_connections: usize,
 }
 
 type DomainIndex = HashMap<String, HashMap<String, Vec<HttpRoute>>>;
@@ -112,13 +116,20 @@ impl GatewayConnLimits {
 
     /// `None` when this (session, tunnel) is already at its concurrent
     /// cap. Keyed by session as well as name: two sessions may use the
-    /// same tunnel name for different backends.
+    /// same tunnel name for different backends. `route_max_conns` is
+    /// the route's own effective cap (#5 slice 2: 0 = fall back to the
+    /// gateway default); the tighter of the two wins, and 0 on both
+    /// means unlimited. The cap lives on the route struct, so it dies
+    /// with the route — no separate cap map to clean up on
+    /// deregistration.
     pub fn try_acquire_route(
         self: &Arc<Self>,
         session_id: &str,
         tunnel_name: &str,
+        route_max_conns: usize,
     ) -> Option<ConnSlot> {
-        if self.max_per_route == 0 {
+        let cap = orbien_core::limit::effective_conn_cap(&[route_max_conns, self.max_per_route]);
+        if cap == 0 {
             return Some(ConnSlot {
                 limits: Arc::clone(self),
                 kind: SlotKind::Route((session_id.to_string(), tunnel_name.to_string())),
@@ -127,7 +138,7 @@ impl GatewayConnLimits {
         let mut counts = self.counts.lock().expect("conn limits lock");
         let key = (session_id.to_string(), tunnel_name.to_string());
         let n = counts.per_route.entry(key.clone()).or_insert(0);
-        if *n >= self.max_per_route {
+        if *n >= cap {
             return None;
         }
         *n += 1;
@@ -256,9 +267,16 @@ impl HttpGw {
     }
 
     /// Acquire a per-route connection slot; `None` means the tunnel is
-    /// at its concurrent cap.
-    pub fn try_acquire_route(&self, session_id: &str, tunnel_name: &str) -> Option<ConnSlot> {
-        self.conn_limits.try_acquire_route(session_id, tunnel_name)
+    /// at its concurrent cap. `route_max_conns` is the route's own
+    /// effective cap (#5 slice 2, 0 = gateway default).
+    pub fn try_acquire_route(
+        &self,
+        session_id: &str,
+        tunnel_name: &str,
+        route_max_conns: usize,
+    ) -> Option<ConnSlot> {
+        self.conn_limits
+            .try_acquire_route(session_id, tunnel_name, route_max_conns)
     }
 
     /// Route Basic Auth with constant-time comparison and per-source

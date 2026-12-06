@@ -347,6 +347,24 @@ fn token_conn_snapshot_sorted_by_active_desc() {
     assert_eq!(snap[1].token, "low");
 }
 
+// #5 slice 2: the guard counts on construction and uncounts on drop,
+// so a connection that ends any way at all is always uncounted.
+#[test]
+fn token_conn_guard_decrements_on_drop() {
+    let m = make();
+    {
+        let _g = m.track_token_connection("tok-x");
+        let snap = m.token_conn_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].token, "tok-x");
+        assert_eq!(snap[0].active_conns, 1);
+    }
+    assert!(m.token_conn_snapshot().is_empty());
+    // An empty token is ignored, like inc/dec already do.
+    let _g = m.track_token_connection("");
+    assert!(m.token_conn_snapshot().is_empty());
+}
+
 // ── live-connections registry (#3, slice 3) ──────────────────────────────────
 
 use super::mem::MAX_LIVE_CONNECTIONS_PER_TUNNEL;

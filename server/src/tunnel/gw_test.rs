@@ -64,6 +64,7 @@ fn http_route(
         basic_auth_password: String::new(),
         route_by_http_user: route_user.into(),
         limiter: None,
+        max_connections: 0,
     }
 }
 
@@ -74,6 +75,7 @@ fn https_route(name: &str, control: &Arc<Control>) -> HttpsRoute {
         control: Arc::downgrade(control),
         generation: 0,
         limiter: None,
+        max_connections: 0,
     }
 }
 
@@ -620,6 +622,7 @@ async fn http_failed_reregister_keeps_previous_tunnel() {
         Arc::clone(&gw),
         "example.com",
         None,
+        0,
     )
     .await
     .expect("first registration");
@@ -629,6 +632,7 @@ async fn http_failed_reregister_keeps_previous_tunnel() {
         Arc::clone(&gw),
         "example.com",
         None,
+        0,
     )
     .await
     .expect("second session registers its domain");
@@ -638,6 +642,7 @@ async fn http_failed_reregister_keeps_previous_tunnel() {
         Arc::clone(&gw),
         "example.com",
         None,
+        0,
     )
     .await;
     let err = match result {
@@ -667,6 +672,7 @@ async fn http_session_end_removes_all_routes() {
         Arc::clone(&gw),
         "example.com",
         None,
+        0,
     )
     .await
     .expect("first registration");
@@ -690,6 +696,7 @@ async fn http_session_end_removes_all_routes() {
         Arc::clone(&gw),
         "example.com",
         None,
+        0,
     )
     .await
     .expect("domain is free again after the session ends");
@@ -719,4 +726,46 @@ async fn https_register_rejects_unroutable_domain() {
         .await
         .expect("valid domain must register");
     assert!(gw.lookup("web.example.com").await.is_some());
+}
+
+// ── #5 slice 2: per-route connection cap ─────────────────────────────────
+
+use super::gw::GatewayConnLimits;
+
+#[test]
+fn route_conn_cap_lowers_gateway_default() {
+    let limits = Arc::new(GatewayConnLimits::new(0, 256));
+    // Route cap 2 lowers the gateway default of 256.
+    let s1 = limits.try_acquire_route("sess", "web", 2).expect("slot 1");
+    let _s2 = limits.try_acquire_route("sess", "web", 2).expect("slot 2");
+    assert!(limits.try_acquire_route("sess", "web", 2).is_none());
+    // A different tunnel is unaffected.
+    assert!(limits.try_acquire_route("sess", "other", 2).is_some());
+    // Releasing a slot frees one again (the count entry is removed
+    // at 0, so no residue accumulates across tunnel churn).
+    drop(s1);
+    assert!(limits.try_acquire_route("sess", "web", 2).is_some());
+}
+
+#[test]
+fn route_conn_cap_zero_falls_back_to_gateway_default() {
+    // Gateway default 1: a route with cap 0 still trips at 1.
+    let limits = Arc::new(GatewayConnLimits::new(0, 1));
+    let _s1 = limits.try_acquire_route("sess", "web", 0).expect("slot 1");
+    assert!(limits.try_acquire_route("sess", "web", 0).is_none());
+    // A route cap above the gateway default is clamped by the gateway.
+    let limits = Arc::new(GatewayConnLimits::new(0, 2));
+    let _a = limits
+        .try_acquire_route("sess", "web", 500)
+        .expect("slot 1");
+    let _b = limits
+        .try_acquire_route("sess", "web", 500)
+        .expect("slot 2");
+    assert!(limits.try_acquire_route("sess", "web", 500).is_none());
+    // Both 0 means unlimited.
+    let open = Arc::new(GatewayConnLimits::new(0, 0));
+    let mut held = Vec::new();
+    for _ in 0..100 {
+        held.push(open.try_acquire_route("sess", "web", 0).expect("unlimited"));
+    }
 }

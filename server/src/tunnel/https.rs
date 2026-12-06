@@ -23,6 +23,10 @@ pub struct HttpsRoute {
     /// Registration generation, stamped by `HttpsGw::register_all` (#11).
     pub generation: u64,
     pub limiter: Option<Arc<BandwidthLimiter>>,
+    /// Effective per-route concurrent-connection cap (#5 slice 2):
+    /// min(client `maxConnections`, per-token cap, gateway operator
+    /// cap). 0 = fall back to the gateway default at acquire time.
+    pub max_connections: usize,
 }
 
 pub struct HttpsGw {
@@ -66,8 +70,10 @@ impl HttpsGw {
         &self,
         session_id: &str,
         tunnel_name: &str,
+        route_max_conns: usize,
     ) -> Option<super::gw::ConnSlot> {
-        self.conn_limits.try_acquire_route(session_id, tunnel_name)
+        self.conn_limits
+            .try_acquire_route(session_id, tunnel_name, route_max_conns)
     }
 
     /// Test hook: read one ClientHello with a short deadline instead
@@ -168,6 +174,10 @@ impl HttpsTunnel {
         gw: Arc<HttpsGw>,
         sub_domain_host: &str,
         limiter: Option<Arc<BandwidthLimiter>>,
+        // #5 slice 2: effective per-route concurrent-connection cap
+        // (min of client `maxConnections`, per-token cap, gateway
+        // operator cap); 0 = fall back to the gateway default.
+        max_connections: usize,
     ) -> Result<Self> {
         let domains = build_domains(&np.domains, sub_domain_host)?;
         let name = np.tunnel_name.clone();
@@ -194,6 +204,7 @@ impl HttpsTunnel {
                                 control: Arc::downgrade(&control),
                                 generation: 0,
                                 limiter: limiter.clone(),
+                                max_connections,
                             },
                         )
                     })
@@ -369,8 +380,11 @@ async fn handle_https_ingress(
 
     // #9: the per-route slot is taken after the health gate, so an
     // unhealthy tunnel does not consume one.
-    let Some(_route_slot) = gw.try_acquire_route(&route.owner_session_id, &route.tunnel_name)
-    else {
+    let Some(_route_slot) = gw.try_acquire_route(
+        &route.owner_session_id,
+        &route.tunnel_name,
+        route.max_connections,
+    ) else {
         reject(&metrics, ingress.peer, HttpsFailReason::ConnCap);
         return Ok(());
     };
@@ -426,6 +440,9 @@ async fn handle_https_ingress(
         "https joining ingress <-> data (passthrough)"
     );
     let idle_timeout = control.idle_timeout();
+    // #5 slice 2: count this connection against the session token;
+    // the guard decrements when the join ends.
+    let _token_guard = control.metrics.track_token_connection(control.token_id());
     let _ = metrics::join_and_record_idle(
         &control.metrics,
         &route.tunnel_name,

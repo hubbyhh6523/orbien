@@ -432,7 +432,11 @@ async fn system_token_metrics(
         .token_conn_snapshot()
         .into_iter()
         .map(|item| {
-            let id = orbien_core::auth::token_id(&item.token);
+            // #5 slice 2: the snapshot is keyed by token id (SHA-256
+            // hex), never the raw token — join it against the policies
+            // by id directly, without re-hashing (re-hashing an id
+            // would never match a policy and would show a wrong display).
+            let id = item.token.clone();
             let (
                 display,
                 allowed_tunnels,
@@ -441,7 +445,7 @@ async fn system_token_metrics(
                 allowed_domains,
             ) = policy_map.get(&id).cloned().unwrap_or_else(|| {
                 (
-                    orbien_core::auth::short_token_id(&item.token),
+                    id.chars().take(16).collect(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),

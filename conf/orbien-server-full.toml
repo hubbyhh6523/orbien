@@ -35,6 +35,12 @@ token = "YOUR_TOKEN"
 # allowed_protocols  = ["tcp", "http"]  # leave empty = no restriction
 # allowed_remote_ports = [9000, 9001]   # leave empty = no restriction
 # allowed_domains    = ["app.example.com", "*.example.org"]  # leave empty = only names under rootDomain
+# Per-token operator caps (#5 slice 2): bandwidth cap in Mbps and
+# max concurrent connections per tunnel; 0 = no per-token cap. These
+# take effect on config reload. The effective cap is the minimum of
+# the token cap, the global cap, and the client's own value.
+# maxBandwidthMbps = 4
+# maxConnectionsPerTunnel = 10
 
 [transport]
 tcpMux = true
@@ -91,6 +97,12 @@ maxIncomingStreams = 1000
 #httpsClientHelloTimeoutSecs = 10
 #httpsGwMaxConnsPerIp = 64
 #httpsGwMaxConnsPerRoute = 256
+# Operator bandwidth and TCP connection caps (#5 slice 2). The
+# effective rate is the minimum of maxBandwidthMbps, the per-token
+# cap, and the client's server-side value; a client can never raise
+# it. 0 = no operator cap (default). These apply at startup only.
+#maxBandwidthMbps = 8
+#maxTcpConnsPerTcpTunnel = 0
 
 [transport.tls]
 force = true
