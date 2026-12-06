@@ -210,7 +210,7 @@ const configFields = computed<ConfigField[]>(() => {
     <div class="middle-row">
       <SectionCard class="panel traffic-panel" :title="t('traffic.network')">
         <template #extra>
-          <span class="badge">{{ t('traffic.today') }}</span>
+          <span class="badge">{{ t('traffic.total') }}</span>
         </template>
         <TrafficSummary :traffic-in="trafficIn" :traffic-out="trafficOut"/>
       </SectionCard>

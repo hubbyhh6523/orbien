@@ -321,7 +321,7 @@ orbien_proxy_connections_current{proxy="web",type="http"} 5
 | `orbien_proxy_traffic_in_bytes_total{proxy}` | counter | 按代理自启动以来累计接收字节数 |
 | `orbien_proxy_traffic_out_bytes_total{proxy}` | counter | 按代理自启动以来累计发送字节数 |
 
-`_total` 计数器是**累计值**：从服务端启动开始单调递增，隧道重新注册（即使换协议）也不会清零；服务端重启后从 0 重新开始（不落盘持久化，这是 Prometheus 计数器的常规语义，`rate()` / `increase()` 不受影响）。长连接的字节数约每 1 秒刷新一次，不必等连接关闭；连接异常结束时已传输的字节数也会被计入。已关闭隧道的条目保留 24 小时，之后从 `/metrics` 与 API 中消失（上限 4096 条）。当日流量仍可通过 API 的 `todayTrafficIn` / `todayTrafficOut`（及 `trafficHistoryDays7`）查看。
+`_total` 计数器是**累计值**：从服务端启动开始单调递增，隧道重新注册（即使换协议）也不会清零；服务端重启后从 0 重新开始（不落盘持久化，这是 Prometheus 计数器的常规语义，`rate()` / `increase()` 不受影响）。长连接的字节数约每 1 秒刷新一次，不必等连接关闭；连接异常结束时已传输的字节数也会被计入。已关闭隧道的条目保留 24 小时，之后从 `/metrics` 与 API 中消失（上限 4096 条）。当日流量仍可通过 API 的 `todayTrafficIn` / `todayTrafficOut`（及 `trafficHistoryDays7`）查看。面板的隙道详情页显示自启动以来的累计流量与累计连接数，并按 2 秒轮询算出实时速率（计数器下降时，例如服务端重启后，速率为 0）；监控页的流量面板同样显示累计值。
 
 ### Prometheus 抓取配置
 
