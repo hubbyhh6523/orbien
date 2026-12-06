@@ -40,6 +40,20 @@ bandwidthLimitSide = "client"
 proxyProtocolVersion = "v2"
 
 [[tunnels]]
+name = "svc-a"
+# TCPMUX (#6): shares remotePort 9000 with svc-b below; visitors send
+# `ORBIEN-TCPMUX svc-a` first (see doc/tcpmux-protocol.md).
+protocol = "tcpmux"
+service = "127.0.0.1:8001"
+remotePort = 9000
+
+[[tunnels]]
+name = "svc-b"
+protocol = "tcpmux"
+service = "127.0.0.1:8002"
+remotePort = 9000
+
+[[tunnels]]
 name = "dns"
 protocol = "udp"
 service = "127.0.0.1:53"

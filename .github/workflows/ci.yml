@@ -206,6 +206,8 @@ jobs:
             script: 11-reconnects.sh
           - name: HTTP gateway hardening
             script: 12-gateway.sh
+          - name: TCPMUX shared port
+            script: 13-tcpmux.sh
 
     steps:
       - uses: actions/checkout@v5

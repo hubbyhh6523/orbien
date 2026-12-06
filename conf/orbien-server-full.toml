@@ -77,6 +77,13 @@ maxIncomingStreams = 1000
 #httpHeadTimeoutSecs = 10
 #httpGwMaxConnsPerIp = 64
 #httpGwMaxConnsPerRoute = 256
+# TCPMUX limits (#6). tcpMuxPrefixTimeoutSecs caps how long the mux
+# waits for the `ORBIEN-TCPMUX <name>` prefix line (0 = no timeout).
+# tcpMuxMaxConnsPerIp / tcpMuxMaxConnsPerRoute cap concurrent mux
+# connections per source IP / per tunnel; 0 = unlimited.
+#tcpMuxPrefixTimeoutSecs = 10
+#tcpMuxMaxConnsPerIp = 64
+#tcpMuxMaxConnsPerRoute = 256
 
 [transport.tls]
 force = true

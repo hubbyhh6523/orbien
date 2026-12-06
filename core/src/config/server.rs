@@ -220,6 +220,34 @@ pub struct LimitsConfig {
         alias = "http_gw_max_conns_per_route"
     )]
     pub http_gw_max_conns_per_route: usize,
+
+    /// Max seconds to read one TCPMUX prefix line (#6 slice 2).
+    /// A client that connects and sends nothing is cut off at this
+    /// deadline; 0 = no timeout.
+    #[serde(
+        default = "default_tcpmux_prefix_timeout",
+        rename = "tcpMuxPrefixTimeoutSecs",
+        alias = "tcp_mux_prefix_timeout_secs"
+    )]
+    pub tcp_mux_prefix_timeout_secs: u64,
+
+    /// Max concurrent TCPMUX connections from one source IP (#6 slice 2).
+    /// One visitor cannot exhaust a shared port; 0 = no cap.
+    #[serde(
+        default = "default_tcpmux_max_conns_per_ip",
+        rename = "tcpMuxMaxConnsPerIp",
+        alias = "tcp_mux_max_conns_per_ip"
+    )]
+    pub tcp_mux_max_conns_per_ip: usize,
+
+    /// Max concurrent TCPMUX connections per tunnel (#6 slice 2).
+    /// 0 = no cap.
+    #[serde(
+        default = "default_tcpmux_max_conns_per_route",
+        rename = "tcpMuxMaxConnsPerRoute",
+        alias = "tcp_mux_max_conns_per_route"
+    )]
+    pub tcp_mux_max_conns_per_route: usize,
 }
 
 impl Default for LimitsConfig {
@@ -239,6 +267,9 @@ impl Default for LimitsConfig {
             http_head_timeout_secs: default_http_head_timeout(),
             http_gw_max_conns_per_ip: default_http_gw_max_conns_per_ip(),
             http_gw_max_conns_per_route: default_http_gw_max_conns_per_route(),
+            tcp_mux_prefix_timeout_secs: default_tcpmux_prefix_timeout(),
+            tcp_mux_max_conns_per_ip: default_tcpmux_max_conns_per_ip(),
+            tcp_mux_max_conns_per_route: default_tcpmux_max_conns_per_route(),
         }
     }
 }
@@ -265,6 +296,17 @@ impl LimitsConfig {
             None
         } else {
             Some(Duration::from_secs(self.http_head_timeout_secs))
+        }
+    }
+
+    /// Deadline for reading one TCPMUX prefix line (#6 slice 2).
+    /// `None` (0 configured) waits indefinitely; the default is
+    /// 10 s, matching the HTTP gateway head timeout.
+    pub fn tcp_mux_prefix_timeout(&self) -> Option<Duration> {
+        if self.tcp_mux_prefix_timeout_secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(self.tcp_mux_prefix_timeout_secs))
         }
     }
 
@@ -682,6 +724,19 @@ fn default_http_gw_max_conns_per_ip() -> usize {
 fn default_http_gw_max_conns_per_route() -> usize {
     256
 }
+
+fn default_tcpmux_prefix_timeout() -> u64 {
+    10
+}
+
+fn default_tcpmux_max_conns_per_ip() -> usize {
+    64
+}
+
+fn default_tcpmux_max_conns_per_route() -> usize {
+    256
+}
+
 fn default_udp_packet_size() -> usize {
     1500
 }

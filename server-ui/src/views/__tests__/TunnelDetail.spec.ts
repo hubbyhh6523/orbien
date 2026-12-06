@@ -429,4 +429,12 @@ describe('TunnelDetail – shared-port badge', () => {
     const tcp = await mountDetail()
     expect(tcp.wrapper.findAll('.shared-badge')).toHaveLength(0)
   })
+
+  // #6 slice 2: tcpmux tunnels share a port too, so they get the badge.
+  it('shows the shared-port badge for tcpmux tunnels', async () => {
+    mockStore.tunnels = [makeTunnel({type: 'tcpmux'})]
+    const mux = await mountDetail()
+    expect(mux.wrapper.findAll('.shared-badge')).toHaveLength(1)
+    expect(mux.wrapper.find('.shared-badge').text()).toBe('tunnels.sharedPort')
+  })
 })

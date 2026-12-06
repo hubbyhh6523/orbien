@@ -1,8 +1,9 @@
-use super::{HttpTunnel, HttpsTunnel, TcpTunnel, UdpTunnel};
+use super::{HttpTunnel, HttpsTunnel, TcpMuxTunnel, TcpTunnel, UdpTunnel};
 use std::collections::HashMap;
 
 pub enum RegisteredTunnel {
     Tcp(TcpTunnel),
+    TcpMux(TcpMuxTunnel),
     Http(HttpTunnel),
     Https(HttpsTunnel),
     Udp(UdpTunnel),
@@ -12,6 +13,7 @@ impl RegisteredTunnel {
     pub fn tunnel_type(&self) -> &'static str {
         match self {
             Self::Tcp(_) => "tcp",
+            Self::TcpMux(_) => "tcpmux",
             Self::Http(_) => "http",
             Self::Https(_) => "https",
             Self::Udp(_) => "udp",
@@ -21,6 +23,7 @@ impl RegisteredTunnel {
     pub async fn close(&self) {
         match self {
             Self::Tcp(p) => p.close().await,
+            Self::TcpMux(p) => p.close().await,
             Self::Http(p) => p.close().await,
             Self::Https(p) => p.close().await,
             Self::Udp(p) => p.close().await,
@@ -88,6 +91,15 @@ impl TunnelManager {
                         "tcp".into(),
                         format!(":{}", t.remote_port),
                         t.status().to_string(),
+                    ),
+                    // #6 slice 2: a tcpmux tunnel shares its port with
+                    // other tcpmux tunnels; like http it has no listener
+                    // of its own to fail, so it is "online" while
+                    // registered.
+                    RegisteredTunnel::TcpMux(t) => (
+                        "tcpmux".into(),
+                        format!(":{}", t.remote_port),
+                        "online".into(),
                     ),
                     RegisteredTunnel::Http(h) => {
                         ("http".into(), h.domains.join(","), "online".into())

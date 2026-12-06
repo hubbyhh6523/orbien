@@ -179,7 +179,9 @@ impl TunnelManager {
 
         match entry.cfg.protocol.as_str() {
             "udp" => self.handle_udp(&entry, data).await,
-            "tcp" | "http" | "https" => self.handle_stream(&entry, start, data).await,
+            // #6 slice 2: a tcpmux data connection is a plain stream
+            // like tcp — the prefix was already consumed server-side.
+            "tcp" | "tcpmux" | "http" | "https" => self.handle_stream(&entry, start, data).await,
             other => Err(anyhow!(
                 "unsupported tunnel protocol on data conn: {} ({})",
                 other,

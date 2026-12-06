@@ -12,7 +12,7 @@ use crate::access::AccessPolicy;
 use crate::control::Control;
 use crate::dashboard::api_keys::ApiKeyStore;
 use crate::metrics::MemMetrics;
-use crate::tunnel::{run_http_gw_listener, run_https_gw_listener, HttpGw, HttpsGw};
+use crate::tunnel::{run_http_gw_listener, run_https_gw_listener, HttpGw, HttpsGw, TcpMux};
 use anyhow::{anyhow, Result};
 use orbien_core::config::ServerConfig;
 use orbien_core::transport;
@@ -84,6 +84,10 @@ pub struct Service {
     reconnects: Arc<Mutex<reconnects::ReconnectHistory>>,
     http_gw: Option<Arc<HttpGw>>,
     https_gw: Option<Arc<HttpsGw>>,
+    /// #6 slice 2: the shared TCPMUX registry. Always present (unlike
+    /// the http/https gateways, which are port-gated): listeners start
+    /// lazily on the first registration for a port.
+    tcp_mux: Arc<TcpMux>,
     tls_config: Arc<rustls::ServerConfig>,
     metrics: Arc<MemMetrics>,
     /// Broker for P2P direct-tunnel handshakes.
@@ -109,7 +113,7 @@ impl Service {
             deny_src_cidrs = policy.deny_src_cidrs.len(),
             proxy_protocol = policy.proxy_protocol,
             proxy_protocol_trusted_cidrs = policy.trusted_proxy_cidrs.len(),
-            "access policy: denySrcCidrs applies to tcp/udp tunnels, the control port and the http/https gateways; PROXY protocol applies to the tcp/http/https gateways only (not the control port, not udp); the dashboard keeps its own auth"
+            "access policy: denySrcCidrs applies to tcp/udp/tcpmux tunnels, the control port and the http/https gateways; PROXY protocol applies to the tcp/tcpmux/http/https gateways only (not the control port, not udp); the dashboard keeps its own auth"
         );
         let access = Arc::new(RwLock::new(Arc::new(policy)));
         // #3, slice 2: hash-only API-key store, live-swapped by reload.
@@ -137,6 +141,15 @@ impl Service {
         } else {
             None
         };
+        // #6 slice 2: the mux registry is created eagerly but binds
+        // nothing; its per-port listeners start on first registration.
+        // Limits come from [limits] at startup; a config reload does
+        // not re-apply them (same as the HTTP gateway).
+        let tcp_mux = Arc::new(TcpMux::new(
+            cfg.proxy_addr.clone(),
+            Arc::clone(&access),
+            &cfg.limits,
+        ));
         let tls = &cfg.transport.tls;
         if tls.force {
             tracing::info!("transport.tls.force=true — non-TLS control connections rejected");
@@ -160,6 +173,7 @@ impl Service {
             reconnects: Arc::new(Mutex::new(reconnects::ReconnectHistory::new())),
             http_gw,
             https_gw,
+            tcp_mux,
             tls_config,
             metrics: MemMetrics::new(),
             p2p: P2pBroker::new(),

@@ -35,6 +35,13 @@ export function isHttpTunnelType(type?: string | null): boolean {
     return t === 'http' || t === 'https'
 }
 
+// #6: http/https tunnels share a port by domain; tcpmux tunnels share
+// a port by the prefix protocol. All three get the shared-port badge.
+export function isSharedPortTunnelType(type?: string | null): boolean {
+    const t = (type || '').toLowerCase()
+    return isHttpTunnelType(t) || t === 'tcpmux'
+}
+
 export function formatTunnelEndpoint(
     type?: string | null,
     remoteAddr?: string | null,
