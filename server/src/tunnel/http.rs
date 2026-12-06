@@ -498,7 +498,7 @@ fn host_from_absolute_target(target: &str) -> Option<String> {
     }
 }
 
-pub async fn write_not_found<W: AsyncWrite + Unpin>(stream: &mut W) {
+pub async fn write_not_found<W: AsyncRead + AsyncWrite + Unpin>(stream: &mut W) {
     let body = "Not Found\n";
     let resp = format!(
         "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -506,10 +506,11 @@ pub async fn write_not_found<W: AsyncWrite + Unpin>(stream: &mut W) {
         body
     );
     let _ = stream.write_all(resp.as_bytes()).await;
+    close_after_error_response(stream).await;
 }
 
 /// #6: a malformed request head is answered, not silently dropped.
-async fn write_bad_request<W: AsyncWrite + Unpin>(stream: &mut W) {
+async fn write_bad_request<W: AsyncRead + AsyncWrite + Unpin>(stream: &mut W) {
     let body = "Bad Request\n";
     let resp = format!(
         "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -517,9 +518,10 @@ async fn write_bad_request<W: AsyncWrite + Unpin>(stream: &mut W) {
         body
     );
     let _ = stream.write_all(resp.as_bytes()).await;
+    close_after_error_response(stream).await;
 }
 
-async fn write_unauthorized<W: AsyncWrite + Unpin>(stream: &mut W) {
+async fn write_unauthorized<W: AsyncRead + AsyncWrite + Unpin>(stream: &mut W) {
     let body = "Unauthorized\n";
     let resp = format!(
         "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Restricted\"\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -527,9 +529,10 @@ async fn write_unauthorized<W: AsyncWrite + Unpin>(stream: &mut W) {
         body
     );
     let _ = stream.write_all(resp.as_bytes()).await;
+    close_after_error_response(stream).await;
 }
 
-async fn write_proxy_unauthorized<W: AsyncWrite + Unpin>(stream: &mut W) {
+async fn write_proxy_unauthorized<W: AsyncRead + AsyncWrite + Unpin>(stream: &mut W) {
     let body = "Proxy Authentication Required\n";
     let resp = format!(
         "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Restricted\"\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -537,9 +540,10 @@ async fn write_proxy_unauthorized<W: AsyncWrite + Unpin>(stream: &mut W) {
         body
     );
     let _ = stream.write_all(resp.as_bytes()).await;
+    close_after_error_response(stream).await;
 }
 
-async fn write_bad_gateway<W: AsyncWrite + Unpin>(stream: &mut W) {
+async fn write_bad_gateway<W: AsyncRead + AsyncWrite + Unpin>(stream: &mut W) {
     let body = "Bad Gateway\n";
     let resp = format!(
         "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -547,11 +551,12 @@ async fn write_bad_gateway<W: AsyncWrite + Unpin>(stream: &mut W) {
         body
     );
     let _ = stream.write_all(resp.as_bytes()).await;
+    close_after_error_response(stream).await;
 }
 
 /// #4: generic 503 for an unhealthy backend. The body carries no
 /// detail — the reason is server-side only.
-async fn write_service_unavailable<W: AsyncWrite + Unpin>(stream: &mut W) {
+async fn write_service_unavailable<W: AsyncRead + AsyncWrite + Unpin>(stream: &mut W) {
     let body = "Service Unavailable\n";
     let resp = format!(
         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -559,4 +564,35 @@ async fn write_service_unavailable<W: AsyncWrite + Unpin>(stream: &mut W) {
         body
     );
     let _ = stream.write_all(resp.as_bytes()).await;
+    close_after_error_response(stream).await;
+}
+
+/// #6: graceful close after an error response.
+///
+/// The visitor may still have request bytes in flight: the head was
+/// rejected before it was fully read (oversize head), or the
+/// connection was capped before any read (per-source cap). Dropping
+/// the socket with unread received data makes the kernel send RST,
+/// which on Windows discards the error response already sitting in
+/// the peer's receive buffer — the peer then sees a bare reset
+/// instead of the 400/503. So: FIN the write half, then drain what
+/// is left until the peer closes or a short deadline passes, and
+/// only then let the socket drop.
+/// ponytail: the drain is bounded (500 ms total); a peer that
+/// trickles bytes forever is still cut off at the deadline and may
+/// see a RST instead of the response.
+async fn close_after_error_response<W: AsyncRead + AsyncWrite + Unpin>(stream: &mut W) {
+    let _ = stream.shutdown().await;
+    let mut buf = [0u8; 4096];
+    let deadline = tokio::time::sleep(Duration::from_millis(500));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            r = stream.read(&mut buf) => match r {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            },
+        }
+    }
 }
