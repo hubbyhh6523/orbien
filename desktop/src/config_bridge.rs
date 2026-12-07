@@ -92,7 +92,8 @@ pub fn load_merge_tunnels(
             Vec::new(),
         )?
     };
-    cfg.tunnels = tunnels;
+    let merged = merge_tunnels(&cfg.tunnels, tunnels);
+    cfg.tunnels = merged;
     cfg.complete();
     Ok((cfg, path))
 }
@@ -164,7 +165,8 @@ pub fn load_merge_server_fields(
     cfg.transport.quic.keepalive_period = quic_keepalive.trim().parse().unwrap_or(10);
     cfg.transport.quic.max_idle_timeout = quic_idle.trim().parse().unwrap_or(30);
     cfg.transport.quic.max_incoming_streams = quic_streams.trim().parse().unwrap_or(100_000);
-    cfg.tunnels = tunnels;
+    let merged = merge_tunnels(&cfg.tunnels, tunnels);
+    cfg.tunnels = merged;
     cfg.complete();
 
     if cfg.transport.heartbeat_timeout > 0
@@ -179,6 +181,61 @@ pub fn load_merge_server_fields(
     }
 
     Ok((cfg, path))
+}
+
+/// Whether the desktop form can represent this tunnel. Protocols outside
+/// the type table (e.g. `tcpmux`, #6) and unknown plugin types have no
+/// form fields, so a form round-trip would rewrite them (#16).
+fn desktop_representable(t: &TunnelConfig) -> bool {
+    matches!(
+        t.protocol.trim().to_ascii_lowercase().as_str(),
+        "tcp" | "udp" | "http" | "https"
+    ) && t
+        .plugin
+        .as_ref()
+        .is_none_or(|pl| is_socks5_plugin(&pl.plugin_type) || is_tls_term_plugin(&pl.plugin_type))
+}
+
+/// Merge form tunnels over the previously saved ones, matched by name
+/// (#16): visible form fields win, settings the form does not show are
+/// carried over from the old tunnel instead of being reset to defaults.
+/// Tunnels the form cannot represent are kept exactly as saved (deleting
+/// one in the UI still works: it simply is not in the form list).
+/// Renaming a tunnel makes it a new tunnel; the old settings do not
+/// follow the new name.
+fn merge_tunnels(old: &[TunnelConfig], form: Vec<TunnelConfig>) -> Vec<TunnelConfig> {
+    form.into_iter()
+        .map(|mut t| {
+            let Some(prev) = old.iter().find(|p| p.name == t.name) else {
+                return t;
+            };
+            if !desktop_representable(prev) {
+                return prev.clone();
+            }
+            t.max_connections = prev.max_connections;
+            let plugin_type = |t: &TunnelConfig| {
+                t.plugin
+                    .as_ref()
+                    .map(|pl| pl.plugin_type.trim().to_ascii_lowercase())
+            };
+            // Health checks are rejected on udp/plugin tunnels (#4), so
+            // only carry one over when the tunnel kind is unchanged.
+            if t.protocol.eq_ignore_ascii_case(&prev.protocol)
+                && plugin_type(&t) == plugin_type(prev)
+            {
+                t.health_check = prev.health_check.clone();
+            }
+            if let (Some(new_pl), Some(old_pl)) = (&mut t.plugin, &prev.plugin) {
+                if new_pl.plugin_type.eq_ignore_ascii_case(&old_pl.plugin_type) {
+                    new_pl.request_headers = old_pl.request_headers.clone();
+                    new_pl.auth_max_failures = old_pl.auth_max_failures;
+                    new_pl.auth_lockout_secs = old_pl.auth_lockout_secs;
+                    new_pl.idle_timeout_secs = old_pl.idle_timeout_secs;
+                }
+            }
+            t
+        })
+        .collect()
 }
 
 pub fn save(path: &Path, cfg: &ClientConfig) -> Result<()> {
@@ -399,9 +456,10 @@ pub fn tunnel_from_parts(
             proxy_protocol_version: proxy_protocol_version.trim().into(),
         },
         plugin,
+        // No form fields for these; merge_tunnels carries the saved
+        // values over on save (#16). New tunnels start unlimited and
+        // unprobed (`unknown` health, #4).
         max_connections: 0,
-        // #4: the desktop UI has no health-check settings, so tunnels
-        // created here are never probed and stay `unknown`.
         health_check: None,
     })
 }
@@ -509,5 +567,266 @@ pub fn optional_i64_display(v: i64) -> String {
         String::new()
     } else {
         v.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbien_core::config::{HealthCheckConfig, PluginRequestHeaders};
+    use std::collections::HashMap;
+
+    /// Simulate one desktop save of an untouched tunnel: saved config ->
+    /// form parts -> form tunnel -> merge over the saved config.
+    fn save_round_trip(old: &[TunnelConfig]) -> Vec<TunnelConfig> {
+        let form = old
+            .iter()
+            .map(|t| {
+                let p = tunnel_to_parts(t);
+                tunnel_from_parts(
+                    &p.name,
+                    &p.tunnel_type,
+                    &p.local_ip,
+                    &p.local_port,
+                    &p.remote_port,
+                    &p.domains,
+                    &p.locations,
+                    &p.basic_auth_user,
+                    &p.basic_auth_password,
+                    &p.host_header_rewrite,
+                    &p.route_by_http_user,
+                    &p.bandwidth,
+                    &p.bandwidth_limit_side,
+                    &p.proxy_protocol_version,
+                    p.plugin_tls_term,
+                    &p.plugin_local_addr,
+                    &p.plugin_cert_file,
+                    &p.plugin_key_file,
+                    &p.plugin_host_rewrite,
+                    &p.plugin_username,
+                    &p.plugin_password,
+                    p.plugin_allow_private_targets,
+                    &p.plugin_allowed_targets,
+                )
+                .unwrap()
+            })
+            .collect();
+        merge_tunnels(old, form)
+    }
+
+    #[test]
+    fn save_preserves_max_connections_and_health_check() {
+        let old = vec![TunnelConfig {
+            name: "web".into(),
+            protocol: "tcp".into(),
+            service: "127.0.0.1:8080".into(),
+            remote_port: 9000,
+            max_connections: 42,
+            health_check: Some(HealthCheckConfig {
+                interval_secs: 15,
+                ..HealthCheckConfig::default()
+            }),
+            ..Default::default()
+        }];
+        let merged = save_round_trip(&old);
+        assert_eq!(merged[0].max_connections, 42);
+        assert_eq!(merged[0].health_check, old[0].health_check);
+    }
+
+    #[test]
+    fn save_preserves_socks5_lockout_settings() {
+        let old = vec![TunnelConfig {
+            name: "proxy".into(),
+            protocol: "tcp".into(),
+            remote_port: 1080,
+            plugin: Some(PluginConfig {
+                plugin_type: "socks5".into(),
+                username: "u".into(),
+                password: "p".into(),
+                auth_max_failures: 9,
+                auth_lockout_secs: 123,
+                idle_timeout_secs: 45,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let merged = save_round_trip(&old);
+        let pl = merged[0].plugin.as_ref().unwrap();
+        assert_eq!(pl.auth_max_failures, 9);
+        assert_eq!(pl.auth_lockout_secs, 123);
+        assert_eq!(pl.idle_timeout_secs, 45);
+    }
+
+    #[test]
+    fn save_preserves_tls_term_request_headers() {
+        let old = vec![TunnelConfig {
+            name: "site".into(),
+            protocol: "https".into(),
+            domains: vec!["example.com".into()],
+            plugin: Some(PluginConfig {
+                plugin_type: "tls-term".into(),
+                service: "127.0.0.1:80".into(),
+                request_headers: PluginRequestHeaders {
+                    set: HashMap::from([("X-Real-IP".to_string(), "$remote_addr".to_string())]),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let merged = save_round_trip(&old);
+        let pl = merged[0].plugin.as_ref().unwrap();
+        assert_eq!(
+            pl.request_headers,
+            old[0].plugin.as_ref().unwrap().request_headers
+        );
+    }
+
+    #[test]
+    fn save_preserves_tcpmux_tunnel_as_is() {
+        let old = vec![TunnelConfig {
+            name: "svc-a".into(),
+            protocol: "tcpmux".into(),
+            service: "127.0.0.1:8080".into(),
+            remote_port: 7000,
+            max_connections: 7,
+            ..Default::default()
+        }];
+        // The editor has no tcpmux type, so an edited row comes back as
+        // tcp; the saved definition must win over that rewrite.
+        let form = vec![tunnel_from_parts(
+            "svc-a",
+            "tcp",
+            "127.0.0.1",
+            "9999",
+            "7001",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "client",
+            "",
+            false,
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            false,
+            "",
+        )
+        .unwrap()];
+        let merged = merge_tunnels(&old, form);
+        assert_eq!(merged[0], old[0]);
+    }
+
+    #[test]
+    fn new_socks5_tunnel_gets_lockout_defaults() {
+        let form = vec![tunnel_from_parts(
+            "proxy", "socks5", "", "", "1080", "", "", "", "", "", "", "", "client", "", false, "",
+            "", "", "", "u", "p", false, "",
+        )
+        .unwrap()];
+        let merged = merge_tunnels(&[], form);
+        let pl = merged[0].plugin.as_ref().unwrap();
+        assert_eq!(pl.auth_max_failures, 5);
+        assert_eq!(pl.auth_lockout_secs, 600);
+        assert_eq!(pl.idle_timeout_secs, 300);
+    }
+
+    #[test]
+    fn form_edits_win_and_deleted_tunnels_stay_deleted() {
+        let old = vec![
+            TunnelConfig {
+                name: "web".into(),
+                protocol: "tcp".into(),
+                service: "127.0.0.1:8080".into(),
+                remote_port: 9000,
+                max_connections: 42,
+                ..Default::default()
+            },
+            TunnelConfig {
+                name: "gone".into(),
+                protocol: "tcp".into(),
+                service: "127.0.0.1:8081".into(),
+                remote_port: 9001,
+                ..Default::default()
+            },
+        ];
+        // User changed web's ports and deleted "gone" in the UI.
+        let form = vec![tunnel_from_parts(
+            "web",
+            "tcp",
+            "127.0.0.1",
+            "3000",
+            "9002",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "client",
+            "",
+            false,
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            false,
+            "",
+        )
+        .unwrap()];
+        let merged = merge_tunnels(&old, form);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].service, "127.0.0.1:3000");
+        assert_eq!(merged[0].remote_port, 9002);
+        assert_eq!(merged[0].max_connections, 42);
+    }
+
+    #[test]
+    fn renamed_tunnel_is_treated_as_new() {
+        let old = vec![TunnelConfig {
+            name: "web".into(),
+            protocol: "tcp".into(),
+            service: "127.0.0.1:8080".into(),
+            remote_port: 9000,
+            max_connections: 42,
+            ..Default::default()
+        }];
+        let form = vec![tunnel_from_parts(
+            "web2",
+            "tcp",
+            "127.0.0.1",
+            "8080",
+            "9000",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "client",
+            "",
+            false,
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            false,
+            "",
+        )
+        .unwrap()];
+        let merged = merge_tunnels(&old, form);
+        assert_eq!(merged[0].max_connections, 0);
     }
 }
