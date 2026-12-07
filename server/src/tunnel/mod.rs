@@ -15,7 +15,9 @@ pub use gw::HttpGw;
 pub use health::{definition_hash, HealthStore};
 pub use http::{run_http_gw_listener, HttpTunnel};
 pub use https::{run_https_gw_listener, HttpsGw, HttpsTunnel};
-pub use manager::{format_local_addr, RegisteredTunnel, TunnelManager, TunnelSummary};
+pub use manager::{
+    format_local_addr, RegisteredTunnel, TunnelManager, TunnelOrigin, TunnelSummary,
+};
 pub use tcp::TcpTunnel;
 pub use tcpmux::{TcpMux, TcpMuxTunnel};
 pub use udp::UdpTunnel;

@@ -8,12 +8,14 @@ use crate::metrics::{MemMetrics, ServerMetrics};
 use crate::service::ReconnectReason;
 use orbien_core::ratelimit::LogThrottle;
 use crate::tunnel::{
-    definition_hash, HealthStore, HttpGw, HttpsGw, TcpMux, TunnelManager, TunnelSummary,
+    definition_hash, HealthStore, HttpGw, HttpsGw, TcpMux, TunnelManager, TunnelOrigin,
+    TunnelSummary,
 };
 use anyhow::{anyhow, Result};
 use orbien_core::config::ServerConfig;
 use orbien_core::msg::{
-    self, CloseTunnel, HealthReport, HealthState, KickOut, Message, NewTunnel, Ping, Pong,
+    self, CloseTunnel, HealthReport, HealthState, KickOut, Message, NewTunnel, NewTunnelResp,
+    Ping, Pong, PushAction, PushTunnel, CAPABILITY_PUSH_TUNNEL_V1,
 };
 use orbien_core::transport::DynStream;
 use std::collections::HashMap;
@@ -24,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::io::{ReadHalf, WriteHalf};
-use tokio::sync::{mpsc, Mutex, Notify, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock};
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
@@ -50,6 +52,74 @@ enum TunnelOp {
 /// cap, so a login bulk registration never fills it; a client flooding
 /// past it gets read-loop backpressure instead of unbounded queueing.
 const TUNNEL_OP_QUEUE: usize = 64;
+
+/// How long a push waits for the client's registration result
+/// (#10). Matches the client's `--watch` op timeout.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a server push did not register (#10). The dashboard API maps
+/// each variant to its HTTP status; the message is safe to return
+/// to the API caller (it never carries a secret — client rejection
+/// reasons are built from name/protocol/target only, and
+/// registration errors are the same strings a client-initiated
+/// registration would get in `NewTunnelResp.error`).
+#[derive(Debug)]
+pub enum PushError {
+    /// The client never advertised `push-tunnel-v1` (old client).
+    /// No `PushTunnel` was sent to it.
+    NotSupported,
+    /// A push for the same tunnel name is already in flight, or a
+    /// create found the name taken.
+    Conflict(String),
+    /// The client refused the push, or registration failed
+    /// (policy, validation, bind). `status` is the HTTP status the
+    /// API answers with (403 client refusal, 422 registration).
+    Rejected { status: u16, message: String },
+    /// No result within [`PUSH_TIMEOUT`]. The tunnel may still
+    /// register late; the pending entry is gone, so the late
+    /// result completes nothing.
+    Timeout,
+    /// The session ended (or its control stream broke) first.
+    SessionClosed,
+}
+
+impl std::fmt::Display for PushError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSupported => write!(
+                f,
+                "client does not support server-pushed tunnels (no {CAPABILITY_PUSH_TUNNEL_V1} capability)"
+            ),
+            Self::Conflict(m) | Self::Rejected { message: m, .. } => write!(f, "{m}"),
+            Self::Timeout => write!(f, "timed out waiting for the client to register the tunnel"),
+            Self::SessionClosed => write!(f, "client session closed"),
+        }
+    }
+}
+
+impl PushError {
+    pub fn http_status(&self) -> u16 {
+        match self {
+            Self::NotSupported => 501,
+            Self::Conflict(_) => 409,
+            Self::Rejected { status, .. } => *status,
+            Self::Timeout => 504,
+            Self::SessionClosed => 404,
+        }
+    }
+}
+
+/// One in-flight push (#10), keyed by request id in
+/// `Control::pending_pushes`. Completed by the registration result
+/// (`handle_new_tunnel`), by the client's rejection
+/// (`NewTunnelResp` client → server), by the timeout, or by
+/// session shutdown — whichever comes first; the entry is removed
+/// by whoever completes it, so a late result finds nothing.
+pub(crate) struct PendingPush {
+    name: String,
+    action: PushAction,
+    tx: oneshot::Sender<Result<String, PushError>>,
+}
 
 /// Minimal interface the control session needs from the Service layer in order
 /// to dispatch P2P broker messages without creating a circular dependency.
@@ -105,6 +175,9 @@ pub struct Control {
     /// when a future API caller (slice 2) registers concurrently
     /// with the client's own queue worker.
     register_lock: Mutex<()>,
+    /// #10: in-flight server pushes by request id. std Mutex: the
+    /// operations are map inserts/removes, no await inside.
+    pending_pushes: std::sync::Mutex<HashMap<String, PendingPush>>,
     bg_tasks: Mutex<JoinSet<()>>,
     closed: AtomicBool,
     pool_count: usize,
@@ -210,6 +283,7 @@ impl Control {
             tunnel_ops_tx,
             tunnel_ops_rx: Mutex::new(Some(tunnel_ops_rx)),
             register_lock: Mutex::new(()),
+            pending_pushes: std::sync::Mutex::new(HashMap::new()),
             bg_tasks: Mutex::new(JoinSet::new()),
             closed: AtomicBool::new(false),
             pool_count: pool_count.max(1),
@@ -282,6 +356,150 @@ impl Control {
         self.capabilities
             .iter()
             .any(|c| c == crate::tunnel::health::CAPABILITY_HEALTH_REPORT_V1)
+    }
+
+    /// #10: whether this client advertised `push-tunnel-v1` at
+    /// login. A push is never sent without it: an old client's
+    /// codec treats the unknown type byte as a read error and
+    /// reconnects in a loop.
+    pub fn supports_push(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_PUSH_TUNNEL_V1)
+    }
+
+    /// #10: ask this client to register (`Create`) or replace
+    /// (`Replace`) a tunnel, and wait for the registration result.
+    /// The client answers with its normal `NewTunnel` carrying the
+    /// request id, so token policy, domain ownership and operator
+    /// limits all apply in the usual registration path; a client
+    /// that refuses outright (opt-in off, config-owned name,
+    /// allow-list) answers with a rejection instead. Only one push
+    /// per tunnel name may be in flight on a session.
+    pub async fn push_tunnel(
+        &self,
+        action: PushAction,
+        tunnel: NewTunnel,
+    ) -> Result<String, PushError> {
+        self.push_tunnel_timeout(action, tunnel, PUSH_TIMEOUT).await
+    }
+
+    async fn push_tunnel_timeout(
+        &self,
+        action: PushAction,
+        tunnel: NewTunnel,
+        timeout: Duration,
+    ) -> Result<String, PushError> {
+        if !self.supports_push() {
+            return Err(PushError::NotSupported);
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(PushError::SessionClosed);
+        }
+        let request_id = orbien_core::auth::new_nonce()[..16].to_string();
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self
+                .pending_pushes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pending.values().any(|p| p.name == tunnel.tunnel_name) {
+                return Err(PushError::Conflict(format!(
+                    "a push for tunnel {} is already in flight on this session",
+                    tunnel.tunnel_name
+                )));
+            }
+            pending.insert(
+                request_id.clone(),
+                PendingPush {
+                    name: tunnel.tunnel_name.clone(),
+                    action,
+                    tx,
+                },
+            );
+        }
+        let msg = Message::PushTunnel(PushTunnel {
+            request_id: request_id.clone(),
+            action,
+            tunnel,
+        });
+        let sent = match *self.writer.lock().await {
+            Some(ref mut w) => msg::write_msg(w, &msg).await.is_ok(),
+            None => false,
+        };
+        if !sent {
+            self.pending_pushes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&request_id);
+            return Err(PushError::SessionClosed);
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(PushError::SessionClosed),
+            Err(_) => {
+                self.pending_pushes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&request_id);
+                Err(PushError::Timeout)
+            }
+        }
+    }
+
+    /// #10: claim the pending push a `NewTunnel` answers, if any.
+    /// A registration with an empty request id (client-initiated)
+    /// never claims one, even for the same tunnel name; a request
+    /// id whose tunnel name does not match the pending push claims
+    /// nothing either (the pending entry stays for its real
+    /// answer or the timeout).
+    pub(crate) fn take_pending(&self, np: &NewTunnel) -> Option<PendingPush> {
+        if np.request_id.is_empty() {
+            return None;
+        }
+        let mut pending = self
+            .pending_pushes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match pending.get(&np.request_id) {
+            Some(p) if p.name == np.tunnel_name => pending.remove(&np.request_id),
+            _ => None,
+        }
+    }
+
+    /// #10: complete a pending push from the client's rejection
+    /// (`NewTunnelResp` sent client → server). A response with an
+    /// unknown request id — late, after the timeout — completes
+    /// nothing and is harmless.
+    pub(crate) fn complete_pending_rejection(&self, resp: &NewTunnelResp) {
+        let pending = {
+            let mut map = self
+                .pending_pushes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match map.get(&resp.request_id) {
+                Some(p) if p.name == resp.tunnel_name => map.remove(&resp.request_id),
+                _ => None,
+            }
+        };
+        if let Some(p) = pending {
+            let _ = p.tx.send(Err(push_rejection_error(&resp.error)));
+        }
+    }
+
+    /// #10: fail every in-flight push; the session is ending and
+    /// no result will arrive.
+    fn fail_all_pending(&self) {
+        let drained: Vec<PendingPush> = self
+            .pending_pushes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, p)| p)
+            .collect();
+        for p in drained {
+            let _ = p.tx.send(Err(PushError::SessionClosed));
+        }
     }
 
     /// #4: current health of one tunnel, `unknown` when never
@@ -432,12 +650,38 @@ impl Control {
         self.tunnels.lock().await.contains(name)
     }
 
+    /// #10: origin of the live tunnel `name` on this session.
+    pub async fn tunnel_origin(&self, name: &str) -> Option<TunnelOrigin> {
+        self.tunnels.lock().await.origin(name)
+    }
+
     pub async fn kick_tunnel(&self, name: &str) -> bool {
+        let origin = self.tunnel_origin(name).await;
         let mut tm = self.tunnels.lock().await;
         if let Some(ty) = tm.remove(name).await {
+            drop(tm);
             self.metrics.close_tunnel(name, ty);
             // #4: a kicked tunnel stops being probed or gated.
             self.note_health_closed(name).await;
+            // #10: a pushed tunnel also lives in the client's
+            // table; tell the client to drop its entry, or the name
+            // stays occupied there and the health probe idles. A
+            // config tunnel keeps the historical kick semantics
+            // (server side only — the client re-registers it on
+            // reconnect, and `--watch` still owns it meanwhile).
+            if origin == Some(TunnelOrigin::Pushed) && self.supports_push() {
+                let msg = Message::PushTunnel(PushTunnel {
+                    request_id: orbien_core::auth::new_nonce()[..16].to_string(),
+                    action: PushAction::Remove,
+                    tunnel: NewTunnel {
+                        tunnel_name: name.to_string(),
+                        ..Default::default()
+                    },
+                });
+                if let Some(ref mut w) = *self.writer.lock().await {
+                    let _ = msg::write_msg(w, &msg).await;
+                }
+            }
             tracing::info!(
                 session_id = %self.session_id,
                 tunnel = %name,
@@ -559,6 +803,13 @@ impl Control {
                     .await
                     .map_err(|_| anyhow!("tunnel operation queue closed"))?,
                 Message::Ping(p) => self.handle_ping(p).await?,
+                // #10: the client's rejection of a server push. A
+                // response without a request id is not something a
+                // client ever legitimately sends — that stays an
+                // unexpected message.
+                Message::NewTunnelResp(resp) if !resp.request_id.is_empty() => {
+                    self.complete_pending_rejection(&resp);
+                }
                 // #4: a health report is a state update, not an error:
                 // a bad one is logged and dropped inside the handler,
                 // the session is not kicked and the counter below is
@@ -608,6 +859,8 @@ impl Control {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        // #10: no push result will arrive on a closing session.
+        self.fail_all_pending();
         self.shutdown_notify.notify_waiters();
         self.data_notify.notify_waiters();
         {
@@ -682,6 +935,26 @@ impl Control {
     }
 }
 
+/// Map a client push rejection to the API error (#10). The client
+/// prefixes its reasons: `already_exists:` → 409, `not_allowed:` →
+/// 403; anything else is a 422. The prefix is stripped from the
+/// message the API caller sees.
+fn push_rejection_error(error: &str) -> PushError {
+    if let Some(msg) = error.strip_prefix("already_exists: ") {
+        PushError::Conflict(msg.to_string())
+    } else if let Some(msg) = error.strip_prefix("not_allowed: ") {
+        PushError::Rejected {
+            status: 403,
+            message: msg.to_string(),
+        }
+    } else {
+        PushError::Rejected {
+            status: 422,
+            message: error.to_string(),
+        }
+    }
+}
+
 /// A Control far enough to register tunnels and run the read loop:
 /// built by hand instead of through register_control, which needs a
 /// live login. Returns the duplex peer too: dropping it breaks the
@@ -724,7 +997,7 @@ pub(crate) fn test_control(session_id: &str) -> (Arc<Control>, tokio::io::Duplex
 
 #[cfg(test)]
 mod tests {
-    use super::test_control;
+    use super::{test_control, Control};
     use orbien_core::msg::{self, CloseTunnel, Message, NewTunnel, Ping};
     use std::sync::Arc;
     use std::time::Duration;
@@ -844,6 +1117,364 @@ mod tests {
         assert_eq!(summaries[0].remote_addr, format!(":{p2}"));
 
         control.shutdown().await;
+        let _ = run.await;
+    }
+
+    // ── #10: server push ────────────────────────────────────────────────
+    //
+    // The duplex peer plays the client: it reads the `PushTunnel`
+    // and answers the way a real client does — `NewTunnel` with
+    // the request id to accept, `NewTunnelResp` with the request
+    // id to refuse.
+
+    use super::{PushError, TunnelOrigin};
+    use orbien_core::msg::{NewTunnelResp, PushAction, PushTunnel, CAPABILITY_PUSH_TUNNEL_V1};
+
+    fn test_control_push(session_id: &str) -> (Arc<Control>, DuplexStream) {
+        let (mut control, peer) = test_control(session_id);
+        Arc::get_mut(&mut control)
+            .expect("fresh control is uniquely owned")
+            .set_capabilities(vec![CAPABILITY_PUSH_TUNNEL_V1.to_string()]);
+        (control, peer)
+    }
+
+    async fn read_push(peer: &mut DuplexStream) -> PushTunnel {
+        match read_non_pool(peer).await {
+            Message::PushTunnel(p) => p,
+            other => panic!("expected PushTunnel, got {other:?}"),
+        }
+    }
+
+    /// Answer a push the way an accepting client does.
+    async fn accept_push(peer: &mut DuplexStream, push: &PushTunnel) {
+        let mut nt = push.tunnel.clone();
+        nt.request_id = push.request_id.clone();
+        msg::write_msg(peer, &Message::NewTunnel(nt)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_create_registers_and_completes() {
+        let (control, mut peer) = test_control_push("sess-push-create");
+        let run = tokio::spawn(Arc::clone(&control).run());
+        let port = free_port().await;
+
+        let pusher = {
+            let control = Arc::clone(&control);
+            tokio::spawn(async move {
+                control
+                    .push_tunnel(PushAction::Create, tcp_tunnel("web", port))
+                    .await
+            })
+        };
+        let push = read_push(&mut peer).await;
+        assert_eq!(push.action, PushAction::Create);
+        assert_eq!(push.tunnel.tunnel_name, "web");
+        accept_push(&mut peer, &push).await;
+
+        let remote = pusher.await.unwrap().expect("push succeeds");
+        assert_eq!(remote, format!(":{port}"));
+        assert!(control.has_tunnel("web").await);
+        assert_eq!(
+            control.tunnel_origin("web").await,
+            Some(TunnelOrigin::Pushed)
+        );
+        // The client also gets its NewTunnelResp, request id echoed.
+        match read_non_pool(&mut peer).await {
+            Message::NewTunnelResp(resp) => {
+                assert!(resp.error.is_empty(), "{}", resp.error);
+                assert_eq!(resp.request_id, push.request_id);
+            }
+            other => panic!("expected NewTunnelResp, got {other:?}"),
+        }
+
+        control.shutdown().await;
+        let _ = run.await;
+    }
+
+    #[tokio::test]
+    async fn push_client_rejection_maps_to_status() {
+        let (control, mut peer) = test_control_push("sess-push-reject");
+        let run = tokio::spawn(Arc::clone(&control).run());
+        let port = free_port().await;
+
+        for (wire, status) in [
+            ("not_allowed: this client has not enabled allowServerTunnels", 403),
+            ("already_exists: tunnel web", 409),
+        ] {
+            let pusher = {
+                let control = Arc::clone(&control);
+                tokio::spawn(async move {
+                    control
+                        .push_tunnel(PushAction::Create, tcp_tunnel("web", port))
+                        .await
+                })
+            };
+            let push = read_push(&mut peer).await;
+            msg::write_msg(
+                &mut peer,
+                &Message::NewTunnelResp(NewTunnelResp {
+                    tunnel_name: "web".into(),
+                    remote_addr: String::new(),
+                    error: wire.into(),
+                    request_id: push.request_id.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+            let err = pusher.await.unwrap().expect_err("push refused");
+            assert_eq!(err.http_status(), status, "{err}");
+            assert!(!err.to_string().contains("not_allowed:"), "{err}");
+            assert!(!control.has_tunnel("web").await);
+        }
+
+        control.shutdown().await;
+        let _ = run.await;
+    }
+
+    /// Capability gate: a client that never advertised
+    /// `push-tunnel-v1` gets no `PushTunnel` at all (its codec
+    /// would treat the unknown type as a read error and reconnect
+    /// in a loop) — the API error is the whole result.
+    #[tokio::test]
+    async fn push_without_capability_sends_nothing() {
+        let (control, mut peer) = test_control("sess-push-old");
+        let run = tokio::spawn(Arc::clone(&control).run());
+        let port = free_port().await;
+
+        let err = control
+            .push_tunnel(PushAction::Create, tcp_tunnel("web", port))
+            .await
+            .expect_err("old client cannot be pushed to");
+        assert!(matches!(err, PushError::NotSupported), "{err:?}");
+        assert_eq!(err.http_status(), 501);
+        // Nothing but pool requests reaches the client.
+        let got = tokio::time::timeout(Duration::from_millis(300), read_non_pool(&mut peer)).await;
+        assert!(got.is_err(), "a message was sent to an old client");
+
+        control.shutdown().await;
+        let _ = run.await;
+    }
+
+    /// One pending push per name; a client's own registration of
+    /// the same name (empty request id) never completes the push —
+    /// and then the create-only backstop refuses the push's
+    /// registration because the name is now taken.
+    #[tokio::test]
+    async fn push_concurrent_same_name_and_own_registration_isolation() {
+        let (control, mut peer) = test_control_push("sess-push-race");
+        let run = tokio::spawn(Arc::clone(&control).run());
+        let (p1, p2) = (free_port().await, free_port().await);
+
+        let pusher = {
+            let control = Arc::clone(&control);
+            tokio::spawn(async move {
+                control
+                    .push_tunnel(PushAction::Create, tcp_tunnel("web", p1))
+                    .await
+            })
+        };
+        let push = read_push(&mut peer).await;
+
+        // Second push for the same name: refused at once.
+        let err = control
+            .push_tunnel(PushAction::Replace, tcp_tunnel("web", p2))
+            .await
+            .expect_err("second in-flight push must conflict");
+        assert!(matches!(err, PushError::Conflict(_)), "{err:?}");
+
+        // The client's own registration of the same name registers
+        // as a config tunnel and does not complete the push.
+        msg::write_msg(&mut peer, &Message::NewTunnel(tcp_tunnel("web", p2)))
+            .await
+            .unwrap();
+        match read_non_pool(&mut peer).await {
+            Message::NewTunnelResp(resp) => assert!(resp.error.is_empty(), "{}", resp.error),
+            other => panic!("expected NewTunnelResp, got {other:?}"),
+        }
+        assert_eq!(
+            control.tunnel_origin("web").await,
+            Some(TunnelOrigin::Config)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!pusher.is_finished(), "own registration completed the push");
+
+        // Now the client answers the push: create-only refuses
+        // because the name is taken, and the config tunnel stays.
+        accept_push(&mut peer, &push).await;
+        let err = pusher.await.unwrap().expect_err("create over taken name");
+        assert!(matches!(err, PushError::Conflict(_)), "{err:?}");
+        assert_eq!(err.http_status(), 409);
+        let summaries = control.tunnel_summaries().await;
+        assert_eq!(summaries[0].remote_addr, format!(":{p2}"));
+        assert_eq!(summaries[0].origin, "config");
+
+        control.shutdown().await;
+        let _ = run.await;
+    }
+
+    #[tokio::test]
+    async fn push_timeout_then_late_reply_is_harmless() {
+        let (control, mut peer) = test_control_push("sess-push-timeout");
+        let run = tokio::spawn(Arc::clone(&control).run());
+        let port = free_port().await;
+
+        let pusher = {
+            let control = Arc::clone(&control);
+            tokio::spawn(async move {
+                control
+                    .push_tunnel_timeout(
+                        PushAction::Create,
+                        tcp_tunnel("web", port),
+                        Duration::from_millis(200),
+                    )
+                    .await
+            })
+        };
+        let push = read_push(&mut peer).await;
+        let err = pusher.await.unwrap().expect_err("push times out");
+        assert!(matches!(err, PushError::Timeout), "{err:?}");
+        assert_eq!(err.http_status(), 504);
+
+        // The late answer still registers (the client did its
+        // part) but completes nothing; origin falls back to config
+        // because the pending entry is gone (documented race).
+        accept_push(&mut peer, &push).await;
+        match read_non_pool(&mut peer).await {
+            Message::NewTunnelResp(resp) => assert!(resp.error.is_empty(), "{}", resp.error),
+            other => panic!("expected NewTunnelResp, got {other:?}"),
+        }
+        assert!(control.has_tunnel("web").await);
+
+        control.shutdown().await;
+        let _ = run.await;
+    }
+
+    /// Deleting a pushed tunnel notifies the client to drop its
+    /// entry; deleting a config tunnel sends nothing (kick
+    /// semantics). Pushed tunnels also die with the session.
+    #[tokio::test]
+    async fn delete_pushed_notifies_client_and_session_end_drops_it() {
+        let (control, mut peer) = test_control_push("sess-push-delete");
+        let run = tokio::spawn(Arc::clone(&control).run());
+        let (p1, p2) = (free_port().await, free_port().await);
+
+        // A config tunnel and a pushed tunnel side by side.
+        msg::write_msg(&mut peer, &Message::NewTunnel(tcp_tunnel("cfg", p1)))
+            .await
+            .unwrap();
+        match read_non_pool(&mut peer).await {
+            Message::NewTunnelResp(resp) => assert!(resp.error.is_empty(), "{}", resp.error),
+            other => panic!("expected NewTunnelResp, got {other:?}"),
+        }
+        let pusher = {
+            let control = Arc::clone(&control);
+            tokio::spawn(async move {
+                control
+                    .push_tunnel(PushAction::Create, tcp_tunnel("web", p2))
+                    .await
+            })
+        };
+        let push = read_push(&mut peer).await;
+        accept_push(&mut peer, &push).await;
+        pusher.await.unwrap().expect("push succeeds");
+        let _ = read_non_pool(&mut peer).await; // NewTunnelResp
+
+        // Kick the config tunnel: no message to the client.
+        assert!(control.kick_tunnel("cfg").await);
+        let got = tokio::time::timeout(Duration::from_millis(300), read_non_pool(&mut peer)).await;
+        assert!(got.is_err(), "config kick must not notify the client");
+
+        // Kick the pushed tunnel: a remove push follows.
+        assert!(control.kick_tunnel("web").await);
+        let remove = read_push(&mut peer).await;
+        assert_eq!(remove.action, PushAction::Remove);
+        assert_eq!(remove.tunnel.tunnel_name, "web");
+        assert!(!control.has_tunnel("web").await);
+
+        // A pushed tunnel still live at session end is dropped
+        // with the session (nothing persists server-side).
+        let pusher = {
+            let control = Arc::clone(&control);
+            tokio::spawn(async move {
+                control
+                    .push_tunnel(PushAction::Create, tcp_tunnel("gone", p2))
+                    .await
+            })
+        };
+        let push = read_push(&mut peer).await;
+        accept_push(&mut peer, &push).await;
+        pusher.await.unwrap().expect("push succeeds");
+        control.shutdown().await;
+        let _ = run.await;
+        assert!(!control.has_tunnel("gone").await);
+    }
+
+    /// A failed replace (new port cannot bind) reports the
+    /// registration error and keeps the old pushed tunnel.
+    #[tokio::test]
+    async fn push_replace_failure_keeps_old_tunnel() {
+        let (control, mut peer) = test_control_push("sess-push-replace");
+        let run = tokio::spawn(Arc::clone(&control).run());
+        let port = free_port().await;
+        let blocker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blocked = blocker.local_addr().unwrap().port();
+
+        let pusher = {
+            let control = Arc::clone(&control);
+            tokio::spawn(async move {
+                control
+                    .push_tunnel(PushAction::Create, tcp_tunnel("web", port))
+                    .await
+            })
+        };
+        let push = read_push(&mut peer).await;
+        accept_push(&mut peer, &push).await;
+        pusher.await.unwrap().expect("create succeeds");
+        let _ = read_non_pool(&mut peer).await;
+
+        let pusher = {
+            let control = Arc::clone(&control);
+            tokio::spawn(async move {
+                control
+                    .push_tunnel(PushAction::Replace, tcp_tunnel("web", blocked))
+                    .await
+            })
+        };
+        let push = read_push(&mut peer).await;
+        accept_push(&mut peer, &push).await;
+        let err = pusher.await.unwrap().expect_err("replace cannot bind");
+        assert_eq!(err.http_status(), 422, "{err}");
+        assert!(control.has_tunnel("web").await);
+        assert_eq!(
+            control.tunnel_origin("web").await,
+            Some(TunnelOrigin::Pushed)
+        );
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("old pushed tunnel still accepts");
+
+        drop(blocker);
+        control.shutdown().await;
+        let _ = run.await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_fails_pending_push() {
+        let (control, mut peer) = test_control_push("sess-push-shutdown");
+        let run = tokio::spawn(Arc::clone(&control).run());
+        let port = free_port().await;
+        let pusher = {
+            let control = Arc::clone(&control);
+            tokio::spawn(async move {
+                control
+                    .push_tunnel(PushAction::Create, tcp_tunnel("web", port))
+                    .await
+            })
+        };
+        let _push = read_push(&mut peer).await;
+        control.shutdown().await;
+        let err = pusher.await.unwrap().expect_err("session ended");
+        assert!(matches!(err, PushError::SessionClosed), "{err:?}");
         let _ = run.await;
     }
 }

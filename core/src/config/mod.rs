@@ -8,8 +8,8 @@ pub use check::{
 };
 
 pub use client::{
-    ClientConfig, ClientTlsConfig, HealthCheckConfig, PluginConfig, PluginRequestHeaders,
-    TransportConfig, TunnelConfig, TunnelTransportConfig,
+    allow_list_allows, AllowTarget, ClientConfig, ClientTlsConfig, HealthCheckConfig,
+    PluginConfig, PluginRequestHeaders, TransportConfig, TunnelConfig, TunnelTransportConfig,
 };
 pub use env::{contains_env_placeholders, expand_env_placeholders};
 pub use server::{

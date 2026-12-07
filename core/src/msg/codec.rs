@@ -35,7 +35,8 @@ const MAX_MSG_SIZE: u32 = 256 * 1024;
 pub fn max_bytes_for_type(type_byte: u8) -> u32 {
     match type_byte {
         TYPE_LOGIN | TYPE_NEW_DATA_CONN => 4 * 1024,
-        TYPE_NEW_TUNNEL => 64 * 1024,
+        // PushTunnel embeds a whole NewTunnel (#10), same cap.
+        TYPE_NEW_TUNNEL | TYPE_PUSH_TUNNEL => 64 * 1024,
         TYPE_UDP_PACKET => MAX_MSG_SIZE,
         _ => 1024,
     }
@@ -62,6 +63,7 @@ pub async fn write_msg<W: AsyncWrite + Unpin>(
         Message::UdpPacket(m) => serde_json::to_vec(m)?,
         Message::KickOut(m) => serde_json::to_vec(m)?,
         Message::HealthReport(m) => serde_json::to_vec(m)?,
+        Message::PushTunnel(m) => serde_json::to_vec(m)?,
         Message::P2pReq(m) => serde_json::to_vec(m)?,
         Message::P2pInfo(m) => serde_json::to_vec(m)?,
         Message::P2pAddr(m) => serde_json::to_vec(m)?,
@@ -131,6 +133,7 @@ pub async fn read_msg_with_limits<R: AsyncRead + Unpin, F: Fn(u8) -> u32>(
         TYPE_UDP_PACKET => Message::UdpPacket(serde_json::from_slice(&buf)?),
         TYPE_KICK_OUT => Message::KickOut(serde_json::from_slice(&buf)?),
         TYPE_HEALTH_REPORT => Message::HealthReport(serde_json::from_slice(&buf)?),
+        TYPE_PUSH_TUNNEL => Message::PushTunnel(serde_json::from_slice(&buf)?),
         TYPE_P2P_REQ => Message::P2pReq(serde_json::from_slice(&buf)?),
         TYPE_P2P_INFO => Message::P2pInfo(serde_json::from_slice(&buf)?),
         TYPE_P2P_ADDR => Message::P2pAddr(serde_json::from_slice(&buf)?),
@@ -172,6 +175,7 @@ mod tests {
             Message::UdpPacket(m) => serde_json::to_vec(m).unwrap(),
             Message::KickOut(m) => serde_json::to_vec(m).unwrap(),
             Message::HealthReport(m) => serde_json::to_vec(m).unwrap(),
+            Message::PushTunnel(m) => serde_json::to_vec(m).unwrap(),
             Message::P2pReq(m) => serde_json::to_vec(m).unwrap(),
             Message::P2pInfo(m) => serde_json::to_vec(m).unwrap(),
             Message::P2pAddr(m) => serde_json::to_vec(m).unwrap(),
@@ -227,8 +231,46 @@ mod tests {
             bandwidth_limit_side: "client".into(),
             max_connections: 100,
             health_check: None,
+            request_id: String::new(),
         }))
         .await;
+    }
+
+    /// #10: a push roundtrips with its embedded tunnel and request
+    /// id; an old payload without `request_id` still deserialises
+    /// (empty = client-initiated), and an empty request id is not
+    /// serialised, so old peers see the payload they always did.
+    #[tokio::test]
+    async fn push_tunnel_roundtrip_and_request_id_compat() {
+        let tunnel = NewTunnel {
+            tunnel_name: "web".into(),
+            protocol: "tcp".into(),
+            remote_port: 18080,
+            local_ip: "127.0.0.1".into(),
+            local_port: 8080,
+            request_id: "req-1".into(),
+            ..Default::default()
+        };
+        roundtrip(Message::PushTunnel(PushTunnel {
+            request_id: "req-1".into(),
+            action: PushAction::Replace,
+            tunnel: tunnel.clone(),
+        }))
+        .await;
+
+        let old = r#"{"tunnel_name":"web","protocol":"tcp","remote_port":18080}"#;
+        let nt: NewTunnel = serde_json::from_str(old).unwrap();
+        assert!(nt.request_id.is_empty());
+        let json = serde_json::to_string(&NewTunnel {
+            tunnel_name: "web".into(),
+            protocol: "tcp".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!json.contains("request_id"), "empty request_id leaked: {json}");
+        let resp: NewTunnelResp =
+            serde_json::from_str(r#"{"tunnel_name":"web","remote_addr":":18080"}"#).unwrap();
+        assert!(resp.request_id.is_empty());
     }
 
     #[tokio::test]
@@ -404,6 +446,10 @@ mod tests {
         assert_eq!(max_bytes_for_type(TYPE_LOGIN), 4 * 1024);
         assert_eq!(max_bytes_for_type(TYPE_NEW_DATA_CONN), 4 * 1024);
         assert_eq!(max_bytes_for_type(TYPE_NEW_TUNNEL), 64 * 1024);
+        // #10: PushTunnel embeds a NewTunnel, same cap — without
+        // this it would fall through to the 1 KiB default and a
+        // normal push would be rejected as too large.
+        assert_eq!(max_bytes_for_type(TYPE_PUSH_TUNNEL), 64 * 1024);
         assert_eq!(max_bytes_for_type(TYPE_UDP_PACKET), MAX_MSG_SIZE);
         for t in [
             TYPE_LOGIN_RESP,

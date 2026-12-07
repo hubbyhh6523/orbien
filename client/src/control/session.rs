@@ -3,14 +3,17 @@ use crate::control::p2p::{run_p2p_tcp_session, run_p2p_udp_session};
 use crate::health::{self, CAPABILITY_HEALTH_REPORT_V1};
 use crate::sanitize::sanitize_for_logging;
 use crate::session_id;
-use crate::tunnel::TunnelManager;
+use crate::tunnel::{TunnelManager, TunnelOrigin};
 use crate::watch::{OpOutcome, WatchCtx, WatchOp};
 use anyhow::{anyhow, Result};
 use orbien_core::auth;
-use orbien_core::config::{ClientConfig, TunnelConfig};
+use orbien_core::config::{
+    allow_list_allows, AllowTarget, ClientConfig, TunnelConfig, TunnelTransportConfig,
+};
 use orbien_core::msg::{
     self, CloseTunnel, HealthReport, Login, Message, MessageReadError, NewDataConn, NewTunnel,
-    P2pAddr, P2pInfo, P2pReady, Ping,
+    NewTunnelResp, P2pAddr, P2pInfo, P2pReady, Ping, PushAction, PushTunnel,
+    CAPABILITY_PUSH_TUNNEL_V1,
 };
 use orbien_core::p2p::{
     parse_candidates, punch, query_public_addrs, HolePunchConfig, HolePunchResult,
@@ -100,9 +103,19 @@ pub struct Control {
     data_conns_in_flight: AtomicUsize,
     on_tunnel_remote: OnTunnelRemote,
     last_pong_unix: AtomicI64,
-    /// `--watch` ops awaiting the server's `NewTunnelResp`, by tunnel name.
-    /// A login-time registration has no waiter and takes the old path.
+    /// `--watch` ops awaiting the server's `NewTunnelResp`, keyed by
+    /// `name:<tunnel>`; server pushes (#10) wait under
+    /// `req:<request_id>` so a push result and a watch result for
+    /// the same tunnel name can never complete each other. A
+    /// login-time registration has no waiter and takes the old path.
     resp_waiters: Mutex<HashMap<String, oneshot::Sender<OpOutcome>>>,
+    /// Serializes `--watch` applies and server-push applies (#10),
+    /// so the two can never interleave on the same tunnel name
+    /// (config-wins is decided by whichever runs second, whole).
+    apply_lock: Mutex<()>,
+    /// #10: parsed `serverTunnelAllowList`, attached to every
+    /// pushed entry for the connect-time target check.
+    push_allow_list: Arc<Vec<AllowTarget>>,
     /// `--watch` op channel, if `--watch` is on. `None` while no op can
     /// arrive (watch off); the receiver is consumed by `reader_loop`.
     watch_rx: Mutex<Option<mpsc::Receiver<WatchOp>>>,
@@ -160,9 +173,14 @@ impl Control {
         let client_nonce = auth::new_nonce();
         let hostname = hostname();
         let timestamp = now_secs();
+        // #10: push-tunnel-v1 is advertised whether or not the
+        // opt-in is on — advertisement means protocol support, and
+        // a push to an opted-out client is rejected with a clear
+        // error instead of looking like an old client.
         let capabilities = vec![
             CAPABILITY_CHALLENGE_AUTH_V1.to_string(),
             CAPABILITY_HEALTH_REPORT_V1.to_string(),
+            CAPABILITY_PUSH_TUNNEL_V1.to_string(),
         ];
         // #11: prove possession of the previous session's secret when
         // resuming its id. Without a stored secret (or with a wrong one)
@@ -288,6 +306,8 @@ impl Control {
             on_tunnel_remote,
             last_pong_unix: AtomicI64::new(now_secs()),
             resp_waiters: Mutex::new(HashMap::new()),
+            apply_lock: Mutex::new(()),
+            push_allow_list: Arc::new(cfg.server_tunnel_targets()),
             watch_rx: Mutex::new(watch_rx),
             on_remote_removed,
             health_supported,
@@ -502,6 +522,10 @@ impl Control {
     // server's reply never stalls the control stream.
 
     async fn apply_watch_op(self: Arc<Self>, op: WatchOp) {
+        // #10: one apply at a time across watch ops and server
+        // pushes, so a config-wins overwrite and a push of the same
+        // name cannot interleave halfway.
+        let _guard = self.apply_lock.lock().await;
         match op {
             WatchOp::Add { tunnel, done } => {
                 let outcome = self.apply_add(&tunnel).await;
@@ -547,8 +571,17 @@ impl Control {
             Ok(m) => m,
             Err(e) => return OpOutcome::Failed(e.to_string()),
         };
+        // #10: config wins over a pushed tunnel of the same name —
+        // the insert below overwrites it. Snapshot it first so a
+        // rejected registration restores the pushed tunnel instead
+        // of leaving the name empty locally while the server still
+        // has the pushed registration.
+        let replaced = self.tunnels.get(&tunnel.name);
         self.tunnels.insert(entry);
-        match self.send_new_tunnel_and_wait(&msg, &tunnel.name).await {
+        match self
+            .send_new_tunnel_and_wait(&msg, &format!("name:{}", tunnel.name))
+            .await
+        {
             Ok(()) => {
                 tracing::info!(name = %tunnel.name, "watch: tunnel added");
                 // #4: a newly added tunnel starts probing like one
@@ -557,9 +590,17 @@ impl Control {
                 OpOutcome::Applied
             }
             Err(reason) => {
-                // The server never registered it; drop the local entry so
-                // the manager matches the server again.
-                self.tunnels.remove(&tunnel.name);
+                // The server never registered it; restore whatever
+                // the insert replaced (a pushed tunnel, #10) or drop
+                // the local entry so the manager matches the server.
+                match replaced {
+                    Some(old) => {
+                        self.tunnels.insert_keep_udp(old).await;
+                    }
+                    None => {
+                        self.tunnels.remove(&tunnel.name);
+                    }
+                }
                 OpOutcome::Failed(reason)
             }
         }
@@ -603,7 +644,10 @@ impl Control {
         // Swap the entry in, keeping an in-flight UDP relay running to the
         // old backend (new data connections use the new one).
         self.tunnels.insert_keep_udp(entry).await;
-        match self.send_new_tunnel_and_wait(&msg, &new.name).await {
+        match self
+            .send_new_tunnel_and_wait(&msg, &format!("name:{}", new.name))
+            .await
+        {
             Ok(()) => {
                 tracing::info!(name = %new.name, "watch: tunnel modified");
                 // #4: restart the probe only when the probed definition
@@ -638,7 +682,8 @@ impl Control {
                 match new_tunnel_msg(old) {
                     Ok(old_msg) => {
                         if let Err(restore_err) =
-                            self.send_new_tunnel_and_wait(&old_msg, &old.name).await
+                            self.send_new_tunnel_and_wait(&old_msg, &format!("name:{}", old.name))
+                                .await
                         {
                             tracing::error!(
                                 name = %old.name,
@@ -664,22 +709,26 @@ impl Control {
     /// timeout). The waiter is registered before sending so a fast reply
     /// cannot be missed. A reply that arrives after the timeout finds no
     /// waiter and takes the login-time path in `reader_loop` — harmless.
+    /// `waiter_key` is `name:<tunnel>` for `--watch` ops and
+    /// `req:<request_id>` for server pushes (#10); `reader_loop`
+    /// completes a waiter by request id when the response carries
+    /// one, by name otherwise, so the two never cross-complete.
     async fn send_new_tunnel_and_wait(
         &self,
         msg: &Message,
-        tunnel_name: &str,
+        waiter_key: &str,
     ) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         self.resp_waiters
             .lock()
             .await
-            .insert(tunnel_name.to_owned(), tx);
+            .insert(waiter_key.to_owned(), tx);
         let send_result = {
             let mut writer = self.writer.lock().await;
             msg::write_msg(&mut *writer, msg).await
         };
         if let Err(e) = send_result {
-            self.resp_waiters.lock().await.remove(tunnel_name);
+            self.resp_waiters.lock().await.remove(waiter_key);
             return Err(format!("failed to send NewTunnel: {e}"));
         }
         match tokio::time::timeout(WATCH_OP_RESP_TIMEOUT, rx).await {
@@ -687,11 +736,166 @@ impl Control {
             Ok(Ok(OpOutcome::Failed(reason))) => Err(reason),
             Ok(Err(_)) => Err("server reply channel closed".into()),
             Err(_) => {
-                self.resp_waiters.lock().await.remove(tunnel_name);
+                self.resp_waiters.lock().await.remove(waiter_key);
                 Err(format!(
                     "timed out after {WATCH_OP_RESP_TIMEOUT:?} waiting for the server's reply"
                 ))
             }
+        }
+    }
+
+    // ── Server-pushed tunnels (#10) ─────────────────────────────────────
+    //
+    // The server asks this client to register/replace/remove a
+    // tunnel. The client is the last line of defence: the opt-in,
+    // the config-name ownership and the target allow-list are all
+    // enforced here, whatever the API caller asked for. An accepted
+    // create/replace answers with the normal `NewTunnel` carrying
+    // the push's request id, so server-side policy checks run in
+    // the usual registration path; a refused push answers with a
+    // `NewTunnelResp` carrying the request id and a prefixed error
+    // (`not_allowed: …` / `already_exists: …`) the API maps to an
+    // HTTP status. Pushed tunnels live only in the tunnel table:
+    // they end with the session and are never written to the config
+    // file, so a reconnect (or a desktop save-restart) drops them
+    // and the automation must push again.
+
+    async fn apply_push(self: Arc<Self>, push: PushTunnel) {
+        let _guard = self.apply_lock.lock().await;
+        let name = push.tunnel.tunnel_name.clone();
+        if push.action == PushAction::Remove {
+            // Fire-and-forget: the server already dropped its side.
+            // Only a pushed entry is removed — a config tunnel of
+            // the same name is the operator's, not the API's.
+            if self.tunnels.origin_of(&name) == Some(TunnelOrigin::Pushed) {
+                self.tunnels.remove(&name);
+                self.stop_health_probe(&name);
+                (self.on_remote_removed)(name.clone());
+                tracing::info!(name = %sanitize_for_logging(&name), "push: tunnel removed");
+            } else {
+                tracing::debug!(
+                    name = %sanitize_for_logging(&name),
+                    "push: remove for a tunnel that is not pushed here; ignoring"
+                );
+            }
+            return;
+        }
+
+        let existing = self.tunnels.origin_of(&name);
+        let tunnel_cfg = match validate_push(
+            self.cfg.allow_server_tunnels,
+            push.action,
+            &push.tunnel,
+            existing,
+        ) {
+            Ok(cfg) => cfg,
+            Err(reason) => {
+                self.reject_push(&push, reason).await;
+                return;
+            }
+        };
+        // Early allow-list check on the resolved target, so a push
+        // pointing outside the list fails at the API instead of at
+        // the first visitor. The connect-time check in the tunnel
+        // manager is the one that cannot be bypassed by DNS changes.
+        match tokio::net::lookup_host(tunnel_cfg.service.trim()).await {
+            Ok(addrs) => {
+                if !addrs.into_iter().any(|a| allow_list_allows(&self.push_allow_list, a)) {
+                    self.reject_push(
+                        &push,
+                        format!(
+                            "not_allowed: target {} is outside the serverTunnelAllowList",
+                            tunnel_cfg.service.trim()
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            }
+            Err(e) => {
+                self.reject_push(
+                    &push,
+                    format!(
+                        "not_allowed: cannot resolve target {}: {e}",
+                        tunnel_cfg.service.trim()
+                    ),
+                )
+                .await;
+                return;
+            }
+        }
+        let entry = match self
+            .tunnels
+            .build_pushed_entry(&tunnel_cfg, Arc::clone(&self.push_allow_list))
+        {
+            Ok(e) => e,
+            Err(e) => {
+                self.reject_push(&push, format!("not_allowed: invalid tunnel: {e}"))
+                    .await;
+                return;
+            }
+        };
+        // Snapshot a replaced pushed entry so a rejected
+        // registration restores it (the server kept the old tunnel
+        // on a failed replace, #10 slice 1).
+        let replaced = self.tunnels.get(&name);
+        self.tunnels.insert_keep_udp(entry).await;
+        let mut nt = push.tunnel.clone();
+        nt.request_id = push.request_id.clone();
+        let msg = Message::NewTunnel(nt);
+        match self
+            .send_new_tunnel_and_wait(&msg, &format!("req:{}", push.request_id))
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(
+                    name = %sanitize_for_logging(&name),
+                    action = ?push.action,
+                    "push: tunnel registered"
+                );
+                if tunnel_cfg.health_check.is_some() {
+                    self.start_health_probe(&tunnel_cfg);
+                } else {
+                    self.stop_health_probe(&name);
+                }
+            }
+            Err(reason) => {
+                tracing::error!(
+                    name = %sanitize_for_logging(&name),
+                    reason = %sanitize_for_logging(&reason),
+                    "push: registration failed; rolling back local entry"
+                );
+                match replaced {
+                    Some(old) => {
+                        self.tunnels.insert_keep_udp(old).await;
+                    }
+                    None => {
+                        self.tunnels.remove(&name);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Answer a refused push with a `NewTunnelResp` carrying the
+    /// request id, so the API caller gets the reason instead of a
+    /// timeout. The reason never contains a secret: it is built
+    /// from the tunnel name, protocol and target address only.
+    async fn reject_push(&self, push: &PushTunnel, reason: String) {
+        tracing::warn!(
+            name = %sanitize_for_logging(&push.tunnel.tunnel_name),
+            reason = %sanitize_for_logging(&reason),
+            "push: rejected"
+        );
+        let resp = Message::NewTunnelResp(NewTunnelResp {
+            tunnel_name: push.tunnel.tunnel_name.clone(),
+            remote_addr: String::new(),
+            error: reason,
+            request_id: push.request_id.clone(),
+        });
+        let mut writer = self.writer.lock().await;
+        if let Err(e) = msg::write_msg(&mut *writer, &resp).await {
+            tracing::warn!(error = %e, "push: failed to send rejection");
         }
     }
 
@@ -792,15 +996,19 @@ impl Control {
                     });
                 }
                 Message::NewTunnelResp(resp) => {
-                    // Complete a `--watch` op waiting on this reply, if
-                    // any. Login-time registrations have no waiter and take
+                    // Complete a `--watch` op or a server push waiting
+                    // on this reply, if any (#10): by request id when
+                    // the response carries one, by tunnel name
+                    // otherwise, so a push result never completes a
+                    // watch op of the same name or vice versa.
+                    // Login-time registrations have no waiter and take
                     // the old path below.
-                    if let Some(tx) = self
-                        .resp_waiters
-                        .lock()
-                        .await
-                        .remove(&resp.tunnel_name)
-                    {
+                    let waiter_key = if resp.request_id.is_empty() {
+                        format!("name:{}", resp.tunnel_name)
+                    } else {
+                        format!("req:{}", resp.request_id)
+                    };
+                    if let Some(tx) = self.resp_waiters.lock().await.remove(&waiter_key) {
                         let outcome = if resp.error.is_empty() {
                             OpOutcome::Applied
                         } else {
@@ -823,6 +1031,20 @@ impl Control {
                             "tunnel start failed"
                         );
                     }
+                }
+                Message::PushTunnel(push) => {
+                    // #10: apply on its own task — it waits for the
+                    // registration result, and the reader loop must
+                    // keep pumping control messages meanwhile (the
+                    // result itself arrives here).
+                    let ctl = Arc::clone(&self);
+                    let cancel = self.cancel.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {}
+                            _ = ctl.apply_push(push) => {}
+                        }
+                    });
                 }
                 Message::P2pInfo(info) => {
                     if let Err(e) = self.handle_p2p_info(info).await {
@@ -1265,6 +1487,116 @@ fn normalize_remote_addr(server: &str, remote_addr: &str) -> String {
     }
 }
 
+/// Validate one pushed tunnel definition and build the local
+/// `TunnelConfig` for it (#10). Pure over its inputs so the
+/// rejection matrix is unit-testable without a session. Errors
+/// carry the `not_allowed:` / `already_exists:` prefix the API
+/// maps to 403 / 409. The plugin is always `None`: `NewTunnel`
+/// has no plugin fields, so there is nothing a push could set —
+/// this is a fixed rule, not a default.
+fn validate_push(
+    allow_server_tunnels: bool,
+    action: PushAction,
+    np: &NewTunnel,
+    existing: Option<TunnelOrigin>,
+) -> Result<TunnelConfig, String> {
+    if !allow_server_tunnels {
+        return Err(
+            "not_allowed: this client has not enabled allowServerTunnels".into(),
+        );
+    }
+    match existing {
+        Some(TunnelOrigin::Config) => {
+            return Err(format!(
+                "not_allowed: tunnel {} is defined in the client config file",
+                np.tunnel_name
+            ));
+        }
+        Some(TunnelOrigin::Pushed) if action == PushAction::Create => {
+            return Err(format!("already_exists: tunnel {}", np.tunnel_name));
+        }
+        _ => {}
+    }
+    let protocol = np.protocol.trim().to_ascii_lowercase();
+    if !matches!(protocol.as_str(), "tcp" | "udp" | "http" | "https" | "tcpmux") {
+        return Err(format!(
+            "not_allowed: unsupported tunnel protocol {:?}",
+            np.protocol
+        ));
+    }
+    if matches!(protocol.as_str(), "tcp" | "udp" | "tcpmux")
+        && !(1..=65535).contains(&np.remote_port)
+    {
+        return Err(format!(
+            "not_allowed: remotePort is required for {protocol}"
+        ));
+    }
+    if matches!(protocol.as_str(), "http" | "https") && np.domains.is_empty() {
+        return Err(format!(
+            "not_allowed: domains is required for {protocol}"
+        ));
+    }
+    if !(1..=65535).contains(&np.local_port) {
+        return Err("not_allowed: localPort is required".into());
+    }
+    if !np.bandwidth.is_finite() || np.bandwidth < 0.0 {
+        return Err("not_allowed: invalid bandwidth".into());
+    }
+    if protocol == "udp" {
+        if np.health_check.is_some() {
+            return Err(
+                "not_allowed: healthCheck is not supported for udp tunnels".into(),
+            );
+        }
+        // The UDP forwarder dials a literal socket address; a
+        // hostname target could never be dialled (same rule as a
+        // config UDP tunnel's service).
+        if np.local_ip.trim().parse::<std::net::IpAddr>().is_err() {
+            return Err(
+                "not_allowed: udp target must be an IP address, not a hostname".into(),
+            );
+        }
+    }
+    let host = if np.local_ip.trim().is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        np.local_ip.trim().to_string()
+    };
+    let service = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{}", np.local_port)
+    } else {
+        format!("{host}:{}", np.local_port)
+    };
+    Ok(TunnelConfig {
+        name: np.tunnel_name.clone(),
+        protocol,
+        service,
+        remote_port: if (1..=65535).contains(&np.remote_port) {
+            np.remote_port as u16
+        } else {
+            0
+        },
+        domains: np.domains.clone(),
+        locations: np.locations.clone(),
+        basic_auth_user: np.basic_auth_user.clone(),
+        basic_auth_password: np.basic_auth_password.clone(),
+        host_header_rewrite: np.host_header_rewrite.clone(),
+        route_by_http_user: np.route_by_http_user.clone(),
+        transport: TunnelTransportConfig {
+            bandwidth: np.bandwidth,
+            bandwidth_limit_side: if np.bandwidth_limit_side.trim().is_empty() {
+                "client".into()
+            } else {
+                np.bandwidth_limit_side.clone()
+            },
+            proxy_protocol_version: String::new(),
+        },
+        plugin: None,
+        max_connections: np.max_connections,
+        health_check: np.health_check.clone(),
+    })
+}
+
 /// Build the `NewTunnel` message for one tunnel config, with the same
 /// validation `register_all_tunnels` applies at login. `--watch` adds and
 /// modifies share it so a bad definition is caught before the running
@@ -1663,5 +1995,65 @@ mod tests {
                 && !rendered.contains("P2P punch failed"),
             "TCP cancel path must not emit fallback-relay warning; got: {rendered}"
         );
+    }
+
+    /// #10: the push rejection matrix — opt-in off, config-owned
+    /// name, create over a pushed name, bad protocol/ports, UDP
+    /// hostname/health-check — and the accepted shape (plugin
+    /// always `None`, service built from local ip/port).
+    #[test]
+    fn validate_push_rejection_matrix() {
+        let np = |name: &str| NewTunnel {
+            tunnel_name: name.into(),
+            protocol: "tcp".into(),
+            remote_port: 18080,
+            local_ip: "127.0.0.1".into(),
+            local_port: 8080,
+            ..Default::default()
+        };
+        // Opt-in off (the default) refuses everything.
+        let err = validate_push(false, PushAction::Create, &np("web"), None).unwrap_err();
+        assert!(err.starts_with("not_allowed:"), "{err}");
+        assert!(err.contains("allowServerTunnels"), "{err}");
+        // A config-owned name can neither be created nor replaced.
+        for action in [PushAction::Create, PushAction::Replace] {
+            let err = validate_push(true, action, &np("web"), Some(TunnelOrigin::Config))
+                .unwrap_err();
+            assert!(err.starts_with("not_allowed:"), "{err}");
+        }
+        // Create over a pushed name conflicts; replace is fine.
+        let err = validate_push(true, PushAction::Create, &np("web"), Some(TunnelOrigin::Pushed))
+            .unwrap_err();
+        assert!(err.starts_with("already_exists:"), "{err}");
+        let cfg = validate_push(true, PushAction::Replace, &np("web"), Some(TunnelOrigin::Pushed))
+            .unwrap();
+        assert_eq!(cfg.service, "127.0.0.1:8080");
+        assert!(cfg.plugin.is_none(), "a push must never carry a plugin");
+        // Fresh create accepted; empty local ip means loopback.
+        let mut fresh = np("api");
+        fresh.local_ip = String::new();
+        let cfg = validate_push(true, PushAction::Create, &fresh, None).unwrap();
+        assert_eq!(cfg.service, "127.0.0.1:8080");
+        // Bad shapes.
+        let mut bad = np("x");
+        bad.protocol = "socks5".into();
+        assert!(validate_push(true, PushAction::Create, &bad, None).is_err());
+        let mut bad = np("x");
+        bad.remote_port = 0;
+        assert!(validate_push(true, PushAction::Create, &bad, None).is_err());
+        let mut bad = np("x");
+        bad.local_port = 0;
+        assert!(validate_push(true, PushAction::Create, &bad, None).is_err());
+        let mut bad = np("x");
+        bad.protocol = "http".into();
+        assert!(validate_push(true, PushAction::Create, &bad, None).is_err());
+        let mut bad = np("x");
+        bad.protocol = "udp".into();
+        bad.local_ip = "localhost".into();
+        assert!(validate_push(true, PushAction::Create, &bad, None).is_err());
+        let mut bad = np("x");
+        bad.protocol = "udp".into();
+        bad.health_check = Some(Default::default());
+        assert!(validate_push(true, PushAction::Create, &bad, None).is_err());
     }
 }

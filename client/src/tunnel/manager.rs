@@ -1,7 +1,7 @@
 use super::udp::run_udp_session;
 use crate::plugin::{self, ConnectionInfo, Plugin, PluginContext};
 use anyhow::{anyhow, Result};
-use orbien_core::config::{ClientConfig, TunnelConfig};
+use orbien_core::config::{allow_list_allows, AllowTarget, ClientConfig, TunnelConfig};
 use orbien_core::io;
 use orbien_core::limit::{self, maybe_limit, BandwidthLimitSide, BandwidthLimiter};
 use orbien_core::msg::StartDataConn;
@@ -15,6 +15,15 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, Mutex};
 
+/// Where a tunnel came from (#10). A name owned by the config file
+/// can never be taken over by a server push; a pushed tunnel ends
+/// with the session and is never written back to the config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunnelOrigin {
+    Config,
+    Pushed,
+}
+
 /// One registered tunnel. Cloneable so `handle_data_conn` can snapshot it
 /// under a short lock and work on the snapshot: `--watch` mutates the table
 /// from op tasks while data connections are served concurrently.
@@ -25,6 +34,11 @@ pub(crate) struct TunnelEntry {
     plugin: Option<Arc<dyn Plugin>>,
     proxy_protocol: Option<&'static str>,
     udp_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    origin: TunnelOrigin,
+    /// #10: for pushed tunnels, the targets this entry may dial,
+    /// checked against the resolved address at connect time. `None`
+    /// for config tunnels (the operator wrote the target themselves).
+    allow_list: Option<Arc<Vec<AllowTarget>>>,
 }
 
 pub struct TunnelManager {
@@ -57,6 +71,26 @@ impl TunnelManager {
     /// version) before the caller touches the running tunnel.
     pub fn build_entry(&self, p: &TunnelConfig) -> Result<TunnelEntry> {
         Self::build_entry_with_addrs(p, &self.server_addrs)
+    }
+
+    /// Build an entry for a server-pushed tunnel (#10). The caller
+    /// guarantees `p.plugin` is `None` (a push carries no plugin
+    /// fields); the allow-list travels with the entry so every dial
+    /// is checked against the resolved address.
+    pub fn build_pushed_entry(
+        &self,
+        p: &TunnelConfig,
+        allow_list: Arc<Vec<AllowTarget>>,
+    ) -> Result<TunnelEntry> {
+        let mut entry = Self::build_entry_with_addrs(p, &self.server_addrs)?;
+        entry.origin = TunnelOrigin::Pushed;
+        entry.allow_list = Some(allow_list);
+        Ok(entry)
+    }
+
+    /// Origin of the live entry `name`, if any (#10).
+    pub fn origin_of(&self, name: &str) -> Option<TunnelOrigin> {
+        self.get(name).map(|e| e.origin)
     }
 
     fn build_entry_with_addrs(
@@ -118,6 +152,8 @@ impl TunnelManager {
             plugin,
             proxy_protocol,
             udp_cancel: Arc::new(Mutex::new(None)),
+            origin: TunnelOrigin::Config,
+            allow_list: None,
         })
     }
 
@@ -168,8 +204,13 @@ impl TunnelManager {
 
     /// Local backend address for a tunnel, for the P2P attach path.
     /// The `--watch` modify path keeps this in sync with the live tunnel.
+    /// Pushed tunnels return `None` (#10): the P2P attach dials the
+    /// backend directly, bypassing the allow-list connect check, so
+    /// a pushed tunnel is never P2P-attached.
     pub fn service_of(&self, name: &str) -> Option<String> {
-        self.get(name).map(|e| e.cfg.service.trim().to_string())
+        self.get(name)
+            .filter(|e| e.origin == TunnelOrigin::Config)
+            .map(|e| e.cfg.service.trim().to_string())
     }
 
     pub async fn handle_data_conn(&self, start: &StartDataConn, data: DynStream) -> Result<()> {
@@ -223,7 +264,7 @@ impl TunnelManager {
                 entry.cfg.name
             ));
         }
-        let local = TcpStream::connect(&local_addr).await.map_err(|e| {
+        let local = dial_local(entry, &local_addr).await.map_err(|e| {
             anyhow!(
                 "dial local {} for tunnel {}: {}",
                 local_addr,
@@ -279,6 +320,18 @@ impl TunnelManager {
             .trim()
             .parse()
             .map_err(|e| anyhow!("invalid local udp service {}: {e}", entry.cfg.service))?;
+        // #10: a pushed UDP tunnel dials only allow-listed targets.
+        // The service is a literal socket address here (no DNS), so
+        // this check is the connect-time check.
+        if let Some(list) = &entry.allow_list {
+            if !allow_list_allows(list, local_addr) {
+                return Err(anyhow!(
+                    "pushed tunnel {} target {} is outside the serverTunnelAllowList",
+                    entry.cfg.name,
+                    local_addr
+                ));
+            }
+        }
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
         {
@@ -308,6 +361,41 @@ impl TunnelManager {
         .await
     }
 }
+/// Dial a tunnel's local backend. Config tunnels dial the service
+/// string as before. Pushed tunnels (#10) resolve it here and dial
+/// only addresses the allow-list permits — checking the name at
+/// push time is not enough, because DNS answers can change between
+/// the push and a visitor connection (rebinding). Every resolved
+/// address is filtered; the first allowed one that connects wins,
+/// mirroring `TcpStream::connect(&str)` trying each in turn.
+async fn dial_local(entry: &TunnelEntry, local_addr: &str) -> Result<TcpStream> {
+    let Some(list) = &entry.allow_list else {
+        return Ok(TcpStream::connect(local_addr).await?);
+    };
+    let resolved: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host(local_addr).await?.collect();
+    let mut last_err: Option<std::io::Error> = None;
+    let mut any_allowed = false;
+    for addr in resolved {
+        if !allow_list_allows(list, addr) {
+            continue;
+        }
+        any_allowed = true;
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if !any_allowed {
+        return Err(anyhow!(
+            "target {local_addr} resolves outside the serverTunnelAllowList"
+        ));
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow!("no address for {local_addr}")))
+}
+
 fn pick_cert_common_name(domains: &[String], tunnel_name: &str) -> String {
     for d in domains {
         let d = d.trim();

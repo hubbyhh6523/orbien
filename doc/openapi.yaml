@@ -132,7 +132,7 @@ components:
         reconnectCount: { type: integer, description: Total reconnects ever recorded for this client (uncapped; the history list keeps the last 100). }
     TunnelInfo:
       type: object
-      required: [name, type, remoteAddr, localAddr, sessionId, status, health, todayTrafficIn, todayTrafficOut, totalTrafficIn, totalTrafficOut, connectionsTotal, activeConnections]
+      required: [name, type, remoteAddr, localAddr, sessionId, status, origin, health, todayTrafficIn, todayTrafficOut, totalTrafficIn, totalTrafficOut, connectionsTotal, activeConnections]
       properties:
         name: { type: string }
         type: { type: string, description: 'Tunnel type, e.g. tcp, udp, http, https.' }
@@ -140,6 +140,10 @@ components:
         localAddr: { type: string, description: "Client-side target, e.g. `127.0.0.1:3000`." }
         sessionId: { type: string }
         status: { type: string, description: "`listening`, `closed` or `failed` (TCP tunnels); `offline` when the owning client is disconnected." }
+        origin:
+          type: string
+          enum: [config, pushed]
+          description: "`config` when the client registered the tunnel from its config file, `pushed` when it was registered through the push API." 
         health:
           type: string
           enum: [healthy, unhealthy, unknown, offline]
@@ -151,6 +155,52 @@ components:
         connectionsTotal: { type: integer, description: "Cumulative accepted connections for this tunnel since process start." }
         activeConnections: { type: integer }
         lastStartTime: { type: string, description: "Local time `%m-%d %H:%M:%S`; absent when never started." }
+    PushTunnelReq:
+      type: object
+      required: [protocol]
+      additionalProperties: false
+      description: |
+        Tunnel definition for the push endpoints, mirroring the
+        fields a client sends when it registers a tunnel itself.
+        There are deliberately no plugin fields: a pushed tunnel
+        can never select or configure a plugin, and an unknown
+        field (such as `plugin`) is rejected with 400.
+        `basicAuthPassword` is write-only and is never returned by
+        any endpoint.
+      properties:
+        name: { type: string, description: "Tunnel name. Required on POST; on PUT the path name wins and a body name must match it." }
+        protocol: { type: string, enum: [tcp, udp, http, https, tcpmux] }
+        remotePort: { type: integer, description: "Public port for tcp/udp/tcpmux." }
+        localIp: { type: string, description: "Target host on the client (IP or hostname). Empty means the client's loopback. The client only dials targets inside its `serverTunnelAllowList`." }
+        localPort: { type: integer, description: "Target port on the client." }
+        domains: { type: array, items: { type: string } }
+        locations: { type: array, items: { type: string } }
+        basicAuthUser: { type: string }
+        basicAuthPassword: { type: string, description: "Write-only; never returned." }
+        hostHeaderRewrite: { type: string }
+        headers: { type: object, additionalProperties: { type: string } }
+        responseHeaders: { type: object, additionalProperties: { type: string } }
+        routeByHttpUser: { type: string }
+        bandwidth: { type: number, description: "Bandwidth limit in Mbps; 0 means no limit." }
+        bandwidthLimitSide: { type: string, enum: [client, server, ""] }
+        maxConnections: { type: integer, description: "Per-tunnel connection cap; 0 means unlimited (operator caps still apply)." }
+        healthCheck:
+          type: object
+          description: "Backend health-check probe settings, as in the client config. Not supported for udp."
+          properties:
+            type: { type: string, enum: [tcp] }
+            intervalSecs: { type: integer }
+            timeoutSecs: { type: integer }
+            unhealthyThreshold: { type: integer }
+            healthyThreshold: { type: integer }
+    PushTunnelResp:
+      type: object
+      required: [name, sessionId, remoteAddr, origin]
+      properties:
+        name: { type: string }
+        sessionId: { type: string }
+        remoteAddr: { type: string, description: "Where the tunnel is reachable, e.g. `:18080` (tcp) or `app.example.com:8080` (http)." }
+        origin: { type: string, enum: [pushed] }
     ConnectionInfo:
       type: object
       required: [id, remoteAddr]
@@ -371,7 +421,22 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     Unprocessable:
-      description: Reload failed (config cannot be read or parsed).
+      description: The request was understood but could not be applied (config reload failed, or tunnel registration was rejected by policy, validation, or a bind error).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Conflict:
+      description: The tunnel name is taken on that session, or a push for it is already in flight.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    GatewayTimeout:
+      description: The client did not answer the push within 10 seconds. The tunnel may still register late.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    NotImplemented:
+      description: The client does not support server-pushed tunnels (it did not advertise the `push-tunnel-v1` capability). No push was sent to it.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -924,6 +989,96 @@ paths:
                       attempt: 0
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/clients/{session_id}/tunnels:
+    post:
+      tags: [clients, tunnels]
+      summary: Push a new tunnel to a connected client (create).
+      description: |
+        Asks the client to register a tunnel it does not have in
+        its config file. The client must have opted in with
+        `allowServerTunnels = true` (default off, enforced by the
+        client) and only dials targets inside its
+        `serverTunnelAllowList` (default loopback only). Token
+        policies, domain ownership and operator limits apply as
+        for a client-registered tunnel. The call waits up to 10
+        seconds for the registration result. Pushed tunnels end
+        with the session and are never written to the client's
+        config file. Requires a `read-write` API key or a dashboard
+        session; every attempt is audit-logged.
+      parameters:
+        - $ref: '#/components/parameters/SessionIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PushTunnelReq' }
+            example: { name: web, protocol: tcp, remotePort: 18080, localIp: 127.0.0.1, localPort: 8080 }
+      responses:
+        '200':
+          description: Tunnel registered on the client.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PushTunnelResp' }
+              example:
+                code: 200
+                msg: success
+                data: { name: web, sessionId: sess-1, remoteAddr: ":18080", origin: pushed }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+  /api/v1/clients/{session_id}/tunnels/{name}:
+    put:
+      tags: [clients, tunnels]
+      summary: Replace a pushed tunnel on a connected client.
+      description: |
+        Replaces the pushed tunnel of this name (created when
+        absent). A failed replace leaves the existing tunnel
+        working. A name owned by the client's config file is
+        refused by the client (403). Removal uses
+        `DELETE /api/v1/tunnels/{name}`, which also tells the
+        client to drop its entry for a pushed tunnel.
+      parameters:
+        - $ref: '#/components/parameters/SessionIdParam'
+        - $ref: '#/components/parameters/TunnelNameParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PushTunnelReq' }
+            example: { protocol: tcp, remotePort: 18081, localIp: 127.0.0.1, localPort: 8081 }
+      responses:
+        '200':
+          description: Tunnel replaced (or created) on the client.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/PushTunnelResp' }
+              example:
+                code: 200
+                msg: success
+                data: { name: web, sessionId: sess-1, remoteAddr: ":18081", origin: pushed }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
   /api/v1/tunnels:
     get:
       tags: [tunnels]
@@ -961,6 +1116,7 @@ paths:
                       localAddr: "127.0.0.1:3000"
                       sessionId: sess-1
                       status: listening
+                      origin: config
                       health: healthy
                       todayTrafficIn: 0
                       todayTrafficOut: 0
