@@ -281,7 +281,7 @@ fn default_health_check_healthy_threshold() -> u32 {
     2
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PluginConfig {
     #[serde(rename = "type", alias = "plugin_type", alias = "pluginType")]
@@ -342,6 +342,29 @@ pub struct PluginConfig {
         alias = "idle_timeout_secs"
     )]
     pub idle_timeout_secs: u64,
+}
+
+impl Default for PluginConfig {
+    fn default() -> Self {
+        Self {
+            plugin_type: String::new(),
+            service: String::new(),
+            cert_file: String::new(),
+            key_file: String::new(),
+            host_header_rewrite: String::new(),
+            request_headers: PluginRequestHeaders::default(),
+            username: String::new(),
+            password: String::new(),
+            allow_private_targets: false,
+            allowed_targets: Vec::new(),
+            // Match the serde defaults (#17): a derived Default would
+            // give 0s, silently disabling the SOCKS5 login lockout and
+            // idle timeout for programmatically built configs (#16).
+            auth_max_failures: default_socks5_auth_max_failures(),
+            auth_lockout_secs: default_socks5_auth_lockout_secs(),
+            idle_timeout_secs: default_socks5_idle_timeout_secs(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -872,6 +895,20 @@ mod tests {
     fn server_endpoint_formats() {
         let cfg = sample();
         assert_eq!(cfg.server_endpoint(), "example.com:9527");
+    }
+
+    #[test]
+    fn plugin_default_matches_serde_defaults() {
+        // Programmatic construction must not disable the SOCKS5 login
+        // lockout / idle timeout that serde defaults enable (#16, #17).
+        let pl = PluginConfig::default();
+        assert_eq!(pl.auth_max_failures, 5);
+        assert_eq!(pl.auth_lockout_secs, 600);
+        assert_eq!(pl.idle_timeout_secs, 300);
+        let parsed: PluginConfig = toml::from_str("type = \"socks5\"\n").unwrap();
+        assert_eq!(parsed.auth_max_failures, pl.auth_max_failures);
+        assert_eq!(parsed.auth_lockout_secs, pl.auth_lockout_secs);
+        assert_eq!(parsed.idle_timeout_secs, pl.idle_timeout_secs);
     }
 
     #[test]
