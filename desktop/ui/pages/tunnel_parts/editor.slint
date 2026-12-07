@@ -124,6 +124,7 @@ export component TunnelEditor inherits Rectangle {
         if root.is-socks5: FormField {
             label: Tr.tunnel-plugin-password;
             value <=> root.edit-plugin-password;
+            password: true;
         }
 
         if root.is-http: FormRow {
@@ -193,6 +194,7 @@ export component TunnelEditor inherits Rectangle {
                         label: Tr.tunnel-basic-auth-password;
                         value <=> root.edit-basic-auth-password;
                         placeholder: Tr.optional;
+                        password: true;
                     }
                 }
                 FormRow {

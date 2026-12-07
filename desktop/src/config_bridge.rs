@@ -8,34 +8,145 @@ use orbien_core::config::{
     parse_host_port, ClientTlsConfig, PluginConfig, TransportConfig, TunnelConfig,
     TunnelTransportConfig,
 };
-use std::fs;
 use std::path::{Path, PathBuf};
 
-pub fn default_config_path() -> PathBuf {
-    let base = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
+/// Default config location (#16): the platform config directory —
+/// `%APPDATA%\orbien` on Windows, `~/Library/Application Support/
+/// com.orbien.desktop` on macOS, `$XDG_CONFIG_HOME/orbien` (or
+/// `~/.config/orbien`) on Linux. Never the working directory: the old
+/// HOME-based path fell back to the launch directory when `HOME` was
+/// unset (the usual case on Windows), scattering the config — token
+/// and passwords included — wherever the app happened to start.
+/// If no config directory can be determined this errors instead of
+/// guessing; the user can still type an explicit path in the UI.
+///
+/// A config left at a pre-#16 location is migrated here on first use
+/// (see `migrate_legacy_config`).
+pub fn default_config_path() -> Result<PathBuf> {
+    let base = dirs::config_dir().ok_or_else(|| {
+        anyhow!(
+            "cannot determine the platform config directory \
+             (HOME/APPDATA unset); set a config file path explicitly"
+        )
+    })?;
+    let path = config_dir_in(&base).join("orbien.toml");
+    Ok(migrate_legacy_config(&path, &legacy_candidates()))
+}
+
+fn config_dir_in(base: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        let dir = base.join("Library/Application Support/com.orbien.desktop");
-        let _ = fs::create_dir_all(&dir);
-        dir.join("orbien.toml")
+        base.join("com.orbien.desktop")
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let dir = base.join(".config").join("orbien");
-        let _ = fs::create_dir_all(&dir);
-        dir.join("orbien.toml")
+        base.join("orbien")
     }
 }
 
-pub fn resolve_path(config_path: &str) -> PathBuf {
+/// Locations the pre-#16 default path could have produced.
+fn legacy_candidates() -> Vec<PathBuf> {
+    legacy_candidates_in(
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        std::env::current_dir().ok().as_deref(),
+    )
+}
+
+fn legacy_candidates_in(home: Option<&Path>, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(home) = home {
+        #[cfg(target_os = "macos")]
+        out.push(home.join("Library/Application Support/com.orbien.desktop/orbien.toml"));
+        #[cfg(not(target_os = "macos"))]
+        out.push(home.join(".config/orbien/orbien.toml"));
+    }
+    if let Some(cwd) = cwd {
+        out.push(cwd.join(".config/orbien/orbien.toml"));
+    }
+    out
+}
+
+/// If `new_path` does not exist yet but a legacy config does, move it
+/// (with its session sidecar files) to the new location and return
+/// `new_path`. If the move fails, return the legacy path so the config
+/// still loads and saves where it was — never silently lose it (#16).
+fn migrate_legacy_config(new_path: &Path, candidates: &[PathBuf]) -> PathBuf {
+    if new_path.is_file() {
+        return new_path.to_path_buf();
+    }
+    for old in candidates {
+        if old == new_path || !old.is_file() {
+            continue;
+        }
+        match move_config(old, new_path) {
+            Ok(()) => {
+                tracing::info!(
+                    from = %old.display(),
+                    to = %new_path.display(),
+                    "migrated desktop config to the platform config directory"
+                );
+                return new_path.to_path_buf();
+            }
+            Err(e) => {
+                tracing::warn!(
+                    from = %old.display(),
+                    to = %new_path.display(),
+                    "desktop config migration failed, keeping the old location: {e}"
+                );
+                return old.clone();
+            }
+        }
+    }
+    new_path.to_path_buf()
+}
+
+fn move_config(old: &Path, new: &Path) -> Result<()> {
+    move_file(old, new)?;
+    // Session sidecars live beside the config (`<config>.session_id`,
+    // `<config>.resume_secret`); move them too so the session survives
+    // the relocation. Best-effort: a missing sidecar just means a
+    // fresh session id on next connect.
+    for suffix in [".session_id", ".resume_secret"] {
+        let old_side = sidecar_path(old, suffix);
+        if old_side.is_file() {
+            let _ = move_file(&old_side, &sidecar_path(new, suffix));
+        }
+    }
+    Ok(())
+}
+
+fn sidecar_path(config: &Path, suffix: &str) -> PathBuf {
+    let mut name = config
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(suffix);
+    config.with_file_name(name)
+}
+
+fn move_file(old: &Path, new: &Path) -> Result<()> {
+    if let Some(parent) = new.parent().filter(|p| !p.as_os_str().is_empty()) {
+        orbien_core::private_file::create_dir_all_private(parent)
+            .with_context(|| format!("create dir {}", parent.display()))?;
+    }
+    if std::fs::rename(old, new).is_ok() {
+        return Ok(());
+    }
+    // Cross-device (or Windows target-exists) fallback: copy through
+    // the owner-only writer, then remove the original.
+    let bytes = std::fs::read(old).with_context(|| format!("read {}", old.display()))?;
+    orbien_core::private_file::write_private_atomic(new, &bytes)
+        .with_context(|| format!("write {}", new.display()))?;
+    std::fs::remove_file(old).with_context(|| format!("remove {}", old.display()))?;
+    Ok(())
+}
+
+pub fn resolve_path(config_path: &str) -> Result<PathBuf> {
     let trimmed = config_path.trim();
     if trimmed.is_empty() {
         default_config_path()
     } else {
-        PathBuf::from(trimmed)
+        Ok(PathBuf::from(trimmed))
     }
 }
 
@@ -58,7 +169,7 @@ pub fn split_server_endpoint(server: &str) -> (String, String) {
 }
 
 pub fn load_config(config_path: &str) -> Result<(ClientConfig, PathBuf)> {
-    let path = resolve_path(config_path);
+    let path = resolve_path(config_path)?;
     let cfg =
         ClientConfig::load_for_edit(&path).with_context(|| format!("load {}", path.display()))?;
     Ok((cfg, path))
@@ -76,7 +187,7 @@ pub fn load_merge_tunnels(
     tls_enable: bool,
     tunnels: Vec<TunnelConfig>,
 ) -> Result<(ClientConfig, PathBuf)> {
-    let path = resolve_path(config_path);
+    let path = resolve_path(config_path)?;
     let mut cfg = if path.is_file() {
         ClientConfig::load_for_edit(&path).with_context(|| format!("load {}", path.display()))?
     } else {
@@ -121,7 +232,7 @@ pub fn load_merge_server_fields(
     quic_streams: &str,
     tunnels: Vec<TunnelConfig>,
 ) -> Result<(ClientConfig, PathBuf)> {
-    let path = resolve_path(config_path);
+    let path = resolve_path(config_path)?;
     let mut cfg = if path.is_file() {
         ClientConfig::load_for_edit(&path).with_context(|| format!("load {}", path.display()))?
     } else {
@@ -238,18 +349,14 @@ fn merge_tunnels(old: &[TunnelConfig], form: Vec<TunnelConfig>) -> Vec<TunnelCon
         .collect()
 }
 
+/// Save the config owner-only (#16): the file holds the login token
+/// and tunnel passwords. Atomic temp-file + rename, 0600 on Unix;
+/// on Windows the file lives under `%APPDATA%`, whose inherited ACL
+/// is effectively owner-only.
 pub fn save(path: &Path, cfg: &ClientConfig) -> Result<()> {
-    ensure_parent(path)?;
     let body = toml::to_string_pretty(cfg).context("serialize client config")?;
-    fs::write(path, body).with_context(|| format!("write {}", path.display()))?;
-    Ok(())
-}
-
-fn ensure_parent(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
-    }
-    Ok(())
+    orbien_core::private_file::write_private_atomic(path, body.as_bytes())
+        .with_context(|| format!("write {}", path.display()))
 }
 
 fn build_base(
@@ -828,5 +935,132 @@ mod tests {
         .unwrap()];
         let merged = merge_tunnels(&old, form);
         assert_eq!(merged[0].max_connections, 0);
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "orbien-desktop-config-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn config_dir_uses_platform_subdir() {
+        let dir = config_dir_in(Path::new("/base"));
+        #[cfg(target_os = "macos")]
+        assert_eq!(dir, PathBuf::from("/base/com.orbien.desktop"));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(dir, PathBuf::from("/base/orbien"));
+    }
+
+    #[test]
+    fn legacy_candidates_cover_home_and_cwd() {
+        let cands = legacy_candidates_in(Some(Path::new("/home/u")), Some(Path::new("/launch")));
+        assert!(cands.contains(&PathBuf::from("/launch/.config/orbien/orbien.toml")));
+        #[cfg(not(target_os = "macos"))]
+        assert!(cands.contains(&PathBuf::from("/home/u/.config/orbien/orbien.toml")));
+        assert!(legacy_candidates_in(None, None).is_empty());
+    }
+
+    #[test]
+    fn explicit_path_is_used_as_is() {
+        assert_eq!(
+            resolve_path("  /some/where/orbien.toml ").unwrap(),
+            PathBuf::from("/some/where/orbien.toml")
+        );
+    }
+
+    #[test]
+    fn migration_moves_legacy_config_and_sidecars() {
+        let dir = test_dir("migrate");
+        let old = dir.join("launch/.config/orbien/orbien.toml");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "token = \"secret\"\n").unwrap();
+        std::fs::write(sidecar_path(&old, ".session_id"), "abc").unwrap();
+        let new = dir.join("appdata/orbien/orbien.toml");
+
+        let effective = migrate_legacy_config(&new, std::slice::from_ref(&old));
+        assert_eq!(effective, new);
+        assert_eq!(
+            std::fs::read_to_string(&new).unwrap(),
+            "token = \"secret\"\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sidecar_path(&new, ".session_id")).unwrap(),
+            "abc"
+        );
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_never_overwrites_existing_new_config() {
+        let dir = test_dir("migrate-keep");
+        let old = dir.join("old/orbien.toml");
+        let new = dir.join("new/orbien.toml");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&old, "old").unwrap();
+        std::fs::write(&new, "new").unwrap();
+
+        let effective = migrate_legacy_config(&new, std::slice::from_ref(&old));
+        assert_eq!(effective, new);
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_failure_keeps_legacy_path() {
+        let dir = test_dir("migrate-fail");
+        let old = dir.join("old/orbien.toml");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "cfg").unwrap();
+        // The new parent path is blocked by a regular file, so creating
+        // the config directory must fail.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let new = blocker.join("orbien/orbien.toml");
+
+        let effective = migrate_legacy_config(&new, std::slice::from_ref(&old));
+        assert_eq!(effective, old);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "cfg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_owner_only_file_and_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("save-perms");
+        let path = dir.join("cfg/orbien.toml");
+        let cfg = build_base(
+            "127.0.0.1",
+            "9527",
+            "secret-token",
+            "",
+            0,
+            "1",
+            false,
+            true,
+            Vec::new(),
+        )
+        .unwrap();
+        save(&path, &cfg).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let dir_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("secret-token"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

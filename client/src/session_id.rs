@@ -67,26 +67,12 @@ pub fn save_resume_secret(config_path: &Path, secret: &str) -> std::io::Result<(
     write_owner_only(&path, secret)
 }
 
-/// Write a file readable only by its owner (#11). On Unix the file is
-/// created with mode 0600; on other platforms this is a plain write
-/// (documented limitation, same as the server's resume-secret handling).
+/// Write a file readable only by its owner (#11), atomically (#16).
+/// On Windows this is a plain atomic rename — the file lives beside the
+/// config under the per-user profile, whose inherited ACL is
+/// effectively owner-only (documented limitation).
 fn write_owner_only(path: &Path, contents: &str) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(contents.as_bytes())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, contents)
-    }
+    orbien_core::private_file::write_private_atomic(path, contents.as_bytes())
 }
 
 /// If the file exists with permissions wider than 0600, tighten it (#11).
