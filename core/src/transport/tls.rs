@@ -182,20 +182,13 @@ impl TofuServerVerifier {
                 for (k, v) in entries {
                     out.push_str(&format!("{k}\t{v}\n"));
                 }
-                let tmp = self.store_path.with_extension("tmp");
-                std::fs::write(&tmp, out.as_bytes())
-                    .and_then(|_| std::fs::rename(&tmp, &self.store_path))
-                    .with_context(|| format!("write TOFU store {}", self.store_path.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Err(e) = std::fs::set_permissions(
-                        &self.store_path,
-                        std::fs::Permissions::from_mode(0o600),
-                    ) {
-                        tracing::warn!(path = %self.store_path.display(), "TOFU store chmod failed: {e}");
-                    }
-                }
+                // Atomic owner-only write (#16): the temp file is 0600
+                // from creation — this used to write with default
+                // permissions and chmod only after the rename.
+                crate::private_file::write_private_atomic(&self.store_path, out.as_bytes())
+                    .with_context(|| {
+                        format!("write TOFU store {}", self.store_path.display())
+                    })?;
                 Ok(true)
             }
         }

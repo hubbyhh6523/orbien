@@ -6,6 +6,8 @@ export component FormField inherits Rectangle {
     in property <string> label;
     in-out property <string> value;
     in property <string> placeholder: "";
+    // Mask the input (token / password fields, #16).
+    in property <bool> password: false;
     vertical-stretch: 0;
     horizontal-stretch: 1;
     height: 60px;
@@ -31,6 +33,7 @@ export component FormField inherits Rectangle {
         height: 36px;
         text <=> root.value;
         placeholder-text: root.placeholder;
+        input-type: root.password ? InputType.password : InputType.text;
     }
 }
 

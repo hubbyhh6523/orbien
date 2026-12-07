@@ -644,7 +644,13 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let ui = AppWindow::new()?;
     ui.global::<Tr>().set_locale_index(ui.get_locale_index());
-    let default_path = config_bridge::default_config_path();
+    // No platform config directory (HOME/APPDATA unset) is an error,
+    // never a silent fallback to the launch directory (#16); the user
+    // can still type an explicit config path.
+    let (default_path, default_path_err) = match config_bridge::default_config_path() {
+        Ok(p) => (p, None),
+        Err(e) => (std::path::PathBuf::new(), Some(e.to_string())),
+    };
     ui.set_config_file_path(config_bridge::path_display(&default_path).into());
 
     ui.set_log_lines(slint::ModelRc::from(log_buffer::make_model()));
@@ -656,7 +662,15 @@ fn main() -> Result<(), slint::PlatformError> {
             orbien_client::VERSION
         ));
 
-    if default_path.is_file() {
+    if let Some(e) = default_path_err {
+        ui.set_tunnels(slint::ModelRc::new(slint::VecModel::<TunnelRow>::from(
+            Vec::new(),
+        )));
+        log_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_raw(&format!("ERROR {e}"));
+    } else if default_path.is_file() {
         match orbien_client::ClientConfig::load_for_edit(&default_path) {
             Ok(cfg) => {
                 apply_config_to_ui(&ui, &cfg);
@@ -1251,9 +1265,10 @@ fn wire_tunnel_and_config(
             ui.set_config_quic_idle("30".into());
             ui.set_config_quic_streams("100000".into());
             ui.set_config_show_advanced(false);
-            ui.set_config_file_path(
-                config_bridge::path_display(&config_bridge::default_config_path()).into(),
-            );
+            match config_bridge::default_config_path() {
+                Ok(p) => ui.set_config_file_path(config_bridge::path_display(&p).into()),
+                Err(e) => toast_err(&ui, e.to_string()),
+            }
             toast_ok(&ui, i18n::config_reset(loc));
             push_log(&ui, "INFO  config reset to defaults");
         }

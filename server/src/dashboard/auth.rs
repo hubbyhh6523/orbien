@@ -173,19 +173,10 @@ impl AuthState {
             .collect();
         match serde_json::to_vec_pretty(&map) {
             Ok(bytes) => {
-                // Write to a temp file then rename for atomicity. #3: the
-                // temp file is created 0600 from the start — the old code
-                // wrote it with default permissions and chmodded only after
-                // the rename, leaving a window where other users could read it.
-                let tmp = path.with_extension("json.tmp");
-                if let Err(e) =
-                    write_private(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, path))
-                {
+                // Atomic owner-only write (#3/#16): temp file created
+                // 0600, then renamed over the store.
+                if let Err(e) = orbien_core::private_file::write_private_atomic(path, &bytes) {
                     tracing::warn!(path = %path.display(), "passkey store write failed: {e}");
-                }
-                #[cfg(unix)]
-                if let Err(e) = std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600)) {
-                    tracing::warn!(path = %path.display(), "passkey store chmod failed: {e}");
                 }
             }
             Err(e) => tracing::warn!("passkey store serialize failed: {e}"),
@@ -397,27 +388,6 @@ impl AuthState {
             .or_insert((1, Instant::now()));
         self.api_key_writes
             .retain(|_, (_, started)| started.elapsed() <= API_KEY_WRITE_WINDOW * 2);
-    }
-}
-
-/// Write `bytes` to `path`, creating it with mode 0600 on unix so no other
-/// user can read it even briefly (#3).
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(bytes)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
     }
 }
 
