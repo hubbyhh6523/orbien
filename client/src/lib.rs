@@ -12,6 +12,7 @@ mod watch;
 
 pub use config_check::check_config;
 pub use handle::{ClientHandle, ClientStatus};
+pub use tunnel::PushedTunnelInfo;
 pub use orbien_core::config::{resolve_client_config_path, ClientConfig};
 pub use service::Service;
 

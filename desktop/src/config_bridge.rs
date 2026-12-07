@@ -5,7 +5,7 @@
 use anyhow::{anyhow, Context, Result};
 use orbien_client::ClientConfig;
 use orbien_core::config::{
-    parse_host_port, ClientTlsConfig, PluginConfig, TransportConfig, TunnelConfig,
+    parse_host_port, AllowTarget, ClientTlsConfig, PluginConfig, TransportConfig, TunnelConfig,
     TunnelTransportConfig,
 };
 use std::path::{Path, PathBuf};
@@ -218,6 +218,20 @@ pub fn load_config(config_path: &str) -> Result<(ClientConfig, PathBuf)> {
     Ok((cfg, path))
 }
 
+/// Parse + validate the allow-list form field (#10): comma/newline
+/// separated `IP-or-CIDR[:port[-port]]` entries, checked with the
+/// same parser the config loader uses. An invalid entry is an error
+/// naming the entry — never silently dropped, which would leave the
+/// operator believing a restriction is in place that is not.
+fn parse_allow_list(raw: &str) -> Result<Vec<String>> {
+    let entries = split_csv(raw);
+    for entry in &entries {
+        AllowTarget::parse(entry)
+            .map_err(|e| anyhow!("invalid serverTunnelAllowList entry {entry:?}: {e}"))?;
+    }
+    Ok(entries)
+}
+
 pub fn load_merge_tunnels(
     config_path: &str,
     server_addr: &str,
@@ -228,6 +242,8 @@ pub fn load_merge_tunnels(
     pool_count: &str,
     tcp_mux: bool,
     tls_enable: bool,
+    allow_server_tunnels: bool,
+    server_tunnel_allow_list: &str,
     tunnels: Vec<TunnelConfig>,
 ) -> Result<(ClientConfig, PathBuf)> {
     let path = resolve_path(config_path)?;
@@ -251,6 +267,10 @@ pub fn load_merge_tunnels(
         // Brand-new config: pin on first connect by default (#16).
         cfg.transport.tls.tofu_store_file = path_display(&default_tofu_store_path(&path));
     }
+    // The opt-in lives on the Config page; a tunnel save must not
+    // silently revert a toggle the user just flipped there (#10).
+    cfg.allow_server_tunnels = allow_server_tunnels;
+    cfg.server_tunnel_allow_list = parse_allow_list(server_tunnel_allow_list)?;
     let merged = merge_tunnels(&cfg.tunnels, tunnels);
     cfg.tunnels = merged;
     cfg.complete();
@@ -280,6 +300,8 @@ pub fn load_merge_server_fields(
     quic_keepalive: &str,
     quic_idle: &str,
     quic_streams: &str,
+    allow_server_tunnels: bool,
+    server_tunnel_allow_list: &str,
     tunnels: Vec<TunnelConfig>,
 ) -> Result<(ClientConfig, PathBuf)> {
     let path = resolve_path(config_path)?;
@@ -296,10 +318,8 @@ pub fn load_merge_server_fields(
             udp_packet_size: 1500,
             // 0 = default; `complete()` below fills it in (#14).
             udp_max_sessions: 0,
-            // #10: server-pushed tunnels stay opt-in; the desktop
-            // form has no field for this yet (slice 3), and an
-            // existing config's value is preserved by the merge
-            // above because only form fields are overwritten.
+            // #10: server-pushed tunnels stay opt-in; the form
+            // values are applied below.
             allow_server_tunnels: false,
             server_tunnel_allow_list: Vec::new(),
         }
@@ -343,6 +363,8 @@ pub fn load_merge_server_fields(
     cfg.transport.quic.keepalive_period = quic_keepalive.trim().parse().unwrap_or(10);
     cfg.transport.quic.max_idle_timeout = quic_idle.trim().parse().unwrap_or(30);
     cfg.transport.quic.max_incoming_streams = quic_streams.trim().parse().unwrap_or(100_000);
+    cfg.allow_server_tunnels = allow_server_tunnels;
+    cfg.server_tunnel_allow_list = parse_allow_list(server_tunnel_allow_list)?;
     let merged = merge_tunnels(&cfg.tunnels, tunnels);
     cfg.tunnels = merged;
     cfg.complete();
@@ -1105,6 +1127,16 @@ mod tests {
         tls_tofu_store: &str,
         tls_insecure_skip_verify: bool,
     ) -> ClientConfig {
+        merge_server_fields_push(path, tls_tofu_store, tls_insecure_skip_verify, false, "").unwrap()
+    }
+
+    fn merge_server_fields_push(
+        path: &Path,
+        tls_tofu_store: &str,
+        tls_insecure_skip_verify: bool,
+        allow_server_tunnels: bool,
+        server_tunnel_allow_list: &str,
+    ) -> Result<ClientConfig> {
         load_merge_server_fields(
             &path_display(path),
             "127.0.0.1",
@@ -1128,10 +1160,11 @@ mod tests {
             "10",
             "30",
             "100000",
+            allow_server_tunnels,
+            server_tunnel_allow_list,
             Vec::new(),
         )
-        .unwrap()
-        .0
+        .map(|(cfg, _)| cfg)
     }
 
     #[test]
@@ -1184,6 +1217,8 @@ mod tests {
             "1",
             true,
             true,
+            false,
+            "",
             Vec::new(),
         )
         .unwrap();
@@ -1191,6 +1226,81 @@ mod tests {
             Path::new(&cfg.transport.tls.tofu_store_file),
             dir.join("cfg/tofu-store.txt")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_tunnel_opt_in_and_allow_list_round_trip() {
+        let dir = test_dir("push-opt-in");
+        let path = dir.join("orbien.toml");
+        // Default: opt-in off, empty list.
+        let cfg = merge_server_fields(&path, "", false);
+        assert!(!cfg.allow_server_tunnels);
+        assert!(cfg.server_tunnel_allow_list.is_empty());
+        // Enabled with an explicit list: saved and reloaded as-is.
+        let cfg =
+            merge_server_fields_push(&path, "", false, true, "127.0.0.1:3000-3999, [::1]:8080")
+                .unwrap();
+        assert!(cfg.allow_server_tunnels);
+        assert_eq!(
+            cfg.server_tunnel_allow_list,
+            vec!["127.0.0.1:3000-3999", "[::1]:8080"]
+        );
+        save(&path, &cfg).unwrap();
+        let (loaded, _) = load_config(&path_display(&path)).unwrap();
+        assert!(loaded.allow_server_tunnels);
+        assert_eq!(
+            loaded.server_tunnel_allow_list,
+            cfg.server_tunnel_allow_list
+        );
+        // Enabled with an empty list: complete() fills loopback
+        // defaults, matching the config-file semantics (#10).
+        let cfg = merge_server_fields_push(&path, "", false, true, "").unwrap();
+        assert_eq!(cfg.server_tunnel_allow_list, vec!["127.0.0.1", "::1"]);
+        // Turning it back off in the form wins over the saved value.
+        let cfg = merge_server_fields_push(&path, "", false, false, "").unwrap();
+        assert!(!cfg.allow_server_tunnels);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_allow_list_entry_is_rejected_not_dropped() {
+        let dir = test_dir("push-allow-invalid");
+        let path = dir.join("orbien.toml");
+        let err =
+            merge_server_fields_push(&path, "", false, true, "127.0.0.1, not-an-ip").unwrap_err();
+        assert!(
+            err.to_string().contains("serverTunnelAllowList")
+                && err.to_string().contains("not-an-ip"),
+            "{err}"
+        );
+        // Also rejected while the opt-in is off: the saved config must
+        // never carry an entry the loader would refuse.
+        assert!(merge_server_fields_push(&path, "", false, false, "10.0.0.0/33").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tunnel_save_applies_opt_in_toggle() {
+        let dir = test_dir("push-tunnel-save");
+        let path = dir.join("cfg/orbien.toml");
+        let (cfg, _) = load_merge_tunnels(
+            &path_display(&path),
+            "127.0.0.1",
+            "9527",
+            "token",
+            "",
+            0,
+            "1",
+            true,
+            true,
+            true,
+            "127.0.0.1:8080",
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(cfg.allow_server_tunnels);
+        assert_eq!(cfg.server_tunnel_allow_list, vec!["127.0.0.1:8080"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,5 +1,5 @@
 mod manager;
 mod udp;
 
-pub use manager::TunnelManager;
+pub use manager::{PushedTunnelInfo, TunnelManager};
 pub(crate) use manager::TunnelOrigin;

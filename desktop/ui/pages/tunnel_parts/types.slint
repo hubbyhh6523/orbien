@@ -27,3 +27,12 @@ export struct TunnelRow {
     plugin-allow-private-targets: bool,
     plugin-allowed-targets: string,
 }
+
+// #10: a live server-pushed tunnel, shown read-only. It is not part
+// of the config and cannot be edited or deleted from the desktop.
+export struct PushedTunnelRow {
+    name: string,
+    tunnel-type: string,
+    local-addr: string,
+    remote-addr: string,
+}

@@ -390,3 +390,48 @@ describe('reloadConfig', () => {
     )
   })
 })
+
+describe('pushTunnel (#10)', () => {
+  it('POSTs create to the session tunnels endpoint', async () => {
+    const spy = mockFetch(200, {
+      code: 200,
+      msg: 'ok',
+      data: {name: 'web', sessionId: 'sess 1', remoteAddr: 'h:18080', origin: 'pushed'},
+    })
+    vi.stubGlobal('fetch', spy)
+    const {pushTunnel} = await importClient()
+    const resp = await pushTunnel(
+      'sess 1',
+      {name: 'web', protocol: 'tcp', remotePort: 18080, localIp: '127.0.0.1', localPort: 8080},
+      false,
+    )
+    expect(resp.origin).toBe('pushed')
+    expect(spy).toHaveBeenCalledWith(
+      '/api/v1/clients/sess%201/tunnels',
+      expect.objectContaining({method: 'POST'}),
+    )
+  })
+
+  it('PUTs replace to the named tunnel endpoint', async () => {
+    const spy = mockFetch(200, {
+      code: 200,
+      msg: 'ok',
+      data: {name: 'web', sessionId: 's', remoteAddr: 'h:1', origin: 'pushed'},
+    })
+    vi.stubGlobal('fetch', spy)
+    const {pushTunnel} = await importClient()
+    await pushTunnel('s', {name: 'web', protocol: 'tcp', localPort: 8080}, true)
+    expect(spy).toHaveBeenCalledWith(
+      '/api/v1/clients/s/tunnels/web',
+      expect.objectContaining({method: 'PUT'}),
+    )
+  })
+
+  it('carries the HTTP status for 501/403/409/504 mapping', async () => {
+    vi.stubGlobal('fetch', mockFetch(501, {code: 501, msg: 'old client', data: null}, false))
+    const {pushTunnel} = await importClient()
+    await expect(
+      pushTunnel('s', {name: 'web', protocol: 'tcp', localPort: 8080}, false),
+    ).rejects.toMatchObject({code: 'http', params: {status: 501, msg: 'old client'}})
+  })
+})

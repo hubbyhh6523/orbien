@@ -152,6 +152,7 @@ export interface MessageSchema {
         port: string
         domain: string
         sharedPort: string
+        pushed: string
         localAddr: string
         client: string
         empty: string
@@ -185,6 +186,38 @@ export interface MessageSchema {
         connectionConnectedAt: string
         connectionTrafficIn: string
         connectionTrafficOut: string
+    }
+    push: {
+        title: string
+        hint: string
+        name: string
+        protocol: string
+        mode: string
+        modeCreate: string
+        modeReplace: string
+        localIp: string
+        localPort: string
+        remotePort: string
+        domains: string
+        domainsHint: string
+        locations: string
+        locationsHint: string
+        basicAuthUser: string
+        basicAuthPassword: string
+        hostHeaderRewrite: string
+        submit: string
+        submitting: string
+        success: string
+        errName: string
+        errLocalPort: string
+        errRemotePort: string
+        errDomains: string
+        err501: string
+        err403: string
+        err409: string
+        err404: string
+        err504: string
+        errGeneric: string
     }
     traffic: {
         in: string

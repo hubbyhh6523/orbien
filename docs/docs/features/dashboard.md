@@ -232,6 +232,14 @@ curl -H "Authorization: Bearer <key>" http://127.0.0.1:8020/metrics
 直接通过 API 让一个**已连接**的客户端注册、替换或移除隧道（#10）。
 需要 `read-write` API key 或 dashboard 会话登录；`read` key 返回 403。
 
+也可以不用调 API：dashboard 打开某个客户端的详情页，底部有「推送隧道」
+表单（名称、协议 tcp/udp/http/https/tcpmux、本地目标、远程端口或域名、
+BasicAuth），选新建或替换后提交即可；密码字段遮罩显示、只写不读，提交后
+立即从表单清除。失败时表单按状态码说明原因：501 旧版客户端不支持、403
+客户端拒绝（未开 opt-in / 目标不在 allow-list / 名称属于配置文件）、409
+同名已存在、404 客户端离线、504 等待超时（隧道仍可能迟到注册，刷新列表
+确认）。推送成功的隧道在隧道列表与客户端详情里带「服务端推送」标记。
+
 ```shell
 # 在会话 sess-1 上新建一条 TCP 隧道：公网 18080 -> 客户端本机 8080
 curl -X POST -H "Authorization: Bearer <key>" -H 'Content-Type: application/json' \
@@ -286,7 +294,7 @@ curl -X DELETE -H "Authorization: Bearer <key>" \
   只能有一个推送在途，第二个立即 409。调用最多等 10 秒，超时
   返回 504（隧道仍可能迟到注册成功）。
 - 老客户端（不支持推送协议）返回 501，服务端不会把推送消息发给
-  它。桌面客户端默认不接受推送，见桌面端文档。
+  它。桌面客户端默认不接受推送，需在配置页开启，见桌面端文档。
 - 每次创建、替换、移除都记审计事件（`tunnel.push.create` /
   `tunnel.push.replace` / `tunnel.disconnect`），含操作者、目标会话
   与隧道名。

@@ -50,6 +50,7 @@ vi.mock('@/utils/format', () => ({
 }))
 
 vi.mock('@/api', () => ({
+  pushTunnel: vi.fn(),
   fetchClient: vi.fn(),
   fetchTunnels: vi.fn(),
   fetchReconnects: vi.fn(),

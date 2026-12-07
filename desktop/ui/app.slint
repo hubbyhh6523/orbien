@@ -1,7 +1,7 @@
 import { Theme } from "theme.slint";
 import { Sidebar, AppPage } from "sidebar.slint";
 import { LaunchPage } from "pages/launch.slint";
-import { TunnelPage, TunnelRow } from "pages/tunnel.slint";
+import { TunnelPage, TunnelRow, PushedTunnelRow } from "pages/tunnel.slint";
 import { ConfigPage } from "pages/config.slint";
 import { LoggerPage, LogLine } from "pages/logger.slint";
 import { AboutPage } from "pages/about_page.slint";
@@ -10,7 +10,7 @@ import { ToastHost } from "toast.slint";
 import { Tr } from "i18n.slint";
 import { AppMeta } from "version.slint";
 
-export { AppPage, TunnelRow, LogLine, Tr, AboutDialog, AppMeta }
+export { AppPage, TunnelRow, PushedTunnelRow, LogLine, Tr, AboutDialog, AppMeta }
 export component AppWindow inherits Window {
     title: "Orbien Desktop";
     icon: @image-url("../assets/app-icons/128x128.png");
@@ -71,6 +71,7 @@ export component AppWindow inherits Window {
     in-out property <bool> busy: false;
 
     in-out property <[TunnelRow]> tunnels;
+    in-out property <[PushedTunnelRow]> pushed-tunnels;
     in-out property <bool> tunnel-editor-open: false;
     in-out property <int> tunnel-editing-index: -1;
     in-out property <string> tunnel-edit-name: "";
@@ -120,6 +121,8 @@ export component AppWindow inherits Window {
     in-out property <string> config-quic-idle: "30";
     in-out property <string> config-quic-streams: "100000";
     in-out property <string> config-file-path: "";
+    in-out property <bool> config-allow-server-tunnels: false;
+    in-out property <string> config-server-tunnel-allow-list: "";
 
     // Global toast
     in-out property <bool> toast-visible: false;
@@ -202,6 +205,7 @@ export component AppWindow inherits Window {
                 height: parent.content-h;
                 visible: root.page == AppPage.tunnel;
                 tunnels: root.tunnels;
+                pushed-tunnels: root.pushed-tunnels;
                 editing-index: root.tunnel-editing-index;
                 editor-open <=> root.tunnel-editor-open;
                 edit-name <=> root.tunnel-edit-name;
@@ -264,6 +268,8 @@ export component AppWindow inherits Window {
                 quic-idle <=> root.config-quic-idle;
                 quic-streams <=> root.config-quic-streams;
                 config-file-path <=> root.config-file-path;
+                allow-server-tunnels <=> root.config-allow-server-tunnels;
+                server-tunnel-allow-list <=> root.config-server-tunnel-allow-list;
                 save-clicked => { root.config-save(); }
                 reset-clicked => { root.config-reset(); }
                 reset-pin-clicked => { root.config-reset-pin(); }

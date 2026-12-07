@@ -41,7 +41,7 @@ pub enum SessionEnd {
 
 type CtrlRead = ReadHalf<DynStream>;
 type CtrlWrite = WriteHalf<DynStream>;
-type OnTunnelRemote = Arc<dyn Fn(String, String) + Send + Sync>;
+use crate::handle::OnTunnelRemote;
 
 /// Burst above `pool_count` the client tolerates for simultaneous
 /// `ReqDataConn` handling (#13). Mirrors the server's default
@@ -1023,7 +1023,8 @@ impl Control {
                             remote = %remote,
                             "tunnel started"
                         );
-                        (self.on_tunnel_remote)(resp.tunnel_name.clone(), remote);
+                        let pushed = self.tunnels.pushed_target_of(&resp.tunnel_name);
+                        (self.on_tunnel_remote)(resp.tunnel_name.clone(), remote, pushed);
                     } else {
                         tracing::error!(
                             name = %resp.tunnel_name,
