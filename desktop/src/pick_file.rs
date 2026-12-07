@@ -9,6 +9,7 @@ use crate::{apply_config_to_ui, toast_err, AppWindow};
 enum FilterKind {
     Config,
     CertKey,
+    Any,
 }
 
 pub fn pick_into(ui: &AppWindow, target: &str) {
@@ -32,6 +33,11 @@ pub fn pick_into(ui: &AppWindow, target: &str) {
             FilterKind::CertKey,
             ui.global::<crate::Tr>().get_pick_cert_title().to_string(),
             ui.get_config_tls_key().to_string(),
+        ),
+        "tls-tofu" => (
+            FilterKind::Any,
+            ui.global::<crate::Tr>().get_pick_file_title().to_string(),
+            ui.get_config_tls_tofu_store().to_string(),
         ),
         "plugin-cert" => (
             FilterKind::CertKey,
@@ -75,6 +81,9 @@ fn open_dialog(title: &str, kind: FilterKind, current: &str) -> Option<PathBuf> 
                 .add_filter("Certificate / Key", &["pem", "crt", "cer", "key", "pub"])
                 .add_filter("All files", &["*"]);
         }
+        FilterKind::Any => {
+            dlg = dlg.add_filter("All files", &["*"]);
+        }
     }
     dlg.pick_file()
 }
@@ -116,6 +125,7 @@ fn apply_path(weak: &Weak<AppWindow>, target: &str, path: Option<PathBuf>) {
         "tls-ca" => ui.set_config_tls_ca(s),
         "tls-cert" => ui.set_config_tls_cert(s),
         "tls-key" => ui.set_config_tls_key(s),
+        "tls-tofu" => ui.set_config_tls_tofu_store(s),
         "plugin-cert" => ui.set_tunnel_edit_plugin_cert_file(s),
         "plugin-key" => ui.set_tunnel_edit_plugin_key_file(s),
         _ => {}

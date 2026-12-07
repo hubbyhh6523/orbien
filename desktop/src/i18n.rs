@@ -138,6 +138,18 @@ pub fn config_reset(locale: Locale) -> String {
     msg(locale, "msg.config-reset")
 }
 
+pub fn config_pin_reset(locale: Locale) -> String {
+    msg(locale, "msg.config-pin-reset")
+}
+
+pub fn config_pin_reset_none(locale: Locale) -> String {
+    msg(locale, "msg.config-pin-reset-none")
+}
+
+pub fn config_pin_reset_failed(locale: Locale, err: &str) -> String {
+    msg_fmt(locale, "msg.config-pin-reset-failed", &[("{err}", err)])
+}
+
 pub fn client_started(locale: Locale) -> String {
     msg(locale, "msg.client-started")
 }
