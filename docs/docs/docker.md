@@ -241,6 +241,12 @@ docker logs -f orbien
 passkeyStorePath = "/var/lib/orbien/passkeys.json"
 ```
 
+服务端未配置 `certFile`/`keyFile` 时会在配置文件旁生成自签名证书
+（`<配置名>.generated-cert.pem` / `.generated-key.pem`），所以镜像里
+`/etc/orbien` 目录属主是 `orbien`：单文件挂载配置（上面的示例）可直接写；
+若把整个目录只读挂载进来，请改配 `certFile`/`keyFile`，或把目录改成
+`orbien` 可写，否则服务端启动失败。
+
 用命名卷持久化：`-v orbien-data:/var/lib/orbien`（Compose 里写
 `volumes: - orbien-data:/var/lib/orbien` 并在顶层声明该卷）。
 注意：从旧版（root 运行）升级时，如果已有数据目录是 root 属主，

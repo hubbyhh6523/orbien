@@ -20,7 +20,7 @@ COPY docker/conf/orbien.toml /etc/orbien/orbien.toml
 RUN groupadd --system orbien \
     && useradd --system --gid orbien --no-create-home --shell /usr/sbin/nologin orbien \
     && mkdir -p /var/lib/orbien \
-    && chown orbien:orbien /var/lib/orbien
+    && chown orbien:orbien /var/lib/orbien /etc/orbien
 VOLUME /var/lib/orbien
 USER orbien
 ENTRYPOINT ["orbien"]
