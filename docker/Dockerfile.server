@@ -1,13 +1,11 @@
-ARG RUST_VERSION=1.92
-
-FROM node:22-bookworm AS web
+FROM node:22-bookworm@sha256:452a97b71465cc1dfb61eddf8e5f3b6f156bab7de21f37d25d8a61eaccc24844 AS web
 WORKDIR /src
 COPY server-ui/package.json server-ui/package-lock.json ./server-ui/
 RUN cd server-ui && npm ci
 COPY server-ui/ ./server-ui/
 RUN mkdir -p server/assets && cd server-ui && npm run build
 
-FROM rust:${RUST_VERSION}-bookworm AS build
+FROM rust:1.92-bookworm@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY core ./core
@@ -15,15 +13,24 @@ COPY client ./client
 COPY server ./server
 COPY desktop ./desktop
 COPY --from=web /src/server/assets ./server/assets
-RUN cargo build --release -p orbien-server \
+RUN cargo build --release --locked -p orbien-server \
     && strip target/release/orbien-server
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/orbien-server /usr/local/bin/orbien-server
 COPY docker/conf/orbien-server.toml /etc/orbien/orbien-server.toml
-EXPOSE 9527/tcp 9527/udp 9528/udp 80/tcp 443/tcp 8020/tcp
+# Non-root runtime user; /var/lib/orbien is the data volume (e.g. passkey store).
+RUN groupadd --system orbien \
+    && useradd --system --gid orbien --no-create-home --shell /usr/sbin/nologin orbien \
+    && mkdir -p /var/lib/orbien \
+    && chown orbien:orbien /var/lib/orbien /etc/orbien
+VOLUME /var/lib/orbien
+USER orbien
+EXPOSE 9527/tcp 9527/udp 9528/udp 80/tcp 443/tcp
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/9527'
 ENTRYPOINT ["orbien-server"]
 CMD ["-c", "/etc/orbien/orbien-server.toml"]

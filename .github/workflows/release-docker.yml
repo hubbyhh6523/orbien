@@ -18,6 +18,11 @@ permissions:
 jobs:
   docker:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -64,6 +69,8 @@ jobs:
 
       - name: Image names & tags
         id: img
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           OWNER="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
@@ -73,19 +80,22 @@ jobs:
           {
             echo "server_tags<<EOF"
             echo "${SERVER}:${VERSION}"
-            if [[ "$VERSION" != *-* ]]; then
+            if [[ "$EVENT_NAME" = "push" && "$VERSION" != *-* ]]; then
               echo "${SERVER}:latest"
             fi
             echo "EOF"
             echo "client_tags<<EOF"
             echo "${CLIENT}:${VERSION}"
-            if [[ "$VERSION" != *-* ]]; then
+            if [[ "$EVENT_NAME" = "push" && "$VERSION" != *-* ]]; then
               echo "${CLIENT}:latest"
             fi
             echo "EOF"
+            echo "server_image=${SERVER}"
+            echo "client_image=${CLIENT}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Build & push orbien-server
+        id: build-server
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -102,6 +112,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=orbien-server
 
       - name: Build & push orbien
+        id: build-client
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -116,3 +127,69 @@ jobs:
             org.opencontainers.image.version=${{ steps.ver.outputs.version }}
           cache-from: type=gha,scope=orbien-client
           cache-to: type=gha,mode=max,scope=orbien-client
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign images (cosign keyless)
+        env:
+          SERVER_IMAGE: ${{ steps.img.outputs.server_image }}
+          SERVER_DIGEST: ${{ steps.build-server.outputs.digest }}
+          CLIENT_IMAGE: ${{ steps.img.outputs.client_image }}
+          CLIENT_DIGEST: ${{ steps.build-client.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "${SERVER_IMAGE}@${SERVER_DIGEST}"
+          cosign sign --yes "${CLIENT_IMAGE}@${CLIENT_DIGEST}"
+
+      - name: Attest server image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.img.outputs.server_image }}
+          subject-digest: ${{ steps.build-server.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest client image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.img.outputs.client_image }}
+          subject-digest: ${{ steps.build-client.outputs.digest }}
+          push-to-registry: true
+
+      - name: Generate server image SBOM (SPDX)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ steps.img.outputs.server_image }}@${{ steps.build-server.outputs.digest }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          output-file: orbien-server-sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Attest server image SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ steps.img.outputs.server_image }}
+          subject-digest: ${{ steps.build-server.outputs.digest }}
+          sbom-path: orbien-server-sbom.spdx.json
+          push-to-registry: true
+
+      - name: Generate client image SBOM (SPDX)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ steps.img.outputs.client_image }}@${{ steps.build-client.outputs.digest }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          output-file: orbien-sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Attest client image SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ steps.img.outputs.client_image }}
+          subject-digest: ${{ steps.build-client.outputs.digest }}
+          sbom-path: orbien-sbom.spdx.json
+          push-to-registry: true

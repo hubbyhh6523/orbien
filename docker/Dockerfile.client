@@ -1,21 +1,27 @@
 # orbien (CLI client) — multi-stage image
-ARG RUST_VERSION=1.92
 
-FROM rust:${RUST_VERSION}-bookworm AS build
+FROM rust:1.92-bookworm@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY core ./core
 COPY client ./client
 COPY server ./server
 COPY desktop ./desktop
-RUN cargo build --release -p orbien-client \
+RUN cargo build --release --locked -p orbien-client \
     && strip target/release/orbien
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/orbien /usr/local/bin/orbien
 COPY docker/conf/orbien.toml /etc/orbien/orbien.toml
+# Non-root runtime user; /var/lib/orbien is the data volume.
+RUN groupadd --system orbien \
+    && useradd --system --gid orbien --no-create-home --shell /usr/sbin/nologin orbien \
+    && mkdir -p /var/lib/orbien \
+    && chown orbien:orbien /var/lib/orbien /etc/orbien
+VOLUME /var/lib/orbien
+USER orbien
 ENTRYPOINT ["orbien"]
 CMD ["-c", "/etc/orbien/orbien.toml"]

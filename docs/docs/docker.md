@@ -9,8 +9,8 @@ title: Docker 安装
 推荐在生产环境中使用 Docker 或 Docker Compose 方式部署 Orbien，便于管理生命周期与自动重启。
 
 镜像托管于 GitHub Container Registry：
-- 服务端：`ghcr.io/orbien-org/orbien-server:latest`
-- 客户端：`ghcr.io/orbien-org/orbien:latest`
+- 服务端：`ghcr.io/hubbyhh6523/orbien-server:latest`
+- 客户端：`ghcr.io/hubbyhh6523/orbien:latest`
 
 ---
 
@@ -53,7 +53,7 @@ docker run -d \
   -p 9527:9527 \
   -p 8020:8020 \
   -v "$PWD/orbien-server.toml:/etc/orbien/orbien-server.toml:ro" \
-  ghcr.io/orbien-org/orbien-server:latest
+  ghcr.io/hubbyhh6523/orbien-server:latest
 ```
 
 若同时需要 HTTP/HTTPS 虚拟主机，追加端口映射：
@@ -69,7 +69,7 @@ docker run -d \
 # docker-compose.yaml
 services:
   orbien-server:
-    image: ghcr.io/orbien-org/orbien-server:latest
+    image: ghcr.io/hubbyhh6523/orbien-server:latest
     container_name: orbien-server
     restart: unless-stopped
     ports:
@@ -112,7 +112,7 @@ password = "{{env.DASHBOARD_PASSWORD}}"
 # docker-compose.yaml
 services:
   orbien-server:
-    image: ghcr.io/orbien-org/orbien-server:latest
+    image: ghcr.io/hubbyhh6523/orbien-server:latest
     container_name: orbien-server
     restart: unless-stopped
     ports:
@@ -169,7 +169,7 @@ docker run -d \
   --name orbien \
   --restart unless-stopped \
   -v "$PWD/orbien.toml:/etc/orbien/orbien.toml:ro" \
-  ghcr.io/orbien-org/orbien:latest
+  ghcr.io/hubbyhh6523/orbien:latest
 ```
 
 ### 方式一变体：host 网络模式
@@ -185,7 +185,7 @@ docker run -d \
   --restart unless-stopped \
   --network host \
   -v "$PWD/orbien.toml:/etc/orbien/orbien.toml:ro" \
-  ghcr.io/orbien-org/orbien:latest
+  ghcr.io/hubbyhh6523/orbien:latest
 ```
 
 > ⚠️ host 网络模式仅在 Linux 上有效；macOS / Windows 的 Docker Desktop 不支持此模式。
@@ -196,7 +196,7 @@ docker run -d \
 # docker-compose.yaml
 services:
   orbien:
-    image: ghcr.io/orbien-org/orbien:latest
+    image: ghcr.io/hubbyhh6523/orbien:latest
     container_name: orbien
     restart: unless-stopped
     # 若需 host 网络，取消下行注释并删除 ports 配置
@@ -230,6 +230,64 @@ docker logs -f orbien
 未登录连接的超时与数量上限见服务端配置 `[limits]`（默认登录超时 10 秒、
 每 IP 最多 32 个未登录连接），详见严格配置检查文档。
 
+## 非 root 运行、数据卷与健康检查
+
+镜像默认以非 root 系统用户 `orbien` 运行。数据卷为 `/var/lib/orbien`
+（服务端与客户端镜像都声明了该 `VOLUME`），需要落盘的数据请放这里，
+例如 dashboard 的 passkey 存储：
+
+```toml
+[dashboard]
+passkeyStorePath = "/var/lib/orbien/passkeys.json"
+```
+
+服务端未配置 `certFile`/`keyFile` 时会在配置文件旁生成自签名证书
+（`<配置名>.generated-cert.pem` / `.generated-key.pem`），所以镜像里
+`/etc/orbien` 目录属主是 `orbien`：单文件挂载配置（上面的示例）可直接写；
+若把整个目录只读挂载进来，请改配 `certFile`/`keyFile`，或把目录改成
+`orbien` 可写，否则服务端启动失败。
+
+用命名卷持久化：`-v orbien-data:/var/lib/orbien`（Compose 里写
+`volumes: - orbien-data:/var/lib/orbien` 并在顶层声明该卷）。
+注意：从旧版（root 运行）升级时，如果已有数据目录是 root 属主，
+非 root 进程可能写不进去，需要先把属主改给容器内的 `orbien` 用户
+（或删除后让命名卷重新初始化）。
+
+服务端镜像带 `HEALTHCHECK`（探测控制端口 9527），
+`docker ps` / `docker inspect` 可看健康状态；客户端没有固定监听端口，
+不设健康检查。服务端镜像不再声明 `EXPOSE 8020`——dashboard 默认关闭，
+要用时在配置里打开并自行 `-p 8020:8020` 映射（上面的示例即如此）。
+
+非 root 进程绑定 80/443：Docker 默认
+`net.ipv4.ip_unprivileged_port_start=0`，一般可以直接绑；
+若你的环境改过这个 sysctl 导致绑定失败，给容器加
+`--cap-add=NET_BIND_SERVICE`（Compose：`cap_add: [NET_BIND_SERVICE]`）。
+
+## 验证镜像与发布产物
+
+镜像用 cosign keyless 签名（Sigstore，无长期密钥），并带 GitHub
+构建来源与 SBOM attestation。验证签名（以服务端镜像为例，
+把 `<version>` 换成实际版本）：
+
+```shell
+cosign verify ghcr.io/hubbyhh6523/orbien-server:<version> \
+  --certificate-identity-regexp 'https://github.com/hubbyhh6523/orbien/.github/workflows/release-docker.yml@.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://ghcr.io/hubbyhh6523/orbien-server:<version> \
+  --repo hubbyhh6523/orbien
+```
+
+GitHub Release 的产物附带 `SHA256SUMS` 与 SPDX SBOM
+（`orbien-sbom.spdx.json`），并有构建来源与 SBOM attestation：
+
+```shell
+sha256sum -c SHA256SUMS
+gh attestation verify <下载的产物文件> --repo hubbyhh6523/orbien
+```
+
+`latest` 标签只在推送正式版 tag（非预发布）时更新；
+手动触发的 workflow 不会动 `latest`。
+
 ## 升级镜像
 
 ```shell
@@ -240,6 +298,6 @@ docker compose pull && docker compose up -d
 
 ```shell
 docker stop orbien-server && docker rm orbien-server
-docker pull ghcr.io/orbien-org/orbien-server:latest
+docker pull ghcr.io/hubbyhh6523/orbien-server:latest
 # 重新执行 docker run 命令
 ```
