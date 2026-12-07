@@ -154,6 +154,8 @@ fn apply_config_to_ui(ui: &AppWindow, cfg: &orbien_client::ClientConfig) {
     ui.set_config_tls_ca(cfg.transport.tls.trusted_ca_file.clone().into());
     ui.set_config_tls_cert(cfg.transport.tls.cert_file.clone().into());
     ui.set_config_tls_key(cfg.transport.tls.key_file.clone().into());
+    ui.set_config_tls_tofu_store(cfg.transport.tls.tofu_store_file.clone().into());
+    ui.set_config_tls_insecure_skip_verify(cfg.transport.tls.insecure_skip_verify);
     ui.set_config_quic_keepalive(cfg.transport.quic.keepalive_period.to_string().into());
     ui.set_config_quic_idle(cfg.transport.quic.max_idle_timeout.to_string().into());
     ui.set_config_quic_streams(cfg.transport.quic.max_incoming_streams.to_string().into());
@@ -212,6 +214,8 @@ fn persist_server_config(
         &ui.get_config_tls_ca(),
         &ui.get_config_tls_cert(),
         &ui.get_config_tls_key(),
+        &ui.get_config_tls_tofu_store(),
+        ui.get_config_tls_insecure_skip_verify(),
         &ui.get_config_quic_keepalive(),
         &ui.get_config_quic_idle(),
         &ui.get_config_quic_streams(),
@@ -693,6 +697,13 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_tunnels(slint::ModelRc::new(slint::VecModel::<TunnelRow>::from(
             Vec::new(),
         )));
+        // Brand-new config (#16): pre-fill the pin store beside the
+        // config file so the first connect pins instead of being
+        // refused by verify-by-default (#12).
+        ui.set_config_tls_tofu_store(
+            config_bridge::path_display(&config_bridge::default_tofu_store_path(&default_path))
+                .into(),
+        );
         log_store()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -746,6 +757,8 @@ fn main() -> Result<(), slint::PlatformError> {
                             &ui.get_config_tls_ca(),
                             &ui.get_config_tls_cert(),
                             &ui.get_config_tls_key(),
+                            &ui.get_config_tls_tofu_store(),
+                            ui.get_config_tls_insecure_skip_verify(),
                             &ui.get_config_quic_keepalive(),
                             &ui.get_config_quic_idle(),
                             &ui.get_config_quic_streams(),
@@ -1242,6 +1255,35 @@ fn wire_tunnel_and_config(
     });
 
     let ui_weak = ui.as_weak();
+    ui.on_config_reset_pin(move || {
+        let Some(ui) = ui_weak.upgrade() else {
+            return;
+        };
+        let loc = locale_of(&ui);
+        // The UI already asked for confirmation (#16): deleting the
+        // pin means the next connect trusts whatever cert is presented.
+        match config_bridge::reset_pin_store(
+            &ui.get_config_file_path(),
+            &ui.get_config_tls_tofu_store(),
+        ) {
+            Ok(true) => {
+                toast_ok(&ui, i18n::config_pin_reset(loc));
+                push_log(
+                    &ui,
+                    "INFO  certificate pin deleted; next connect will re-pin",
+                );
+            }
+            Ok(false) => {
+                toast_ok(&ui, i18n::config_pin_reset_none(loc));
+            }
+            Err(e) => {
+                toast_err(&ui, i18n::config_pin_reset_failed(loc, &e.to_string()));
+                push_log(&ui, &format!("ERROR failed to delete pin file: {e}"));
+            }
+        }
+    });
+
+    let ui_weak = ui.as_weak();
     ui.on_config_reset(move || {
         if let Some(ui) = ui_weak.upgrade() {
             let loc = locale_of(&ui);
@@ -1261,12 +1303,21 @@ fn wire_tunnel_and_config(
             ui.set_config_tls_ca("".into());
             ui.set_config_tls_cert("".into());
             ui.set_config_tls_key("".into());
+            ui.set_config_tls_insecure_skip_verify(false);
             ui.set_config_quic_keepalive("10".into());
             ui.set_config_quic_idle("30".into());
             ui.set_config_quic_streams("100000".into());
             ui.set_config_show_advanced(false);
             match config_bridge::default_config_path() {
-                Ok(p) => ui.set_config_file_path(config_bridge::path_display(&p).into()),
+                Ok(p) => {
+                    // Reset means a brand-new config: pin store back to
+                    // the default beside it (#16).
+                    ui.set_config_tls_tofu_store(
+                        config_bridge::path_display(&config_bridge::default_tofu_store_path(&p))
+                            .into(),
+                    );
+                    ui.set_config_file_path(config_bridge::path_display(&p).into());
+                }
                 Err(e) => toast_err(&ui, e.to_string()),
             }
             toast_ok(&ui, i18n::config_reset(loc));

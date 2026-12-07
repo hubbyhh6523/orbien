@@ -532,6 +532,11 @@ impl ClientConfig {
         tls.cert_file = super::resolve_maybe_relative(base, &tls.cert_file);
         tls.key_file = super::resolve_maybe_relative(base, &tls.key_file);
         tls.trusted_ca_file = super::resolve_maybe_relative(base, &tls.trusted_ca_file);
+        // #16: the pin store was missing here, so a relative
+        // tofuStoreFile resolved against the process working directory
+        // — launching from a different directory pinned to a different
+        // file, silently defeating the pin.
+        tls.tofu_store_file = super::resolve_maybe_relative(base, &tls.tofu_store_file);
         for t in &mut self.tunnels {
             if let Some(ref mut plugin) = t.plugin {
                 plugin.cert_file = super::resolve_maybe_relative(base, &plugin.cert_file);
@@ -909,6 +914,33 @@ mod tests {
         assert_eq!(parsed.auth_max_failures, pl.auth_max_failures);
         assert_eq!(parsed.auth_lockout_secs, pl.auth_lockout_secs);
         assert_eq!(parsed.idle_timeout_secs, pl.idle_timeout_secs);
+    }
+
+    #[test]
+    fn prepare_runtime_resolves_relative_tofu_store() {
+        // #16: a relative tofuStoreFile must resolve against the config
+        // file's directory like cert/key/CA, not the process CWD.
+        let mut cfg = sample();
+        cfg.transport.tls.tofu_store_file = "tofu-store.txt".into();
+        cfg.transport.tls.trusted_ca_file = "ca.pem".into();
+        cfg.prepare_runtime(Path::new("cfgdir/orbien.toml"));
+        assert_eq!(
+            Path::new(&cfg.transport.tls.tofu_store_file),
+            Path::new("cfgdir").join("tofu-store.txt")
+        );
+        assert_eq!(
+            Path::new(&cfg.transport.tls.trusted_ca_file),
+            Path::new("cfgdir").join("ca.pem")
+        );
+        // Absolute and empty values pass through untouched.
+        let abs = std::env::temp_dir().join("orbien-pins.txt");
+        let mut cfg = sample();
+        cfg.transport.tls.tofu_store_file = abs.to_string_lossy().into_owned();
+        cfg.prepare_runtime(Path::new("cfgdir/orbien.toml"));
+        assert_eq!(Path::new(&cfg.transport.tls.tofu_store_file), abs);
+        let mut cfg = sample();
+        cfg.prepare_runtime(Path::new("cfgdir/orbien.toml"));
+        assert_eq!(cfg.transport.tls.tofu_store_file, "");
     }
 
     #[test]

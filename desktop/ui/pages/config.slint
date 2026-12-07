@@ -52,6 +52,28 @@ component SubSectionTitle inherits Text {
     horizontal-alignment: left;
 }
 
+// Security warning banner (#16): TLS trust state must be visible, not
+// buried in the log.
+component WarningBanner inherits Rectangle {
+    in property <string> text;
+    background: Theme.toast-error-bg;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.toast-error-border;
+    vertical-stretch: 0;
+    horizontal-stretch: 1;
+
+    Text {
+        x: 12px;
+        y: 8px;
+        width: parent.width - 24px;
+        text: root.text;
+        color: Theme.toast-error-fg;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+}
+
 component Panel inherits Rectangle {
     background: Theme.panel;
     border-radius: Theme.radius;
@@ -90,12 +112,15 @@ export component ConfigPage inherits Rectangle {
     in-out property <string> tls-ca: "";
     in-out property <string> tls-cert: "";
     in-out property <string> tls-key: "";
+    in-out property <string> tls-tofu-store: "";
+    in-out property <bool> tls-insecure-skip-verify: false;
     in-out property <string> quic-keepalive: "10";
     in-out property <string> quic-idle: "30";
     in-out property <string> quic-streams: "100000";
     in-out property <string> config-file-path: "";
     callback save-clicked;
     callback reset-clicked;
+    callback reset-pin-clicked;
     callback pick-file(string);
 
     private property <bool> is-quic: root.protocol-index == 2;
@@ -104,6 +129,15 @@ export component ConfigPage inherits Rectangle {
     private property <bool> mux-active: root.mux-applicable && root.tcp-mux;
     private property <bool> tls-toggle-applicable: !root.is-quic;
     private property <bool> show-tls-identity: root.is-quic || root.tls-enable;
+    // #16 warnings mirror require_server_trust (#12): TLS on with no CA
+    // and no pin store is refused, not merely unverified.
+    private property <bool> warn-no-trust: root.show-tls-identity
+        && root.tls-ca == "" && root.tls-tofu-store == ""
+        && !root.tls-insecure-skip-verify;
+    private property <bool> warn-plaintext: !root.show-tls-identity;
+    private property <bool> warn-skip-verify: root.show-tls-identity
+        && root.tls-insecure-skip-verify;
+    private property <bool> pin-reset-confirming: false;
     private property <string> port-placeholder:
         root.is-quic ? Tr.config-server-port-quic-hint
         : root.is-kcp ? Tr.config-server-port-kcp-hint
@@ -235,6 +269,15 @@ export component ConfigPage inherits Rectangle {
                         label: Tr.config-tls-enable;
                         checked <=> root.tls-enable;
                     }
+                    if root.warn-no-trust: WarningBanner {
+                        text: Tr.config-tls-warn-no-trust;
+                    }
+                    if root.warn-plaintext: WarningBanner {
+                        text: Tr.config-tls-warn-plaintext;
+                    }
+                    if root.warn-skip-verify: WarningBanner {
+                        text: Tr.config-tls-warn-skip-verify;
+                    }
                 }
 
                 Panel {
@@ -337,6 +380,76 @@ export component ConfigPage inherits Rectangle {
                                     placeholder: Tr.config-tls-key-hint;
                                     browse-clicked => {
                                         root.pick-file("tls-key");
+                                    }
+                                }
+                            }
+                            FormRow {
+                                FormPathField {
+                                    label: Tr.config-tls-tofu;
+                                    value <=> root.tls-tofu-store;
+                                    placeholder: Tr.config-tls-tofu-hint;
+                                    browse-clicked => {
+                                        root.pick-file("tls-tofu");
+                                    }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    vertical-stretch: 0;
+                                    height: 60px;
+                                    background: transparent;
+                                }
+                            }
+                            SwitchRow {
+                                label: Tr.config-tls-insecure-skip-verify;
+                                checked <=> root.tls-insecure-skip-verify;
+                            }
+                            if !root.pin-reset-confirming: HorizontalLayout {
+                                spacing: 10px;
+                                vertical-stretch: 0;
+                                Button {
+                                    text: Tr.config-tls-reset-pin;
+                                    height: 32px;
+                                    vertical-stretch: 0;
+                                    enabled: root.tls-tofu-store != "";
+                                    clicked => {
+                                        root.pin-reset-confirming = true;
+                                    }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    background: transparent;
+                                }
+                            }
+                            if root.pin-reset-confirming: VerticalLayout {
+                                spacing: 8px;
+                                vertical-stretch: 0;
+                                alignment: stretch;
+                                WarningBanner {
+                                    text: Tr.config-tls-reset-pin-confirm;
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    vertical-stretch: 0;
+                                    Button {
+                                        text: Tr.config-tls-reset-pin-yes;
+                                        height: 32px;
+                                        vertical-stretch: 0;
+                                        clicked => {
+                                            root.pin-reset-confirming = false;
+                                            root.reset-pin-clicked();
+                                        }
+                                    }
+                                    Button {
+                                        text: Tr.cancel;
+                                        height: 32px;
+                                        vertical-stretch: 0;
+                                        clicked => {
+                                            root.pin-reset-confirming = false;
+                                        }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        background: transparent;
                                     }
                                 }
                             }

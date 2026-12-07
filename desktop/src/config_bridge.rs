@@ -150,6 +150,49 @@ pub fn resolve_path(config_path: &str) -> Result<PathBuf> {
     }
 }
 
+/// Default TOFU pin store location for a brand-new config (#16): next
+/// to the config file, i.e. in the app config directory. Fresh desktop
+/// configs are pre-filled with this so the client connects out of the
+/// box and pins the server certificate on first connect — with
+/// verify-by-default (#12) and neither a CA nor a pin store, the
+/// connection is refused outright.
+pub fn default_tofu_store_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("tofu-store.txt"))
+        .unwrap_or_else(|| PathBuf::from("tofu-store.txt"))
+}
+
+/// Delete the TOFU pin store so the next connect re-pins (#16 reset
+/// button). A relative store path resolves against the config file's
+/// directory, matching core's `resolve_paths`. Returns whether a file
+/// was actually removed; an empty store path is a no-op.
+pub fn reset_pin_store(config_path: &str, tofu_store: &str) -> Result<bool> {
+    let store = tofu_store.trim();
+    if store.is_empty() {
+        return Ok(false);
+    }
+    let cfg_path = resolve_path(config_path)?;
+    let store_path = {
+        let p = Path::new(store);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cfg_path
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.join(p))
+                .unwrap_or_else(|| p.to_path_buf())
+        }
+    };
+    match std::fs::remove_file(&store_path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("remove {}", store_path.display())),
+    }
+}
+
 pub fn path_display(path: &Path) -> String {
     path.display().to_string()
 }
@@ -188,7 +231,8 @@ pub fn load_merge_tunnels(
     tunnels: Vec<TunnelConfig>,
 ) -> Result<(ClientConfig, PathBuf)> {
     let path = resolve_path(config_path)?;
-    let mut cfg = if path.is_file() {
+    let is_new = !path.is_file();
+    let mut cfg = if !is_new {
         ClientConfig::load_for_edit(&path).with_context(|| format!("load {}", path.display()))?
     } else {
         build_base(
@@ -203,6 +247,10 @@ pub fn load_merge_tunnels(
             Vec::new(),
         )?
     };
+    if is_new {
+        // Brand-new config: pin on first connect by default (#16).
+        cfg.transport.tls.tofu_store_file = path_display(&default_tofu_store_path(&path));
+    }
     let merged = merge_tunnels(&cfg.tunnels, tunnels);
     cfg.tunnels = merged;
     cfg.complete();
@@ -227,13 +275,16 @@ pub fn load_merge_server_fields(
     tls_ca: &str,
     tls_cert: &str,
     tls_key: &str,
+    tls_tofu_store: &str,
+    tls_insecure_skip_verify: bool,
     quic_keepalive: &str,
     quic_idle: &str,
     quic_streams: &str,
     tunnels: Vec<TunnelConfig>,
 ) -> Result<(ClientConfig, PathBuf)> {
     let path = resolve_path(config_path)?;
-    let mut cfg = if path.is_file() {
+    let is_new = !path.is_file();
+    let mut cfg = if !is_new {
         ClientConfig::load_for_edit(&path).with_context(|| format!("load {}", path.display()))?
     } else {
         ClientConfig {
@@ -273,6 +324,16 @@ pub fn load_merge_server_fields(
     cfg.transport.tls.trusted_ca_file = tls_ca.trim().into();
     cfg.transport.tls.cert_file = tls_cert.trim().into();
     cfg.transport.tls.key_file = tls_key.trim().into();
+    cfg.transport.tls.tofu_store_file = tls_tofu_store.trim().into();
+    if is_new && cfg.transport.tls.tofu_store_file.is_empty() {
+        // Brand-new config with the pin field left empty: pre-fill the
+        // default store beside the config so the first connect pins
+        // instead of being refused (#12 verify-by-default, #16). An
+        // existing config's empty value stays empty — the UI warning
+        // banner covers it; we don't silently rewrite user configs.
+        cfg.transport.tls.tofu_store_file = path_display(&default_tofu_store_path(&path));
+    }
+    cfg.transport.tls.insecure_skip_verify = tls_insecure_skip_verify;
     cfg.transport.quic.keepalive_period = quic_keepalive.trim().parse().unwrap_or(10);
     cfg.transport.quic.max_idle_timeout = quic_idle.trim().parse().unwrap_or(30);
     cfg.transport.quic.max_incoming_streams = quic_streams.trim().parse().unwrap_or(100_000);
@@ -1028,6 +1089,120 @@ mod tests {
         let effective = migrate_legacy_config(&new, std::slice::from_ref(&old));
         assert_eq!(effective, old);
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "cfg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn merge_server_fields(
+        path: &Path,
+        tls_tofu_store: &str,
+        tls_insecure_skip_verify: bool,
+    ) -> ClientConfig {
+        load_merge_server_fields(
+            &path_display(path),
+            "127.0.0.1",
+            "9527",
+            "token",
+            "",
+            0,
+            "1",
+            true,
+            true,
+            "30",
+            "",
+            "",
+            "1500",
+            "",
+            "",
+            "",
+            "",
+            tls_tofu_store,
+            tls_insecure_skip_verify,
+            "10",
+            "30",
+            "100000",
+            Vec::new(),
+        )
+        .unwrap()
+        .0
+    }
+
+    #[test]
+    fn new_config_defaults_pin_store_beside_config() {
+        let dir = test_dir("tofu-new");
+        let path = dir.join("cfg/orbien.toml");
+        let cfg = merge_server_fields(&path, "", false);
+        assert_eq!(
+            Path::new(&cfg.transport.tls.tofu_store_file),
+            dir.join("cfg/tofu-store.txt")
+        );
+        assert!(!cfg.transport.tls.insecure_skip_verify);
+        // An explicit form value wins over the default.
+        let cfg = merge_server_fields(&path, "custom-pins.txt", true);
+        assert_eq!(cfg.transport.tls.tofu_store_file, "custom-pins.txt");
+        assert!(cfg.transport.tls.insecure_skip_verify);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_config_empty_pin_store_stays_empty() {
+        let dir = test_dir("tofu-existing");
+        let path = dir.join("orbien.toml");
+        // Existing config without a pin store: saving must not silently
+        // fill one in (#16 decision 1); the warning banner covers it.
+        let cfg = build_base("127.0.0.1", "9527", "t", "", 0, "1", true, true, Vec::new()).unwrap();
+        save(&path, &cfg).unwrap();
+        let cfg = merge_server_fields(&path, "", false);
+        assert_eq!(cfg.transport.tls.tofu_store_file, "");
+        // Form values round-trip once set.
+        let cfg = merge_server_fields(&path, "pins.txt", true);
+        save(&path, &cfg).unwrap();
+        let (loaded, _) = load_config(&path_display(&path)).unwrap();
+        assert_eq!(loaded.transport.tls.tofu_store_file, "pins.txt");
+        assert!(loaded.transport.tls.insecure_skip_verify);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tunnel_save_on_new_config_defaults_pin_store() {
+        let dir = test_dir("tofu-tunnels-new");
+        let path = dir.join("cfg/orbien.toml");
+        let (cfg, _) = load_merge_tunnels(
+            &path_display(&path),
+            "127.0.0.1",
+            "9527",
+            "token",
+            "",
+            0,
+            "1",
+            true,
+            true,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            Path::new(&cfg.transport.tls.tofu_store_file),
+            dir.join("cfg/tofu-store.txt")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_pin_store_deletes_relative_and_absolute() {
+        let dir = test_dir("tofu-reset");
+        let cfg_path = dir.join("cfg/orbien.toml");
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        let store = dir.join("cfg/tofu-store.txt");
+        std::fs::write(&store, "host\tpin\n").unwrap();
+        // Relative store path resolves against the config directory.
+        assert!(reset_pin_store(&path_display(&cfg_path), "tofu-store.txt").unwrap());
+        assert!(!store.exists());
+        // Already gone / empty field: no-op, not an error.
+        assert!(!reset_pin_store(&path_display(&cfg_path), "tofu-store.txt").unwrap());
+        assert!(!reset_pin_store(&path_display(&cfg_path), "").unwrap());
+        // Absolute path works too.
+        std::fs::write(&store, "host\tpin\n").unwrap();
+        assert!(reset_pin_store(&path_display(&cfg_path), &path_display(&store)).unwrap());
+        assert!(!store.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
