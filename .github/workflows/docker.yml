@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   DOCKER_SMOKE_TOKEN: docker-ci-smoke-token-2026
 
@@ -14,7 +17,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # ── Build server image ────────────────────────────────────────────────────
       - name: Build orbien-server image

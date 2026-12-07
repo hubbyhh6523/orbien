@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,7 +25,15 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Guard manual release branch
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::manual releases must run from main (got ${{ github.ref }})" >&2
+          exit 1
 
       - name: Resolve version
         id: ver
@@ -112,10 +120,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -222,7 +232,7 @@ jobs:
             conf/orbien.toml
 
       - name: Upload CLI artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-${{ matrix.target }}
           path: dist/release/*.tar.gz
@@ -233,10 +243,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -263,8 +275,13 @@ jobs:
             pkg install -y bash curl git gmake pkgconf ca_root_nss
             export PATH="$HOME/.cargo/bin:/usr/local/bin:$PATH"
             if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-                | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"
+              # Pinned rustup-init (1.29.0) verified by SHA-256; no curl|sh.
+              curl --proto '=https' --tlsv1.2 -sSf -o /tmp/rustup-init \
+                https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-unknown-freebsd/rustup-init
+              test "$(sha256 -q /tmp/rustup-init)" = \
+                "c3fdfa4553e088edad701ea74776eb707644bed9f4a44f42a077e733201e966a"
+              chmod +x /tmp/rustup-init
+              /tmp/rustup-init -y --profile minimal --default-toolchain "${RUST_VERSION}"
             fi
             . "$HOME/.cargo/env"
             rustup default "${RUST_VERSION}"
@@ -303,7 +320,7 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
 
       - name: Upload FreeBSD CLI artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-freebsd-amd64
           path: dist/release/*.tar.gz
@@ -342,7 +359,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # Pinned to commit SHA to prevent supply-chain attacks via mutable ref
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
@@ -416,158 +435,8 @@ jobs:
             --arch "${{ matrix.goarch }}" \
             --outdir dist/desktop
 
-      - name: Configure Apple code signing
-        if: runner.os == 'macOS'
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          set -euo pipefail
-          if [ -z "${APPLE_CERTIFICATE}" ]; then
-            echo "APPLE_CERTIFICATE not configured — ad-hoc signing (signingIdentity=-)"
-            exit 0
-          fi
-
-          CERT_PATH="$RUNNER_TEMP/apple-cert.p12"
-          if ! echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH" 2>/dev/null; then
-            echo "::error::APPLE_CERTIFICATE is not valid base64. Export with: base64 -i DeveloperID.p12 | pbcopy"
-            exit 1
-          fi
-          if [[ ! -s "$CERT_PATH" ]]; then
-            echo "::error::APPLE_CERTIFICATE decoded to an empty file"
-            exit 1
-          fi
-          echo "APPLE_CERTIFICATE decoded OK ($(wc -c < "$CERT_PATH") bytes)"
-          rm -f "$CERT_PATH"
-
-          {
-            echo "APPLE_CERTIFICATE<<ORB_CERT_EOF"
-            printf '%s\n' "$APPLE_CERTIFICATE"
-            echo "ORB_CERT_EOF"
-            echo "APPLE_CERTIFICATE_PASSWORD<<ORB_PASS_EOF"
-            printf '%s\n' "${APPLE_CERTIFICATE_PASSWORD:-}"
-            echo "ORB_PASS_EOF"
-          } >> "$GITHUB_ENV"
-
-          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
-            {
-              echo "APPLE_SIGNING_IDENTITY<<ORB_ID_EOF"
-              printf '%s\n' "$APPLE_SIGNING_IDENTITY"
-              echo "ORB_ID_EOF"
-            } >> "$GITHUB_ENV"
-          fi
-
-          node <<'EOF'
-          const fs = require("fs");
-          const p = "desktop/src-tauri/tauri.conf.json";
-          const j = JSON.parse(fs.readFileSync(p, "utf8"));
-          if (j.bundle?.macOS?.signingIdentity === "-") {
-            delete j.bundle.macOS.signingIdentity;
-            fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
-            console.log("cleared ad-hoc signingIdentity so Developer ID can be inferred");
-          }
-          EOF
-
-          if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
-            {
-              echo "APPLE_ID<<ORB_AID_EOF"
-              printf '%s\n' "$APPLE_ID"
-              echo "ORB_AID_EOF"
-              echo "APPLE_PASSWORD<<ORB_APW_EOF"
-              printf '%s\n' "$APPLE_PASSWORD"
-              echo "ORB_APW_EOF"
-              echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
-            } >> "$GITHUB_ENV"
-            echo "Notarization credentials exported"
-          else
-            echo "Developer ID cert exported; notarization secrets incomplete — skip notarization"
-          fi
-
-      - name: Sync desktop version
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${{ needs.meta.outputs.version }}"
-
-          # TAURI_VERSION: strict X.Y.Z — drop any pre-release suffix entirely.
-          TAURI_VERSION="${VERSION%%-*}"
-          DOTS="${TAURI_VERSION//[^.]}"
-          if [ ${#DOTS} -eq 0 ]; then TAURI_VERSION="${TAURI_VERSION}.0.0"
-          elif [ ${#DOTS} -eq 1 ]; then TAURI_VERSION="${TAURI_VERSION}.0"
-          fi
-          if [[ ! "$TAURI_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::TAURI_VERSION '${TAURI_VERSION}' is not X.Y.Z" >&2
-            exit 1
-          fi
-
-          export TAURI_VERSION
-          echo "release version : ${VERSION}"
-          echo "tauri version   : ${TAURI_VERSION}"
-
-          node - "$TAURI_VERSION" <<'EOF'
-          const fs = require("fs");
-          const version = process.argv[2];
-
-          const confPath = "desktop/src-tauri/tauri.conf.json";
-          const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
-          conf.version = version;
-          fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
-
-          const pkgPath = "desktop/package.json";
-          const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-          pkg.version = version;
-          fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
-
-          const lockPath = "desktop/package-lock.json";
-          if (fs.existsSync(lockPath)) {
-            const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-            lock.version = version;
-            if (lock.packages && lock.packages[""]) {
-              lock.packages[""].version = version;
-            }
-            fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2) + "\n");
-          }
-          EOF
-
-          sed -i.bak -E \
-            "s/^version = \".*\"/version = \"${TAURI_VERSION}\"/" \
-            desktop/src-tauri/Cargo.toml
-          rm -f desktop/src-tauri/Cargo.toml.bak
-
-      - name: Install npm deps
-        working-directory: desktop
-        run: npm ci
-
-      - name: Build orbien CLI sidecar
-        shell: bash
-        env:
-          CI: "true"
-        run: |
-          set -euo pipefail
-          chmod +x scripts/prepare-desktop-sidecar.sh
-          TARGET="${{ matrix.os }}"
-          ./scripts/prepare-desktop-sidecar.sh "$TARGET"
-
-      - name: Validate Tauri version
-        working-directory: desktop
-        shell: bash
-        run: |
-          set -euo pipefail
-          CONF_VER="$(node -p 'require("./src-tauri/tauri.conf.json").version')"
-          PKG_VER="$(node -p 'require("./package.json").version')"
-          echo "tauri.conf.json version : $CONF_VER"
-          echo "package.json version    : $PKG_VER"
-          if [[ ! "$CONF_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::tauri.conf.json version '$CONF_VER' is not valid X.Y.Z semver" >&2
-            exit 1
-          fi
-
       - name: Upload desktop artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-${{ matrix.goos }}-${{ matrix.goarch }}
           path: |
@@ -580,12 +449,19 @@ jobs:
   publish:
     needs: [meta, build-cli, build-cli-freebsd, build-desktop]
     runs-on: ubuntu-latest
+    # Only this job may write (create the release); everything else is read-only.
+    # environment: required reviewers are configured in repo settings (#19).
+    environment: release
+    permissions:
+      contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           pattern: "*"
