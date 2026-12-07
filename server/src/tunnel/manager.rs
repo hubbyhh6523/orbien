@@ -1,4 +1,5 @@
 use super::{HttpTunnel, HttpsTunnel, TcpMuxTunnel, TcpTunnel, UdpTunnel};
+use orbien_core::msg::NewTunnel;
 use std::collections::HashMap;
 
 pub enum RegisteredTunnel {
@@ -34,6 +35,11 @@ impl RegisteredTunnel {
 struct TunnelEntry {
     tunnel: RegisteredTunnel,
     local_addr: String,
+    /// The definition this tunnel was registered with (#10 slice 1):
+    /// a failed TCP/UDP replace re-registers it to restore the old
+    /// tunnel. Kept in memory only; never logged (it can carry a
+    /// basic-auth password).
+    definition: NewTunnel,
 }
 
 pub struct TunnelManager {
@@ -52,8 +58,13 @@ impl TunnelManager {
         name: String,
         tunnel: RegisteredTunnel,
         local_addr: String,
+        definition: NewTunnel,
     ) -> Option<&'static str> {
-        let entry = TunnelEntry { tunnel, local_addr };
+        let entry = TunnelEntry {
+            tunnel,
+            local_addr,
+            definition,
+        };
         if let Some(old) = self.tunnels.insert(name, entry) {
             let ty = old.tunnel.tunnel_type();
             old.tunnel.close().await;
@@ -120,6 +131,20 @@ impl TunnelManager {
                 }
             })
             .collect()
+    }
+
+    /// The definition `name` was registered with, if present (#10
+    /// slice 1: decides whether a TCP/UDP replace must release the
+    /// old listener before binding).
+    pub fn definition(&self, name: &str) -> Option<NewTunnel> {
+        self.tunnels.get(name).map(|e| e.definition.clone())
+    }
+
+    /// Remove `name` without closing it, handing the tunnel and its
+    /// definition to the caller (#10 slice 1: the caller closes it,
+    /// then re-registers the definition if the replacement fails).
+    pub fn take(&mut self, name: &str) -> Option<(RegisteredTunnel, NewTunnel)> {
+        self.tunnels.remove(name).map(|e| (e.tunnel, e.definition))
     }
 
     pub fn len(&self) -> usize {

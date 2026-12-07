@@ -8,7 +8,20 @@ use crate::tunnel::{
 use anyhow::{anyhow, Result};
 use orbien_core::limit::BandwidthLimiter;
 use orbien_core::msg::{self, CloseTunnel, Message, NewTunnel, NewTunnelResp};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+
+/// How a registration treats an existing tunnel of the same name
+/// (#10 slice 1). `Replace` is the historical client behavior;
+/// `CreateOnly` fails instead of replacing, for the server-initiated
+/// push API (slice 2). The existence check lives inside
+/// `register_tunnel`, under the per-session registration lock, so it
+/// cannot race a concurrent client-initiated registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegisterMode {
+    Replace,
+    CreateOnly,
+}
 
 impl Control {
     fn note_tunnel_registered(&self, name: &str, tunnel_type: &str) {
@@ -81,7 +94,7 @@ impl Control {
     }
 
     pub(super) async fn handle_new_tunnel(self: &Arc<Self>, np: NewTunnel) -> Result<()> {
-        let resp = match self.register_tunnel(&np).await {
+        let resp = match self.register_tunnel(&np, RegisterMode::Replace).await {
             Ok(remote_addr) => {
                 // #4: record the registered definition in the health
                 // store. An unchanged re-registration keeps the stored
@@ -91,6 +104,15 @@ impl Control {
                 let service = format_local_addr(&np.local_ip, np.local_port);
                 self.note_health_registered(&np.tunnel_name, &service, &np.health_check)
                     .await;
+                // #10 slice 1: registration now runs on the queue
+                // worker, so a shutdown can drain the manager while
+                // this registration is in flight and the insert lands
+                // after the drain. If the session ended meanwhile,
+                // remove what was just registered instead of leaking
+                // a listener on a dead session.
+                if self.closed.load(Ordering::SeqCst) {
+                    self.kick_tunnel(&np.tunnel_name).await;
+                }
                 NewTunnelResp {
                     tunnel_name: np.tunnel_name.clone(),
                     remote_addr,
@@ -126,11 +148,27 @@ impl Control {
         Ok(())
     }
 
-    async fn register_tunnel(self: &Arc<Self>, np: &NewTunnel) -> Result<String> {
+    pub(crate) async fn register_tunnel(
+        self: &Arc<Self>,
+        np: &NewTunnel,
+        mode: RegisterMode,
+    ) -> Result<String> {
+        // #10 slice 1: one registration at a time per session. The
+        // queue worker already serializes client operations; this
+        // lock extends the same atomicity to a future API caller
+        // (slice 2), so the create-only check below and the insert
+        // cannot interleave with another registration.
+        let _guard = self.register_lock.lock().await;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(anyhow!("session closed"));
+        }
         // #11: reject over-limit registrations before any listener or
         // route is created. A rejection lands in NewTunnelResp.error via
         // handle_new_tunnel; nothing is created on this path.
         let is_reregister = self.has_tunnel(&np.tunnel_name).await;
+        if mode == RegisterMode::CreateOnly && is_reregister {
+            return Err(anyhow!("tunnel already exists: {}", np.tunnel_name));
+        }
         let tunnels_in_session = self.tunnel_count().await;
         super::validate::validate_new_tunnel(np, tunnels_in_session, is_reregister)
             .map_err(|e| anyhow!("{e}"))?;
@@ -148,6 +186,10 @@ impl Control {
             &np.protocol,
             remote_port,
         )?;
+        self.register_by_protocol(np).await
+    }
+
+    async fn register_by_protocol(self: &Arc<Self>, np: &NewTunnel) -> Result<String> {
         match np.protocol.as_str() {
             "tcp" => self.register_tcp_tunnel(np).await,
             "tcpmux" => self.register_tcpmux_tunnel(np).await,
@@ -156,6 +198,59 @@ impl Control {
             "udp" => self.register_udp_tunnel(np).await,
             other => Err(anyhow!("unsupported tunnel protocol: {other}")),
         }
+    }
+
+    /// Whether replacing `old` with `np` must release the old
+    /// listener before binding (#10 slice 1): only when both are the
+    /// same socket type on the same port. In every other case the new
+    /// listener binds first and the old tunnel keeps serving until
+    /// the insert closes it, so a bind failure loses nothing.
+    fn must_release_first(old: &Option<NewTunnel>, np: &NewTunnel) -> bool {
+        match old {
+            Some(old) => old.protocol == np.protocol && old.remote_port == np.remote_port,
+            None => false,
+        }
+    }
+
+    /// Remove and close the tunnel `name`, returning its definition
+    /// for a possible restore (#10 slice 1).
+    async fn take_old_tunnel(&self, name: &str) -> Option<NewTunnel> {
+        let taken = self.tunnels.lock().await.take(name);
+        match taken {
+            Some((tunnel, definition)) => {
+                let ty = tunnel.tunnel_type();
+                tunnel.close().await;
+                self.metrics.close_tunnel(name, ty);
+                Some(definition)
+            }
+            None => None,
+        }
+    }
+
+    /// Re-register a definition whose replacement failed to bind
+    /// (#10 slice 1). Goes straight to the per-protocol path: the
+    /// definition was validated and authorized when first
+    /// registered, and re-checking policy here could refuse to
+    /// restore a tunnel that was live a moment ago. Failure is
+    /// logged; the caller still returns the original bind error.
+    fn restore_tunnel(
+        self: &Arc<Self>,
+        old: NewTunnel,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let name = old.tunnel_name.clone();
+            match self.register_by_protocol(&old).await {
+                Ok(_) => tracing::info!(
+                    tunnel = %name,
+                    "replacement failed to bind; previous tunnel restored"
+                ),
+                Err(e) => tracing::warn!(
+                    tunnel = %name,
+                    error = %sanitize_for_logging(&e.to_string()),
+                    "replacement failed to bind and restoring the previous tunnel also failed"
+                ),
+            }
+        })
     }
 
     async fn register_tcp_tunnel(self: &Arc<Self>, np: &NewTunnel) -> Result<String> {
@@ -179,18 +274,23 @@ impl Control {
             )
             .await;
 
-        {
-            // #11: the old listener must be released before the new one
-            // can bind the same port, so TCP keeps the remove-first order
-            // (unlike HTTP/HTTPS, whose registration is atomic). A failed
-            // re-bind therefore still loses the old tunnel, as before.
-            let mut tm = self.tunnels.lock().await;
-            if let Some(old_ty) = tm.remove(&name).await {
-                self.metrics.close_tunnel(&name, old_ty);
-            }
-        }
+        // #10 slice 1: validation, policy and limits all ran above,
+        // before anything is removed. The old listener is released
+        // first only when the new one needs the same socket
+        // (same protocol, same port); otherwise the new listener
+        // binds while the old tunnel still serves, and the insert
+        // below closes the old one. If binding fails after a
+        // release-first removal, the old definition is re-registered
+        // (brief listen gap, established connections unaffected) —
+        // a failed replace no longer drops the tunnel.
+        let old_def = self.tunnels.lock().await.definition(&name);
+        let removed_old = if Self::must_release_first(&old_def, np) {
+            self.take_old_tunnel(&name).await
+        } else {
+            None
+        };
 
-        let tunnel = TcpTunnel::start(
+        let tunnel = match TcpTunnel::start(
             name.clone(),
             bind_addr,
             remote_port,
@@ -199,14 +299,31 @@ impl Control {
             Arc::clone(&self.access),
             max_connections,
         )
-        .await?;
+        .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(old) = removed_old {
+                    self.restore_tunnel(old).await;
+                }
+                return Err(e);
+            }
+        };
         let remote_addr = format!(":{}", remote_port);
 
         let local_addr = format_local_addr(&np.local_ip, np.local_port);
         let mut tm = self.tunnels.lock().await;
-        let _ = tm
-            .insert(name.clone(), RegisteredTunnel::Tcp(tunnel), local_addr)
-            .await;
+        if let Some(old_ty) = tm
+            .insert(
+                name.clone(),
+                RegisteredTunnel::Tcp(tunnel),
+                local_addr,
+                np.clone(),
+            )
+            .await
+        {
+            self.metrics.close_tunnel(&name, old_ty);
+        }
         self.note_tunnel_registered(&name, "tcp");
         tracing::info!(tunnel = %np.tunnel_name, port = remote_port, "tcp tunnel registered");
         Ok(remote_addr)
@@ -246,7 +363,12 @@ impl Control {
         let local_addr = format_local_addr(&np.local_ip, np.local_port);
         let mut tm = self.tunnels.lock().await;
         let _ = tm
-            .insert(name.clone(), RegisteredTunnel::TcpMux(tunnel), local_addr)
+            .insert(
+                name.clone(),
+                RegisteredTunnel::TcpMux(tunnel),
+                local_addr,
+                np.clone(),
+            )
             .await;
         self.note_tunnel_registered(&name, "tcpmux");
         tracing::info!(tunnel = %np.tunnel_name, port = np.remote_port, "tcpmux tunnel registered");
@@ -295,7 +417,12 @@ impl Control {
         let local_addr = format_local_addr(&np.local_ip, np.local_port);
         let mut tm = self.tunnels.lock().await;
         let _ = tm
-            .insert(name.clone(), RegisteredTunnel::Http(tunnel), local_addr)
+            .insert(
+                name.clone(),
+                RegisteredTunnel::Http(tunnel),
+                local_addr,
+                np.clone(),
+            )
             .await;
         self.note_tunnel_registered(&name, "http");
         Ok(remote_addr)
@@ -341,7 +468,12 @@ impl Control {
         let local_addr = format_local_addr(&np.local_ip, np.local_port);
         let mut tm = self.tunnels.lock().await;
         let _ = tm
-            .insert(name.clone(), RegisteredTunnel::Https(tunnel), local_addr)
+            .insert(
+                name.clone(),
+                RegisteredTunnel::Https(tunnel),
+                local_addr,
+                np.clone(),
+            )
             .await;
         self.note_tunnel_registered(&name, "https");
         Ok(remote_addr)
@@ -370,16 +502,16 @@ impl Control {
             per_tunnel_pps: self.cfg.limits.udp_packets_per_sec_per_tunnel,
         };
 
-        {
-            // #11: same as TCP above — the old socket must be released
-            // before the new one can bind the same port.
-            let mut tm = self.tunnels.lock().await;
-            if let Some(old_ty) = tm.remove(&name).await {
-                self.metrics.close_tunnel(&name, old_ty);
-            }
-        }
+        // #10 slice 1: same release-first-only-when-needed order and
+        // failed-bind restore as TCP above.
+        let old_def = self.tunnels.lock().await.definition(&name);
+        let removed_old = if Self::must_release_first(&old_def, np) {
+            self.take_old_tunnel(&name).await
+        } else {
+            None
+        };
 
-        let tunnel = UdpTunnel::start(
+        let tunnel = match UdpTunnel::start(
             name.clone(),
             bind_addr,
             remote_port,
@@ -389,14 +521,31 @@ impl Control {
             limits,
             Arc::clone(&self.access),
         )
-        .await?;
+        .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                if let Some(old) = removed_old {
+                    self.restore_tunnel(old).await;
+                }
+                return Err(e);
+            }
+        };
         let remote_addr = format!(":{}", remote_port);
 
         let local_addr = format_local_addr(&np.local_ip, np.local_port);
         let mut tm = self.tunnels.lock().await;
-        let _ = tm
-            .insert(name.clone(), RegisteredTunnel::Udp(tunnel), local_addr)
-            .await;
+        if let Some(old_ty) = tm
+            .insert(
+                name.clone(),
+                RegisteredTunnel::Udp(tunnel),
+                local_addr,
+                np.clone(),
+            )
+            .await
+        {
+            self.metrics.close_tunnel(&name, old_ty);
+        }
         self.note_tunnel_registered(&name, "udp");
         tracing::info!(tunnel = %np.tunnel_name, port = remote_port, "udp tunnel registered");
         Ok(remote_addr)
@@ -426,8 +575,174 @@ fn effective_udp_sessions(client_max: usize, operator_cap: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_control;
     use super::effective_udp_sessions;
+    use super::RegisterMode;
     use orbien_core::limit::{effective_bandwidth_mbps, BandwidthLimitSide};
+    use orbien_core::msg::NewTunnel;
+
+    fn tunnel(name: &str, protocol: &str, port: u16) -> NewTunnel {
+        NewTunnel {
+            tunnel_name: name.into(),
+            protocol: protocol.into(),
+            remote_port: port as i32,
+            local_ip: "127.0.0.1".into(),
+            local_port: 8080,
+            ..Default::default()
+        }
+    }
+
+    async fn free_tcp_port() -> u16 {
+        tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    /// #10 slice 1: create-only rejects an existing name inside the
+    /// registration path and leaves the existing tunnel untouched;
+    /// a fresh name registers normally.
+    #[tokio::test]
+    async fn create_only_rejects_existing_name() {
+        let (control, _peer) = test_control("sess-create-only");
+        let port = free_tcp_port().await;
+        control
+            .register_tunnel(&tunnel("web", "tcp", port), RegisterMode::CreateOnly)
+            .await
+            .expect("first create-only registration");
+
+        let other = free_tcp_port().await;
+        let err = control
+            .register_tunnel(&tunnel("web", "tcp", other), RegisterMode::CreateOnly)
+            .await
+            .expect_err("second create-only registration must fail");
+        assert!(
+            err.to_string().contains("already exists"),
+            "unexpected error: {err}"
+        );
+        // The original tunnel is still the live one.
+        let summaries = control.tunnel_summaries().await;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].remote_addr, format!(":{port}"));
+
+        control.shutdown().await;
+    }
+
+    /// #10 slice 1: replacing a TCP tunnel with a definition whose
+    /// port cannot bind keeps the old tunnel serving on its port
+    /// (before, remove-first dropped it). The new port is occupied
+    /// by an unrelated listener, so the bind fails deterministically.
+    #[tokio::test]
+    async fn tcp_replace_bind_failure_keeps_old_tunnel() {
+        let (control, _peer) = test_control("sess-tcp-rollback");
+        let port = free_tcp_port().await;
+        control
+            .register_tunnel(&tunnel("web", "tcp", port), RegisterMode::Replace)
+            .await
+            .expect("initial registration");
+
+        let blocker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blocked = blocker.local_addr().unwrap().port();
+        control
+            .register_tunnel(&tunnel("web", "tcp", blocked), RegisterMode::Replace)
+            .await
+            .expect_err("bind on occupied port must fail");
+
+        assert!(control.has_tunnel("web").await);
+        let summaries = control.tunnel_summaries().await;
+        assert_eq!(summaries[0].remote_addr, format!(":{port}"));
+        // Still listening on the old port.
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("old tunnel still accepts");
+
+        drop(blocker);
+        control.shutdown().await;
+    }
+
+    /// #10 slice 1: the restore half of the release-first path
+    /// (same protocol, same port) re-registers the retained old
+    /// definition. Staging a real same-port bind failure needs a
+    /// third party grabbing the port in the release gap, so the
+    /// restore is exercised directly here; the bind-failure tests
+    /// above cover the replace paths that can fail deterministically.
+    #[tokio::test]
+    async fn restore_tunnel_reregisters_old_definition() {
+        let (control, _peer) = test_control("sess-restore");
+        let port = free_tcp_port().await;
+        control
+            .register_tunnel(&tunnel("web", "tcp", port), RegisterMode::Replace)
+            .await
+            .expect("initial registration");
+
+        let old = control
+            .take_old_tunnel("web")
+            .await
+            .expect("old definition retained");
+        assert!(!control.has_tunnel("web").await);
+
+        control.restore_tunnel(old).await;
+        assert!(control.has_tunnel("web").await);
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("restored tunnel accepts");
+
+        control.shutdown().await;
+    }
+
+    /// #10 slice 1: UDP replace whose new port cannot bind keeps
+    /// the old tunnel (bind-only, so this runs even where UDP
+    /// sendto is blocked).
+    #[tokio::test]
+    async fn udp_replace_bind_failure_keeps_old_tunnel() {
+        let (control, _peer) = test_control("sess-udp-rollback");
+        let port = {
+            let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            s.local_addr().unwrap().port()
+        };
+        control
+            .register_tunnel(&tunnel("dns", "udp", port), RegisterMode::Replace)
+            .await
+            .expect("initial registration");
+
+        let blocker = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blocked = blocker.local_addr().unwrap().port();
+        control
+            .register_tunnel(&tunnel("dns", "udp", blocked), RegisterMode::Replace)
+            .await
+            .expect_err("bind on occupied port must fail");
+
+        assert!(control.has_tunnel("dns").await);
+        let summaries = control.tunnel_summaries().await;
+        assert_eq!(summaries[0].remote_addr, format!(":{port}"));
+
+        drop(blocker);
+        control.shutdown().await;
+    }
+
+    /// #10 slice 1: a same-port TCP replace still works end to end
+    /// (release-first, rebind, new definition live).
+    #[tokio::test]
+    async fn tcp_same_port_replace_succeeds() {
+        let (control, _peer) = test_control("sess-same-port");
+        let port = free_tcp_port().await;
+        control
+            .register_tunnel(&tunnel("web", "tcp", port), RegisterMode::Replace)
+            .await
+            .expect("initial registration");
+        let mut replacement = tunnel("web", "tcp", port);
+        replacement.local_port = 9090;
+        control
+            .register_tunnel(&replacement, RegisterMode::Replace)
+            .await
+            .expect("same-port replace");
+        let summaries = control.tunnel_summaries().await;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].local_addr, "127.0.0.1:9090");
+        control.shutdown().await;
+    }
 
     #[test]
     fn effective_udp_sessions_client_can_only_lower() {

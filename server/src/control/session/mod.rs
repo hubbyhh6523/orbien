@@ -12,7 +12,9 @@ use crate::tunnel::{
 };
 use anyhow::{anyhow, Result};
 use orbien_core::config::ServerConfig;
-use orbien_core::msg::{self, HealthReport, HealthState, KickOut, Message, Ping, Pong};
+use orbien_core::msg::{
+    self, CloseTunnel, HealthReport, HealthState, KickOut, Message, NewTunnel, Ping, Pong,
+};
 use orbien_core::transport::DynStream;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -28,6 +30,26 @@ use tokio::time::sleep;
 
 type CtrlRead = ReadHalf<DynStream>;
 type CtrlWrite = WriteHalf<DynStream>;
+
+/// Tunnel register/close operations, applied by one worker task per
+/// session in arrival order (#10 slice 1). Registration used to run
+/// inside the read loop, so a slow registration blocked Ping handling
+/// (and the heartbeat watchdog then killed a healthy session). The
+/// serial queue keeps the ordering clients rely on — `NewTunnelResp`s
+/// go out in request order, and a `CloseTunnel` sent after a
+/// `NewTunnel` of the same name applies after it — while Ping, health
+/// reports and P2P messages are handled as they arrive. A Pong may
+/// overtake a pending `NewTunnelResp`; clients match responses by
+/// tunnel name and treat Ping independently, so that is harmless.
+enum TunnelOp {
+    New(Box<NewTunnel>),
+    Close(CloseTunnel),
+}
+
+/// Pending tunnel operations per session. Twice the per-session tunnel
+/// cap, so a login bulk registration never fills it; a client flooding
+/// past it gets read-loop backpressure instead of unbounded queueing.
+const TUNNEL_OP_QUEUE: usize = 64;
 
 /// Minimal interface the control session needs from the Service layer in order
 /// to dispatch P2P broker messages without creating a circular dependency.
@@ -73,6 +95,16 @@ pub struct Control {
     log_throttle: LogThrottle,
     shutdown_notify: Notify,
     tunnels: Mutex<TunnelManager>,
+    /// #10 slice 1: register/close queue drained by the worker task
+    /// spawned in `run()` (see `TunnelOp`). The receiver is taken by
+    /// `run()`; the sender stays for the read loop.
+    tunnel_ops_tx: mpsc::Sender<TunnelOp>,
+    tunnel_ops_rx: Mutex<Option<mpsc::Receiver<TunnelOp>>>,
+    /// #10 slice 1: serializes whole registrations, so the
+    /// create-only existence check and the insert are atomic even
+    /// when a future API caller (slice 2) registers concurrently
+    /// with the client's own queue worker.
+    register_lock: Mutex<()>,
     bg_tasks: Mutex<JoinSet<()>>,
     closed: AtomicBool,
     pool_count: usize,
@@ -149,6 +181,7 @@ impl Control {
             .unwrap_or_else(|_| SocketAddr::from_str("0.0.0.0:0").unwrap());
 
         let (reader, writer) = tokio::io::split(stream);
+        let (tunnel_ops_tx, tunnel_ops_rx) = mpsc::channel(TUNNEL_OP_QUEUE);
         // #11: the data-conn pool holds at most what the server asked the
         // client for (pool_count), not a hardcoded 64.
         let (data_tx, data_rx) = mpsc::channel(pool_count.max(1));
@@ -174,6 +207,9 @@ impl Control {
             log_throttle: LogThrottle::new(Duration::from_secs(10)),
             shutdown_notify: Notify::new(),
             tunnels: Mutex::new(TunnelManager::new()),
+            tunnel_ops_tx,
+            tunnel_ops_rx: Mutex::new(Some(tunnel_ops_rx)),
+            register_lock: Mutex::new(()),
             bg_tasks: Mutex::new(JoinSet::new()),
             closed: AtomicBool::new(false),
             pool_count: pool_count.max(1),
@@ -454,6 +490,33 @@ impl Control {
             }
         }
 
+        // Tunnel register/close worker (#10 slice 1, see TunnelOp):
+        // one task per session applying operations serially, so the
+        // read loop below stays free for Ping/health/P2P while a
+        // registration is slow. A failed response write means the
+        // control stream is broken; that ended the session when
+        // registration ran in the read loop, and still does.
+        if let Some(mut rx) = self.tunnel_ops_rx.lock().await.take() {
+            let this = Arc::clone(&self);
+            self.bg_tasks.lock().await.spawn(async move {
+                while let Some(op) = rx.recv().await {
+                    let result = match op {
+                        TunnelOp::New(np) => this.handle_new_tunnel(*np).await,
+                        TunnelOp::Close(cp) => this.handle_close_tunnel(cp).await,
+                    };
+                    if let Err(e) = result {
+                        tracing::warn!(
+                            session_id = %this.session_id,
+                            error = %e,
+                            "tunnel operation failed; ending session"
+                        );
+                        this.shutdown().await;
+                        break;
+                    }
+                }
+            });
+        }
+
         // Message read loop
         loop {
             if self.closed.load(Ordering::SeqCst) {
@@ -480,8 +543,21 @@ impl Control {
             };
 
             match msg {
-                Message::NewTunnel(np) => self.handle_new_tunnel(np).await?,
-                Message::CloseTunnel(cp) => self.handle_close_tunnel(cp).await?,
+                // #10 slice 1: queued for the serial worker, not
+                // applied here, so Ping is never stuck behind a slow
+                // registration. A full queue backpressures the read
+                // loop (the client is flooding); a closed queue means
+                // the worker ended the session.
+                Message::NewTunnel(np) => self
+                    .tunnel_ops_tx
+                    .send(TunnelOp::New(Box::new(np)))
+                    .await
+                    .map_err(|_| anyhow!("tunnel operation queue closed"))?,
+                Message::CloseTunnel(cp) => self
+                    .tunnel_ops_tx
+                    .send(TunnelOp::Close(cp))
+                    .await
+                    .map_err(|_| anyhow!("tunnel operation queue closed"))?,
                 Message::Ping(p) => self.handle_ping(p).await?,
                 // #4: a health report is a state update, not an error:
                 // a bad one is logged and dropped inside the handler,
@@ -603,5 +679,171 @@ impl Control {
             msg::write_msg(w, &Message::Pong(Pong::default())).await?;
         }
         Ok(())
+    }
+}
+
+/// A Control far enough to register tunnels and run the read loop:
+/// built by hand instead of through register_control, which needs a
+/// live login. Returns the duplex peer too: dropping it breaks the
+/// control's writer, so the caller must hold it for the whole test.
+/// Shared by the session tests here and in `register`.
+#[cfg(test)]
+pub(crate) fn test_control(session_id: &str) -> (Arc<Control>, tokio::io::DuplexStream) {
+    let (peer, stream) = tokio::io::duplex(64 * 1024);
+    let mut cfg = ServerConfig::default();
+    cfg.proxy_addr = "127.0.0.1".into();
+    let access = Arc::new(RwLock::new(Arc::new(
+        AccessPolicy::from_server_config(&cfg).expect("default config builds an access policy"),
+    )));
+    let tcp_mux = Arc::new(TcpMux::new(
+        "127.0.0.1".to_string(),
+        Arc::clone(&access),
+        &cfg.limits,
+    ));
+    let control = Arc::new(Control::new(
+        session_id.into(),
+        orbien_core::transport::boxed_stream(stream),
+        cfg,
+        1,
+        None,
+        None,
+        tcp_mux,
+        access,
+        "user".into(),
+        "host".into(),
+        "linux".into(),
+        "x86_64".into(),
+        "0.2.0".into(),
+        "127.0.0.1:1".into(),
+        MemMetrics::new(),
+        format!("token-id-{session_id}"),
+        "00".repeat(32),
+    ));
+    (control, peer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_control;
+    use orbien_core::msg::{self, CloseTunnel, Message, NewTunnel, Ping};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::DuplexStream;
+
+    async fn free_port() -> u16 {
+        tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn tcp_tunnel(name: &str, port: u16) -> NewTunnel {
+        NewTunnel {
+            tunnel_name: name.into(),
+            protocol: "tcp".into(),
+            remote_port: port as i32,
+            local_ip: "127.0.0.1".into(),
+            local_port: 8080,
+            ..Default::default()
+        }
+    }
+
+    /// Read until a message that is not a pool refill request.
+    async fn read_non_pool(peer: &mut DuplexStream) -> Message {
+        loop {
+            let m = tokio::time::timeout(Duration::from_secs(5), msg::read_msg(peer))
+                .await
+                .expect("message within 5s")
+                .expect("readable message");
+            if !matches!(m, Message::ReqDataConn(_)) {
+                return m;
+            }
+        }
+    }
+
+    /// #10 slice 1: a registration stuck behind the access-policy
+    /// lock must not block Ping handling — before the queue, the
+    /// read loop awaited registration inline and the Pong waited
+    /// for it (long enough for the heartbeat watchdog to kill a
+    /// healthy session). Responses still arrive in request order.
+    #[tokio::test]
+    async fn ping_not_blocked_by_slow_registration() {
+        let (control, mut peer) = test_control("sess-ping");
+        let run = tokio::spawn(Arc::clone(&control).run());
+        let port = free_port().await;
+
+        // Hold the policy write lock: registration blocks in
+        // authorize_proxy until it is released.
+        let policy_guard = control.access.write().await;
+        msg::write_msg(&mut peer, &Message::NewTunnel(tcp_tunnel("web", port)))
+            .await
+            .unwrap();
+        msg::write_msg(&mut peer, &Message::Ping(Ping::default()))
+            .await
+            .unwrap();
+
+        // The Pong overtakes the pending registration response.
+        match read_non_pool(&mut peer).await {
+            Message::Pong(_) => {}
+            other => panic!("expected Pong before NewTunnelResp, got {other:?}"),
+        }
+        assert!(!control.has_tunnel("web").await);
+
+        drop(policy_guard);
+        match read_non_pool(&mut peer).await {
+            Message::NewTunnelResp(resp) => {
+                assert_eq!(resp.tunnel_name, "web");
+                assert!(resp.error.is_empty(), "registration failed: {}", resp.error);
+            }
+            other => panic!("expected NewTunnelResp, got {other:?}"),
+        }
+        assert!(control.has_tunnel("web").await);
+
+        control.shutdown().await;
+        let _ = run.await;
+    }
+
+    /// #10 slice 1: register/close operations apply in arrival
+    /// order (login bulk registration and --watch modify rely on
+    /// it): New, Close, New of the same name ends with the second
+    /// definition live, and responses come back in request order.
+    #[tokio::test]
+    async fn tunnel_ops_apply_in_arrival_order() {
+        let (control, mut peer) = test_control("sess-order");
+        let run = tokio::spawn(Arc::clone(&control).run());
+        let (p1, p2) = (free_port().await, free_port().await);
+
+        msg::write_msg(&mut peer, &Message::NewTunnel(tcp_tunnel("web", p1)))
+            .await
+            .unwrap();
+        msg::write_msg(
+            &mut peer,
+            &Message::CloseTunnel(CloseTunnel {
+                tunnel_name: "web".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        msg::write_msg(&mut peer, &Message::NewTunnel(tcp_tunnel("web", p2)))
+            .await
+            .unwrap();
+
+        for expected in [p1, p2] {
+            match read_non_pool(&mut peer).await {
+                Message::NewTunnelResp(resp) => {
+                    assert!(resp.error.is_empty(), "registration failed: {}", resp.error);
+                    assert_eq!(resp.remote_addr, format!(":{expected}"));
+                }
+                other => panic!("expected NewTunnelResp, got {other:?}"),
+            }
+        }
+        let summaries = control.tunnel_summaries().await;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].remote_addr, format!(":{p2}"));
+
+        control.shutdown().await;
+        let _ = run.await;
     }
 }
