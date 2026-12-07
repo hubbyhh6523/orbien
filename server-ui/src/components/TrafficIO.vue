@@ -11,12 +11,15 @@ const props = withDefaults(
       trafficOut?: number | null
       variant?: 'plain' | 'chip'
       layout?: 'stack' | 'inline'
+      /** Appended to each formatted value, e.g. '/s' for a live rate. */
+      suffix?: string
     }>(),
     {
       trafficIn: 0,
       trafficOut: 0,
       variant: 'plain',
       layout: 'stack',
+      suffix: '',
     },
 )
 
@@ -34,12 +37,12 @@ const outbound = computed(() => Number(props.trafficOut ?? 0) || 0)
   >
     <div class="row out">
       <span class="arrow" aria-hidden="true" v-html="arrowUpIcon"/>
-      <span class="val">{{ formatFileSize(outbound) }}</span>
+      <span class="val">{{ formatFileSize(outbound) }}{{ suffix }}</span>
     </div>
     <span v-if="layout === 'inline'" class="sep" aria-hidden="true">/</span>
     <div class="row in">
       <span class="arrow" aria-hidden="true" v-html="arrowDownIcon"/>
-      <span class="val">{{ formatFileSize(inbound) }}</span>
+      <span class="val">{{ formatFileSize(inbound) }}{{ suffix }}</span>
     </div>
   </div>
 </template>

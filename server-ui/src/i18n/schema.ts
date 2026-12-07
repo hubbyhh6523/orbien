@@ -155,7 +155,9 @@ export interface MessageSchema {
         localAddr: string
         client: string
         empty: string
-        traffic: string
+        totalTraffic: string
+        totalConnections: string
+        liveRate: string
         activeConnections: string
         filter: string
         filterAll: string
@@ -188,7 +190,6 @@ export interface MessageSchema {
         in: string
         out: string
         total: string
-        today: string
         network: string
         history: string
         historyAll: string

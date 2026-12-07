@@ -12,6 +12,34 @@ export function formatFileSize(bytes: number | null | undefined): string {
     return `${v.toFixed(digits)} ${units[i]}`
 }
 
+/** Live rate in bytes/second, derived from two polls of a cumulative counter. */
+export interface LiveRate {
+    inRate: number
+    outRate: number
+}
+
+// #5, slice 3: the rate is (new - old) / elapsed; a counter that went down
+// (e.g. the server restarted and its counters reset to zero) clamps to zero
+// instead of showing a negative rate.
+export function computeLiveRate(
+    prevIn: number,
+    prevOut: number,
+    nextIn: number,
+    nextOut: number,
+    elapsedMs: number,
+): LiveRate {
+    if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return {inRate: 0, outRate: 0}
+    const secs = elapsedMs / 1000
+    return {
+        inRate: Math.max(0, (nextIn - prevIn) / secs),
+        outRate: Math.max(0, (nextOut - prevOut) / secs),
+    }
+}
+
+export function formatRate(bytesPerSec: number | null | undefined): string {
+    return `${formatFileSize(bytesPerSec)}/s`
+}
+
 export function isUnsetPort(value: number | null | undefined): boolean {
     return value == null || value === 0
 }
