@@ -262,6 +262,8 @@ jobs:
             script: 15-accounting.sh
           - name: Operator-side rate limiting
             script: 16-operator-limits.sh
+          - name: Server-pushed tunnels
+            script: 17-push-tunnel.sh
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5

@@ -33,6 +33,20 @@ pub const TYPE_P2P_READY: u8 = b'R';
 /// server advertised the `health-report-v1` capability in `LoginResp`,
 /// so a new client never sends an unknown message to an old server.
 pub const TYPE_HEALTH_REPORT: u8 = b'Y';
+/// Server → Client: register/replace/remove a tunnel on this session
+/// (#10). Sent only when the client advertised the `push-tunnel-v1`
+/// capability in `Login` — an old client's codec rejects the unknown
+/// type byte as a read error and it reconnects in a loop, so the
+/// capability gate is a hard requirement, not a courtesy.
+pub const TYPE_PUSH_TUNNEL: u8 = b'U';
+
+/// Capability a client advertises in `Login` when it understands
+/// [`PushTunnel`] (#10). Advertisement means protocol support only;
+/// whether pushes are accepted is the client's own opt-in
+/// (`allowServerTunnels`, default off), which the client enforces by
+/// rejecting the push, so the API can tell an old client (no
+/// capability) from a new client with the opt-in off.
+pub const CAPABILITY_PUSH_TUNNEL_V1: &str = "push-tunnel-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Login {
@@ -177,15 +191,67 @@ pub struct NewTunnel {
     /// tunnel is never probed and its health stays `unknown`.
     #[serde(default, rename = "healthCheck", skip_serializing_if = "Option::is_none")]
     pub health_check: Option<crate::config::HealthCheckConfig>,
+
+    /// #10: correlates this registration with the server push that
+    /// asked for it. Empty (the default, and what old clients send)
+    /// means the client registered the tunnel on its own — such a
+    /// registration never completes a pending push, even for the
+    /// same tunnel name. Skipped on the wire when empty so old
+    /// servers see the exact payload they always did.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NewTunnelResp {
     pub tunnel_name: String,
     #[serde(default)]
     pub remote_addr: String,
     #[serde(default)]
     pub error: String,
+    /// #10: the push request id this result belongs to, echoed from
+    /// the `NewTunnel` that carried it. Empty for client-initiated
+    /// registrations. The client also sends this message
+    /// client → server to reject a push it will not even attempt
+    /// (opt-in off, name owned by the config file, target outside
+    /// its allow-list): then `error` carries a machine-readable
+    /// prefix (`not_allowed: …` / `already_exists: …`) the API maps
+    /// to an HTTP status.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_id: String,
+}
+
+/// What a [`PushTunnel`] asks the client to do (#10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PushAction {
+    /// Register a new tunnel; fails if the name is taken on the
+    /// session (config or pushed).
+    #[default]
+    Create,
+    /// Replace the pushed tunnel of this name (or create it when
+    /// absent). A name owned by the client's config file is refused.
+    Replace,
+    /// Drop the pushed tunnel of this name. Only `tunnel.tunnel_name`
+    /// is meaningful; a config tunnel of that name is left alone.
+    Remove,
+}
+
+/// Server → Client: register, replace, or remove a tunnel on this
+/// session (#10). The client answers a create/replace by sending its
+/// normal `NewTunnel` with the same `request_id`, so registration
+/// and every policy check stay in the server's existing path; a push
+/// it refuses outright is answered with a `NewTunnelResp` carrying
+/// the `request_id` and the rejection. `Remove` is fire-and-forget:
+/// the server has already dropped its side. The tunnel definition
+/// has no plugin fields — a pushed tunnel can never select or
+/// configure a plugin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushTunnel {
+    pub request_id: String,
+    #[serde(default)]
+    pub action: PushAction,
+    pub tunnel: NewTunnel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -437,6 +503,7 @@ pub enum Message {
     UdpPacket(UdpPacket),
     KickOut(KickOut),
     HealthReport(HealthReport),
+    PushTunnel(PushTunnel),
     // P2P
     P2pReq(P2pReq),
     P2pInfo(P2pInfo),
@@ -462,6 +529,7 @@ impl Message {
             Self::UdpPacket(_) => TYPE_UDP_PACKET,
             Self::KickOut(_) => TYPE_KICK_OUT,
             Self::HealthReport(_) => TYPE_HEALTH_REPORT,
+            Self::PushTunnel(_) => TYPE_PUSH_TUNNEL,
             Self::P2pReq(_) => TYPE_P2P_REQ,
             Self::P2pInfo(_) => TYPE_P2P_INFO,
             Self::P2pAddr(_) => TYPE_P2P_ADDR,

@@ -191,6 +191,19 @@ impl ClientConfig {
         if self.auth.token.trim().is_empty() {
             out.push("[empty-token] auth.token is empty".into());
         }
+        // #10: opting in to server-pushed tunnels lets an API
+        // caller point this client at local targets; say so at
+        // startup and in --check-config, with the effective list.
+        if self.allow_server_tunnels {
+            let list = if self.server_tunnel_allow_list.is_empty() {
+                "127.0.0.1, ::1 (default)".to_string()
+            } else {
+                self.server_tunnel_allow_list.join(", ")
+            };
+            out.push(format!(
+                "[server-tunnels] allowServerTunnels is true; the server may push tunnels to this client, limited to serverTunnelAllowList: {list}"
+            ));
+        }
         secret_warning(&mut out, "auth.token", &self.auth.token);
         short_token_warning(&mut out, "auth.token", &self.auth.token);
         for (index, tunnel) in self.tunnels.iter().enumerate() {

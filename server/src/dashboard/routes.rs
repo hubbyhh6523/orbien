@@ -1,8 +1,9 @@
 use super::audit::{self, AuditActor};
 use super::auth_routes;
 use super::model::{
-    ApiResponse, ClientInfo, ConfigReloadResp, ConnectionInfo, Page, SystemConfig, SystemInfo,
-    SystemStats, SystemStatus, TunnelInfo, TunnelTrafficPoint, TunnelTrafficResp,
+    ApiResponse, ClientInfo, ConfigReloadResp, ConnectionInfo, Page, PushTunnelResp,
+    SystemConfig, SystemInfo, SystemStats, SystemStatus, TunnelInfo, TunnelTrafficPoint,
+    TunnelTrafficResp,
 };
 use super::DashState;
 use crate::metrics::{
@@ -14,7 +15,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use orbien_core::VERSION;
 use rust_embed::Embed;
@@ -66,6 +67,17 @@ pub fn router(state: Arc<DashState>) -> Router {
         .route("/api/v1/clients/{session_id}", get(get_client).delete(delete_client))
         .route("/api/v1/clients/{session_id}/kick", post(kick_client))
         .route("/api/v1/clients/{session_id}/reconnects", get(list_reconnects))
+        // #10: server-initiated tunnel push. POST creates (409 when
+        // the name is taken), PUT replaces a pushed tunnel (or
+        // creates it); removal stays on DELETE /tunnels/{name}.
+        .route(
+            "/api/v1/clients/{session_id}/tunnels",
+            post(push_tunnel_create),
+        )
+        .route(
+            "/api/v1/clients/{session_id}/tunnels/{name}",
+            put(push_tunnel_replace),
+        )
         .route("/api/v1/tunnels", get(list_tunnels))
         .route("/api/v1/tunnels/{name}", get(get_tunnel).delete(kick_proxy))
         .route("/api/v1/tunnels/{name}/traffic", get(tunnel_traffic))
@@ -579,6 +591,195 @@ async fn list_reconnects(
     })))
 }
 
+/// #10: request body of the push endpoints, mirroring the
+/// `NewTunnel` fields an API caller may set. There are deliberately
+/// no plugin fields — a pushed tunnel can never select or configure
+/// a plugin — and unknown fields are rejected, so a `plugin` key in
+/// the body is a 400, not silently ignored. `basicAuthPassword` is
+/// write-only: it travels to the client inside the push and is
+/// never returned by any GET, logged, or put in an audit event.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PushTunnelReq {
+    /// Tunnel name. Required on POST; on PUT the path name wins and
+    /// a body name, when present, must match it.
+    #[serde(default)]
+    name: String,
+    protocol: String,
+    #[serde(default)]
+    remote_port: i32,
+    /// Local target host on the client (IP or hostname). Empty
+    /// means the client's loopback.
+    #[serde(default)]
+    local_ip: String,
+    #[serde(default)]
+    local_port: i32,
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    locations: Vec<String>,
+    #[serde(default)]
+    basic_auth_user: String,
+    #[serde(default)]
+    basic_auth_password: String,
+    #[serde(default)]
+    host_header_rewrite: String,
+    #[serde(default)]
+    headers: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    response_headers: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    route_by_http_user: String,
+    #[serde(default)]
+    bandwidth: f64,
+    #[serde(default)]
+    bandwidth_limit_side: String,
+    #[serde(default)]
+    max_connections: usize,
+    #[serde(default)]
+    health_check: Option<orbien_core::config::HealthCheckConfig>,
+}
+
+impl PushTunnelReq {
+    fn into_new_tunnel(self, name: String) -> orbien_core::msg::NewTunnel {
+        orbien_core::msg::NewTunnel {
+            tunnel_name: name,
+            protocol: self.protocol,
+            remote_port: self.remote_port,
+            local_ip: self.local_ip,
+            local_port: self.local_port,
+            domains: self.domains,
+            locations: self.locations,
+            basic_auth_user: self.basic_auth_user,
+            basic_auth_password: self.basic_auth_password,
+            host_header_rewrite: self.host_header_rewrite,
+            headers: self.headers,
+            response_headers: self.response_headers,
+            route_by_http_user: self.route_by_http_user,
+            bandwidth: self.bandwidth,
+            bandwidth_limit_side: self.bandwidth_limit_side,
+            max_connections: self.max_connections,
+            health_check: self.health_check,
+            request_id: String::new(),
+        }
+    }
+}
+
+/// #10: `POST /api/v1/clients/:sessionId/tunnels` — ask a connected
+/// client to register a new tunnel. 409 when the name is taken on
+/// that session (config or pushed, or another push in flight);
+/// the client must have opted in (`allowServerTunnels`), enforced
+/// by the client itself.
+async fn push_tunnel_create(
+    State(state): State<Arc<DashState>>,
+    Path(session_id): Path<String>,
+    req: Request<Body>,
+) -> (StatusCode, Json<ApiResponse<PushTunnelResp>>) {
+    push_tunnel(state, session_id, None, req).await
+}
+
+/// #10: `PUT /api/v1/clients/:sessionId/tunnels/:name` — replace a
+/// pushed tunnel (created when absent). A failed replace leaves
+/// the existing tunnel working; a name owned by the client's
+/// config file is refused by the client.
+async fn push_tunnel_replace(
+    State(state): State<Arc<DashState>>,
+    Path((session_id, name)): Path<(String, String)>,
+    req: Request<Body>,
+) -> (StatusCode, Json<ApiResponse<PushTunnelResp>>) {
+    push_tunnel(state, session_id, Some(name), req).await
+}
+
+async fn push_tunnel(
+    state: Arc<DashState>,
+    session_id: String,
+    path_name: Option<String>,
+    req: Request<Body>,
+) -> (StatusCode, Json<ApiResponse<PushTunnelResp>>) {
+    let actor = AuditActor::from_request(&req);
+    let peer = audit::peer_of(&req);
+    let action = if path_name.is_some() {
+        orbien_core::msg::PushAction::Replace
+    } else {
+        orbien_core::msg::PushAction::Create
+    };
+    let event = if path_name.is_some() {
+        "tunnel.push.replace"
+    } else {
+        "tunnel.push.create"
+    };
+    let empty = PushTunnelResp {
+        name: path_name.clone().unwrap_or_default(),
+        session_id: session_id.clone(),
+        remote_addr: String::new(),
+        origin: "pushed",
+    };
+    // The body is read by hand (not the Json extractor) so a
+    // malformed body answers in the API envelope, and so the audit
+    // event can name the tunnel even on failure. The body itself —
+    // which may carry a basic-auth password — is never logged.
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            audit::event_detail(event, &actor, &empty.name, "failure", peer, &session_id);
+            return err_resp(400, "request body too large or unreadable", empty);
+        }
+    };
+    let parsed: PushTunnelReq = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            audit::event_detail(event, &actor, &empty.name, "failure", peer, &session_id);
+            return err_resp(400, format!("invalid request body: {e}"), empty);
+        }
+    };
+    let name = match &path_name {
+        Some(n) => {
+            if !parsed.name.is_empty() && parsed.name != *n {
+                audit::event_detail(event, &actor, n, "failure", peer, &session_id);
+                return err_resp(
+                    400,
+                    "body name does not match the path tunnel name",
+                    empty,
+                );
+            }
+            n.clone()
+        }
+        None => {
+            if parsed.name.trim().is_empty() {
+                audit::event_detail(event, &actor, "", "failure", peer, &session_id);
+                return err_resp(400, "name is required", empty);
+            }
+            parsed.name.clone()
+        }
+    };
+    let tunnel = parsed.into_new_tunnel(name.clone());
+    match state.svc.push_tunnel(&session_id, action, tunnel).await {
+        Ok(remote_addr) => {
+            audit::event_detail(event, &actor, &name, "success", peer, &session_id);
+            (
+                StatusCode::OK,
+                Json(ApiResponse::ok(PushTunnelResp {
+                    name,
+                    session_id,
+                    remote_addr,
+                    origin: "pushed",
+                })),
+            )
+        }
+        Err(e) => {
+            audit::event_detail(event, &actor, &name, "failure", peer, &session_id);
+            // An unknown/offline session reads as "client not
+            // found", like the other client endpoints.
+            let msg = if e.http_status() == 404 {
+                format!("client not found: {session_id}")
+            } else {
+                e.to_string()
+            };
+            err_resp(e.http_status(), msg, empty)
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct TunnelListQuery {
     #[serde(default = "default_page")]
@@ -679,8 +880,18 @@ async fn kick_proxy(
     let actor = AuditActor::from_request(&req);
     let peer = audit::peer_of(&req);
     match state.svc.kick_proxy(&name).await {
-        Ok(()) => {
-            audit::event("tunnel.disconnect", &actor, &name, "success", peer);
+        Ok((session_id, origin)) => {
+            // #10: the detail names the owning session and whether
+            // the tunnel was pushed (its client entry was dropped
+            // too) or config-owned (kick semantics).
+            audit::event_detail(
+                "tunnel.disconnect",
+                &actor,
+                &name,
+                "success",
+                peer,
+                &format!("session={session_id} origin={}", origin.as_str()),
+            );
             (StatusCode::OK, Json(ApiResponse::ok(())))
         }
         Err(e) => {

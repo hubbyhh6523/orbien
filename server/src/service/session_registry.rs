@@ -272,7 +272,15 @@ impl Service {
         // had no tunnels. `final_tunnel_summaries()` returns the list
         // `shutdown()` stashed on its first call (kick / heartbeat
         // timeout already drained it) or the live list otherwise.
-        let tunnel_summaries = control.final_tunnel_summaries().await;
+        // #10: pushed tunnels die with the session; they are not
+        // retained as offline summaries (a later GET must not
+        // suggest the tunnel still exists).
+        let tunnel_summaries: Vec<_> = control
+            .final_tunnel_summaries()
+            .await
+            .into_iter()
+            .filter(|t| t.origin != "pushed")
+            .collect();
         let tunnel_count = tunnel_summaries.len();
         control.shutdown().await;
         metrics.close_client();

@@ -226,6 +226,76 @@ curl -H "Authorization: Bearer <key>" http://127.0.0.1:8020/metrics
   另有 60 次/分钟的限流，超过返回 429。
 - API key 只走配置文件管理：没有新建/吊销接口，也没有对应的 UI 页面。
 
+## 服务端推送隧道
+
+自动化（CI/CD、Ansible、homelab 工具）可以不改客户端的 `orbien.toml`，
+直接通过 API 让一个**已连接**的客户端注册、替换或移除隧道（#10）。
+需要 `read-write` API key 或 dashboard 会话登录；`read` key 返回 403。
+
+```shell
+# 在会话 sess-1 上新建一条 TCP 隧道：公网 18080 -> 客户端本机 8080
+curl -X POST -H "Authorization: Bearer <key>" -H 'Content-Type: application/json' \
+  -d '{"name":"web","protocol":"tcp","remotePort":18080,"localIp":"127.0.0.1","localPort":8080}' \
+  http://127.0.0.1:8020/api/v1/clients/sess-1/tunnels
+
+# 替换（不存在则新建）；失败时旧隧道继续工作
+curl -X PUT -H "Authorization: Bearer <key>" -H 'Content-Type: application/json' \
+  -d '{"protocol":"tcp","remotePort":18081,"localIp":"127.0.0.1","localPort":8081}' \
+  http://127.0.0.1:8020/api/v1/clients/sess-1/tunnels/web
+
+# 移除：删除推送隧道时客户端那边的条目一并删掉
+curl -X DELETE -H "Authorization: Bearer <key>" \
+  http://127.0.0.1:8020/api/v1/tunnels/web
+```
+
+请求体字段与客户端自己注册隧道时相同（`name`、`protocol`、
+`remotePort`、`localIp`、`localPort`、`domains`、`locations`、
+`basicAuthUser` / `basicAuthPassword`、`hostHeaderRewrite`、`headers`、
+`responseHeaders`、`routeByHttpUser`、`bandwidth`、
+`bandwidthLimitSide`、`maxConnections`、`healthCheck`），完整契约见
+`doc/openapi.yaml`。没有插件字段：推送的隧道永远不能选择或配置插件
+（socks5 / tls-term），请求体里出现未知字段（比如 `plugin`）直接 400。
+`basicAuthPassword` 只写不读：随推送下发给客户端，任何 GET、日志与
+审计事件里都不会出现。响应 `data` 含 `name`、`sessionId`、
+`remoteAddr`（可达地址）与 `origin: "pushed"`；隧道列表里每条隧道也
+带 `origin`（`config` 或 `pushed`）。
+
+客户端侧是三道防线，缺一不可，服务端不是唯一的检查：
+
+- **opt-in，默认关**：客户端配置里写 `allowServerTunnels = true` 才
+  接受推送；没开的客户端明确拒绝，API 返回 403 并说明原因。改这个
+  开关需要重启客户端（或重连），`--watch` 只热更新 `[[tunnels]]`。
+- **目标 allow-list**：`serverTunnelAllowList` 限定推送隧道能指向的
+  本地目标，每项是 IP 或 CIDR，可带端口或端口范围，如
+  `["127.0.0.1:3000-3999", "192.168.1.0/24:8080"]`；不写时默认只有
+  loopback（`127.0.0.1`、`::1`，任意端口）。检查在访客连接拨号时按
+  **解析后的地址**做，主机名在推送后改解析到名单外也会被拒绝。
+- **不能碰配置文件里的隧道**：推送的名字与 `orbien.toml` 里的隧道
+  同名会被客户端拒绝（403）；反过来 `--watch` 把同名隧道写进配置
+  文件时，配置赢、覆盖推送的那条。
+
+其余语义：
+
+- 推送的隧道**随会话结束**：客户端断线、重连、重启后消失，不写回
+  配置文件，自动化需要自己重新推送；服务端不会排队等离线客户端
+  上线，未知或离线会话返回 404。
+- token 策略、域名所有权与运营商限额对推送隧道同样生效（注册走与
+  客户端自发注册完全相同的路径）；被策略拒绝时 API 返回 422 与
+  服务端的错误信息。
+- `POST` 同名已存在（配置或推送）返回 409；同一会话同一名字同时
+  只能有一个推送在途，第二个立即 409。调用最多等 10 秒，超时
+  返回 504（隧道仍可能迟到注册成功）。
+- 老客户端（不支持推送协议）返回 501，服务端不会把推送消息发给
+  它。桌面客户端默认不接受推送，见桌面端文档。
+- 每次创建、替换、移除都记审计事件（`tunnel.push.create` /
+  `tunnel.push.replace` / `tunnel.disconnect`），含操作者、目标会话
+  与隧道名。
+
+> **安全提醒**：能推送隧道的凭据等于能往所有 opt-in 客户端的本地
+> 网络开入口。`read-write` API key 请按管理员凭据保管；只给确实
+> 需要的客户端开 `allowServerTunnels`，并尽量把
+> `serverTunnelAllowList` 收窄到具体地址与端口。
+
 ## 配置重载
 
 改完配置文件后调 `POST /api/v1/config/reload`（需要 `read-write` key
@@ -267,7 +337,10 @@ INFO orbien_audit: audit login.failure actor=admin target=admin outcome=failure 
 - 事件：`login.success` / `login.failure`（密码与 WebAuthn 登录）、
   `client.kick`（踢出客户端，含 `DELETE /clients/:id`）、
   `tunnel.disconnect`（`DELETE /tunnels/:name` 与
-  `DELETE /proxies/:name`）、`config.reload`（成功与失败）。
+  `DELETE /proxies/:name`，detail 含所属会话与隧道来源
+  `config` / `pushed`）、`tunnel.push.create` /
+  `tunnel.push.replace`（服务端推送隧道，成功与失败都记，detail 是
+  目标会话）、`config.reload`（成功与失败）。
   自然断线（客户端掉线、隧道关闭）没有操作者，不记审计。
 - 每个事件含操作者 `actor`（会话/Basic 用户名或 16 位 API key id，
   未鉴权时为 `anonymous`）、操作对象 `audit_target` 与来源 IP

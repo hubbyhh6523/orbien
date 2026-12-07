@@ -36,6 +36,39 @@ pub struct ClientConfig {
         alias = "udp_max_sessions"
     )]
     pub udp_max_sessions: usize,
+
+    /// #10: accept tunnels pushed by the server (dashboard API
+    /// `POST/PUT /api/v1/clients/:sessionId/tunnels`). Default false:
+    /// a push makes this client connect to an address chosen by an
+    /// API caller, which can turn the client into a pivot into its
+    /// local network, so it is opt-in only. Pushed tunnels are
+    /// ephemeral — they end with the session, are never written to
+    /// this file, and can never select a plugin or replace a tunnel
+    /// defined here. Changing this needs a client restart (or
+    /// reconnect); `--watch` only hot-reloads `[[tunnels]]`.
+    #[serde(
+        default,
+        rename = "allowServerTunnels",
+        alias = "allow_server_tunnels"
+    )]
+    pub allow_server_tunnels: bool,
+
+    /// #10: local targets a pushed tunnel may point at. Each entry
+    /// is an IP or CIDR, optionally with a port or port range:
+    /// `"127.0.0.1"`, `"192.168.1.0/24:8080"`, `"::1:3000-3999"`.
+    /// Checked against the resolved address when a visitor
+    /// connection is dialled (not only when the push arrives), so a
+    /// hostname that later resolves elsewhere is still refused.
+    /// Empty (the default) means loopback only (`127.0.0.1`, `::1`,
+    /// any port) once `allowServerTunnels` is on; `complete()`
+    /// fills that in so the effective list is visible. Restrict the
+    /// ports too when only some local services may be exposed.
+    #[serde(
+        default,
+        rename = "serverTunnelAllowList",
+        alias = "server_tunnel_allow_list"
+    )]
+    pub server_tunnel_allow_list: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -485,6 +518,156 @@ impl TunnelConfig {
     }
 }
 
+/// One `serverTunnelAllowList` entry (#10): an IP or CIDR network,
+/// optionally restricted to a port or inclusive port range.
+/// Syntax: `127.0.0.1`, `192.168.1.0/24:8080`, `[::1]:3000-3999`,
+/// `[fd00::/8]:9000`. A bare IPv6 address needs no brackets, but an
+/// IPv6 entry with a port must be bracketed: bare `::1:8080` is
+/// the address `::1:8080` (8080 is a valid hex group), not `::1`
+/// port 8080.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowTarget {
+    network: std::net::IpAddr,
+    prefix_len: u8,
+    /// Inclusive `(first, last)`; `None` = any port.
+    ports: Option<(u16, u16)>,
+}
+
+impl AllowTarget {
+    pub fn parse(entry: &str) -> anyhow::Result<Self> {
+        let raw = entry.trim();
+        if raw.is_empty() {
+            return Err(anyhow!("empty entry"));
+        }
+        // Split off an optional `:port` / `:first-last` suffix. The
+        // bracketed form is unambiguous; the bare form tries the
+        // whole string as an address/network first, so a bare IPv6
+        // address is never misread as address+port.
+        let (addr_part, ports) = if let Some(rest) = raw.strip_prefix('[') {
+            let (inside, after) = rest
+                .split_once(']')
+                .ok_or_else(|| anyhow!("missing closing bracket"))?;
+            let ports = match after.strip_prefix(':') {
+                Some(p) => Some(parse_port_range(p)?),
+                None if after.is_empty() => None,
+                None => return Err(anyhow!("unexpected trailing {after:?}")),
+            };
+            (inside.to_string(), ports)
+        } else if parse_network(raw).is_ok() {
+            (raw.to_string(), None)
+        } else if let Some((head, tail)) = raw.rsplit_once(':') {
+            (head.to_string(), Some(parse_port_range(tail)?))
+        } else {
+            (raw.to_string(), None)
+        };
+        let (network, prefix_len) = parse_network(&addr_part)?;
+        Ok(Self {
+            network,
+            prefix_len,
+            ports,
+        })
+    }
+
+    /// Whether a resolved target address may be dialled for a
+    /// pushed tunnel. IPv4-mapped IPv6 addresses are compared as
+    /// IPv4, so `127.0.0.1` also covers `::ffff:127.0.0.1` (what a
+    /// resolver may hand back for `localhost` on a dual-stack
+    /// socket) — and a mapped address cannot smuggle a disallowed
+    /// IPv4 target past an IPv6 entry either.
+    pub fn allows(&self, addr: std::net::SocketAddr) -> bool {
+        if let Some((first, last)) = self.ports {
+            if !(first..=last).contains(&addr.port()) {
+                return false;
+            }
+        }
+        let ip = unmap_ipv4(addr.ip());
+        let network = unmap_ipv4(self.network);
+        match (network, ip) {
+            (std::net::IpAddr::V4(net), std::net::IpAddr::V4(ip)) => {
+                prefix_matches(&net.octets(), &ip.octets(), self.prefix_len)
+            }
+            (std::net::IpAddr::V6(net), std::net::IpAddr::V6(ip)) => {
+                prefix_matches(&net.octets(), &ip.octets(), self.prefix_len)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether any entry allows `addr` (#10). An empty list allows
+/// nothing.
+pub fn allow_list_allows(list: &[AllowTarget], addr: std::net::SocketAddr) -> bool {
+    list.iter().any(|t| t.allows(addr))
+}
+
+fn unmap_ipv4(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => ip,
+        },
+        v4 => v4,
+    }
+}
+
+fn prefix_matches(network: &[u8], addr: &[u8], prefix_len: u8) -> bool {
+    let full_bytes = (prefix_len / 8) as usize;
+    if network[..full_bytes] != addr[..full_bytes] {
+        return false;
+    }
+    let rem = prefix_len % 8;
+    if rem == 0 {
+        return true;
+    }
+    let mask = 0xffu8 << (8 - rem);
+    network[full_bytes] & mask == addr[full_bytes] & mask
+}
+
+fn parse_network(raw: &str) -> anyhow::Result<(std::net::IpAddr, u8)> {
+    let (addr_raw, prefix_raw) = match raw.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (raw, None),
+    };
+    let addr: std::net::IpAddr = addr_raw
+        .parse()
+        .map_err(|_| anyhow!("not an IP address or CIDR network"))?;
+    let max = match addr {
+        std::net::IpAddr::V4(_) => 32,
+        std::net::IpAddr::V6(_) => 128,
+    };
+    let prefix_len = match prefix_raw {
+        Some(p) => p
+            .parse::<u8>()
+            .ok()
+            .filter(|n| *n <= max)
+            .ok_or_else(|| anyhow!("prefix length must be 0..={max}"))?,
+        None => max,
+    };
+    Ok((addr, prefix_len))
+}
+
+fn parse_port_range(raw: &str) -> anyhow::Result<(u16, u16)> {
+    let parse = |s: &str| -> anyhow::Result<u16> {
+        s.parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| anyhow!("invalid port {s:?}"))
+    };
+    match raw.split_once('-') {
+        Some((a, b)) => {
+            let (first, last) = (parse(a)?, parse(b)?);
+            if first > last {
+                return Err(anyhow!("port range {raw:?} is empty"));
+            }
+            Ok((first, last))
+        }
+        None => {
+            let p = parse(raw)?;
+            Ok((p, p))
+        }
+    }
+}
+
 enum LoadMode {
     Runtime,
     Edit,
@@ -577,6 +760,25 @@ impl ClientConfig {
                 self.transport.tls.server_name = host;
             }
         }
+
+        // #10: an opted-in client with no explicit allow-list may
+        // only be pointed at loopback. Filled in here so the
+        // effective list is what every later reader sees.
+        if self.allow_server_tunnels && self.server_tunnel_allow_list.is_empty() {
+            self.server_tunnel_allow_list =
+                vec!["127.0.0.1".into(), "::1".into()];
+        }
+    }
+
+    /// #10: the parsed `serverTunnelAllowList`. Entries are
+    /// validated at load; a parse failure here (programmatically
+    /// built config that skipped `validate`) yields an empty list,
+    /// which allows nothing — fail closed.
+    pub fn server_tunnel_targets(&self) -> Vec<AllowTarget> {
+        self.server_tunnel_allow_list
+            .iter()
+            .filter_map(|e| AllowTarget::parse(e).ok())
+            .collect()
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -603,6 +805,15 @@ impl ClientConfig {
                 "udpPacketSize out of range: {}",
                 self.udp_packet_size
             ));
+        }
+        // #10: allow-list entries must parse at load, not at push
+        // time — a typo must fail the config, not silently allow
+        // nothing (or, worse, be ignored while the operator believes
+        // a restriction is in place).
+        for entry in &self.server_tunnel_allow_list {
+            AllowTarget::parse(entry).map_err(|e| {
+                anyhow!("invalid serverTunnelAllowList entry {entry:?}: {e}")
+            })?;
         }
         if self.transport.heartbeat_timeout > 0
             && self.transport.heartbeat_interval > 0
@@ -893,6 +1104,8 @@ mod tests {
             tunnels: vec![],
             udp_packet_size: 1500,
             udp_max_sessions: default_udp_max_sessions(),
+            allow_server_tunnels: false,
+            server_tunnel_allow_list: Vec::new(),
         }
     }
 
@@ -1200,5 +1413,63 @@ healthCheck = { intervalSecs = 5 }
             err.to_string().contains("not supported for plugin"),
             "{err}"
         );
+    }
+
+    /// #10: allow-list entries — bare IP, CIDR with port, bracketed
+    /// IPv6 with a port range, IPv4-mapped loopback, and the bare
+    /// IPv6 footgun (`::1:8080` is an address, not address+port).
+    #[test]
+    fn server_tunnel_allow_list_matching() {
+        use std::net::SocketAddr;
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let list: Vec<AllowTarget> = [
+            "127.0.0.1",
+            "192.168.1.0/24:8080",
+            "[::1]:3000-3999",
+            "10.0.0.0/8",
+        ]
+        .iter()
+        .map(|e| AllowTarget::parse(e).unwrap())
+        .collect();
+        assert!(allow_list_allows(&list, addr("127.0.0.1:22")));
+        assert!(allow_list_allows(&list, addr("[::ffff:127.0.0.1]:22")));
+        assert!(allow_list_allows(&list, addr("192.168.1.50:8080")));
+        assert!(!allow_list_allows(&list, addr("192.168.1.50:22")));
+        assert!(!allow_list_allows(&list, addr("192.168.2.50:8080")));
+        assert!(allow_list_allows(&list, addr("[::1]:3000")));
+        assert!(allow_list_allows(&list, addr("[::1]:3999")));
+        assert!(!allow_list_allows(&list, addr("[::1]:22")));
+        assert!(allow_list_allows(&list, addr("10.20.30.40:5432")));
+        assert!(!allow_list_allows(&list, addr("172.16.0.1:80")));
+        assert!(!allow_list_allows(&[], addr("127.0.0.1:80")));
+
+        // Bare ::1:8080 parses as the IPv6 address ::1:8080.
+        let bare = AllowTarget::parse("::1:8080").unwrap();
+        assert!(bare.allows(addr("[::1:8080]:22")));
+        assert!(!bare.allows(addr("[::1]:8080")));
+
+        for bad in ["", "localhost", "127.0.0.1:0", "127.0.0.1:9000-8000",
+                    "10.0.0.0/33", "[::1", "127.0.0.1:http"] {
+            assert!(AllowTarget::parse(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    /// #10: opt-in defaults off; opting in with no list fills the
+    /// loopback default; a bad entry fails validation at load.
+    #[test]
+    fn server_tunnel_opt_in_defaults() {
+        let mut cfg = sample();
+        cfg.complete();
+        assert!(!cfg.allow_server_tunnels);
+        assert!(cfg.server_tunnel_allow_list.is_empty());
+
+        cfg.allow_server_tunnels = true;
+        cfg.complete();
+        assert_eq!(cfg.server_tunnel_allow_list, vec!["127.0.0.1", "::1"]);
+        cfg.validate().unwrap();
+
+        cfg.server_tunnel_allow_list = vec!["not-an-ip".into()];
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("serverTunnelAllowList"), "{err}");
     }
 }

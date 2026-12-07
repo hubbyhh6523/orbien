@@ -51,6 +51,7 @@ impl Service {
                     local_addr: s.local_addr,
                     session_id: ctrl.session_id.clone(),
                     status: s.status,
+                    origin: s.origin,
                     health: health_by_name
                         .get(s.name.as_str())
                         .copied()
@@ -125,6 +126,7 @@ impl Service {
                     local_addr: s.local_addr.clone(),
                     session_id: rec.session_id.clone(),
                     status: "offline".into(),
+                    origin: s.origin.clone(),
                     health: "offline".into(),
                     today_traffic_in: 0,
                     today_traffic_out: 0,

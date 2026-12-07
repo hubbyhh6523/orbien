@@ -296,6 +296,12 @@ pub fn load_merge_server_fields(
             udp_packet_size: 1500,
             // 0 = default; `complete()` below fills it in (#14).
             udp_max_sessions: 0,
+            // #10: server-pushed tunnels stay opt-in; the desktop
+            // form has no field for this yet (slice 3), and an
+            // existing config's value is preserved by the merge
+            // above because only form fields are overwritten.
+            allow_server_tunnels: false,
+            server_tunnel_allow_list: Vec::new(),
         }
     };
 
@@ -457,6 +463,8 @@ fn build_base(
         udp_packet_size: 1500,
         // 0 = default; `complete()` below fills it in (#14).
         udp_max_sessions: 0,
+        allow_server_tunnels: false,
+        server_tunnel_allow_list: Vec::new(),
     };
     cfg.auth.auth_type = "token".into();
     cfg.auth.token = token.to_string();

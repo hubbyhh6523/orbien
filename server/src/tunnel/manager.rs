@@ -32,9 +32,30 @@ impl RegisteredTunnel {
     }
 }
 
+/// Where a registered tunnel came from (#10): the client's own
+/// config file, or a server push through the dashboard API.
+/// Deleting a pushed tunnel notifies the client to drop its entry;
+/// deleting a config tunnel keeps the historical kick semantics
+/// (server side only). Surfaced as `origin` in the dashboard API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelOrigin {
+    Config,
+    Pushed,
+}
+
+impl TunnelOrigin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Pushed => "pushed",
+        }
+    }
+}
+
 struct TunnelEntry {
     tunnel: RegisteredTunnel,
     local_addr: String,
+    origin: TunnelOrigin,
     /// The definition this tunnel was registered with (#10 slice 1):
     /// a failed TCP/UDP replace re-registers it to restore the old
     /// tunnel. Kept in memory only; never logged (it can carry a
@@ -59,10 +80,12 @@ impl TunnelManager {
         tunnel: RegisteredTunnel,
         local_addr: String,
         definition: NewTunnel,
+        origin: TunnelOrigin,
     ) -> Option<&'static str> {
         let entry = TunnelEntry {
             tunnel,
             local_addr,
+            origin,
             definition,
         };
         if let Some(old) = self.tunnels.insert(name, entry) {
@@ -128,6 +151,7 @@ impl TunnelManager {
                     remote_addr,
                     local_addr: entry.local_addr.clone(),
                     status,
+                    origin: entry.origin.as_str().to_string(),
                 }
             })
             .collect()
@@ -143,8 +167,18 @@ impl TunnelManager {
     /// Remove `name` without closing it, handing the tunnel and its
     /// definition to the caller (#10 slice 1: the caller closes it,
     /// then re-registers the definition if the replacement fails).
-    pub fn take(&mut self, name: &str) -> Option<(RegisteredTunnel, NewTunnel)> {
-        self.tunnels.remove(name).map(|e| (e.tunnel, e.definition))
+    pub fn take(
+        &mut self,
+        name: &str,
+    ) -> Option<(RegisteredTunnel, NewTunnel, TunnelOrigin)> {
+        self.tunnels
+            .remove(name)
+            .map(|e| (e.tunnel, e.definition, e.origin))
+    }
+
+    /// Origin of the live tunnel `name`, if any (#10).
+    pub fn origin(&self, name: &str) -> Option<TunnelOrigin> {
+        self.tunnels.get(name).map(|e| e.origin)
     }
 
     pub fn len(&self) -> usize {
@@ -184,4 +218,6 @@ pub struct TunnelSummary {
     #[serde(rename = "localAddr")]
     pub local_addr: String,
     pub status: String,
+    /// `config` or `pushed` (#10).
+    pub origin: String,
 }

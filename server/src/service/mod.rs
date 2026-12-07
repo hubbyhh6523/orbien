@@ -9,7 +9,7 @@ mod session_registry;
 pub(crate) use reconnects::{ReconnectEvent, ReconnectReason};
 
 use crate::access::AccessPolicy;
-use crate::control::Control;
+use crate::control::{Control, PushError};
 use crate::dashboard::api_keys::ApiKeyStore;
 use crate::metrics::MemMetrics;
 use crate::tunnel::{run_http_gw_listener, run_https_gw_listener, HttpGw, HttpsGw, TcpMux};
@@ -560,7 +560,14 @@ impl Service {
             Some(c) => {
                 // #4: capture the tunnel list before the kick ends the
                 // session and drains its manager.
-                let tunnel_summaries = c.tunnel_summaries().await;
+                // #10: pushed tunnels die with the session; not
+                // retained as offline summaries.
+                let tunnel_summaries: Vec<_> = c
+                    .tunnel_summaries()
+                    .await
+                    .into_iter()
+                    .filter(|t| t.origin != "pushed")
+                    .collect();
                 let tunnel_count = tunnel_summaries.len();
                 self.record_offline(OfflineClientRecord {
                     session_id: session_id.to_string(),
@@ -582,17 +589,43 @@ impl Service {
         }
     }
 
-    pub async fn kick_proxy(&self, proxy_name: &str) -> Result<()> {
+    /// Disconnect one tunnel by name. Returns the owning session
+    /// id and whether the tunnel was server-pushed (#10: deleting
+    /// a pushed tunnel also notifies the client to drop its entry;
+    /// see `Control::kick_tunnel`), for the audit event.
+    pub async fn kick_proxy(
+        &self,
+        proxy_name: &str,
+    ) -> Result<(String, crate::tunnel::TunnelOrigin)> {
         let controls: Vec<Arc<Control>> = {
             let map = self.controls.lock().await;
             map.values().cloned().collect()
         };
         for ctrl in controls {
-            if ctrl.kick_tunnel(proxy_name).await {
-                return Ok(());
+            if let Some(origin) = ctrl.tunnel_origin(proxy_name).await {
+                if ctrl.kick_tunnel(proxy_name).await {
+                    return Ok((ctrl.session_id.clone(), origin));
+                }
             }
         }
         Err(anyhow!("proxy not found: {proxy_name}"))
+    }
+
+    /// #10: push a tunnel to a connected client session and wait
+    /// for the registration result. An unknown or offline session
+    /// is an error the API answers 404 — pushes are never queued
+    /// for a client that might reconnect later.
+    pub async fn push_tunnel(
+        &self,
+        session_id: &str,
+        action: orbien_core::msg::PushAction,
+        tunnel: orbien_core::msg::NewTunnel,
+    ) -> Result<String, PushError> {
+        let control = self
+            .control_by_session(session_id)
+            .await
+            .ok_or(PushError::SessionClosed)?;
+        control.push_tunnel(action, tunnel).await
     }
 
     // ── P2P helpers ───────────────────────────────────────────────────────────

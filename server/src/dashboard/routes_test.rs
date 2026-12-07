@@ -884,6 +884,7 @@ mod tests {
                     remote_addr: ":9000".into(),
                     local_addr: "127.0.0.1:3000".into(),
                     status: "online".into(),
+                    origin: "config".into(),
                 }],
                 disconnected_at: std::time::SystemTime::now(),
             })

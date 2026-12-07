@@ -3,6 +3,18 @@ user = "lxien"
 udpPacketSize = 1500
 # Max visitor sockets/tasks per UDP tunnel forwarder (#14).
 udpMaxSessions = 1024
+# Accept tunnels pushed by the server through the dashboard API
+# (POST/PUT /api/v1/clients/:sessionId/tunnels, #10). Default false:
+# a push makes this client connect to an address chosen by an API
+# caller, so it is opt-in only. Pushed tunnels end with the session,
+# are never written to this file, cannot use plugins, and cannot
+# replace tunnels defined here. Changing this needs a restart.
+#allowServerTunnels = true
+# Local targets a pushed tunnel may point at: IP or CIDR, optionally
+# with a port or port range. Checked against the resolved address
+# at connect time. Default (when allowServerTunnels is on): loopback
+# only, any port. Narrow it to the services you mean to expose.
+#serverTunnelAllowList = ["127.0.0.1:3000-3999", "192.168.1.0/24:8080"]
 
 [auth]
 type = "token"

@@ -133,6 +133,9 @@ pub struct TunnelInfo {
     #[serde(rename = "sessionId")]
     pub session_id: String,
     pub status: String,
+    /// #10: `config` (registered by the client from its config
+    /// file) or `pushed` (registered through the push API).
+    pub origin: String,
     /// #4: backend health as last reported by the owning client:
     /// `healthy` / `unhealthy` / `unknown` (no probe result yet, or no
     /// `healthCheck` configured). `offline` when the owning client is
@@ -194,6 +197,23 @@ pub struct ConfigReloadResp {
     /// Changed keys that need a process restart to take effect.
     #[serde(rename = "requiresRestart")]
     pub requires_restart: Vec<String>,
+}
+
+/// Result of a server-pushed tunnel registration (#10), returned by
+/// `POST /api/v1/clients/:sessionId/tunnels` and the `PUT` replace.
+/// Write-only secret fields from the request (basic-auth password)
+/// are never echoed here or anywhere else in the API.
+#[derive(Serialize)]
+pub struct PushTunnelResp {
+    pub name: String,
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    /// Where the tunnel is reachable, as reported by registration
+    /// (e.g. `:18080` for TCP, `app.example.com:8080` for HTTP).
+    #[serde(rename = "remoteAddr")]
+    pub remote_addr: String,
+    /// Always `pushed` for a tunnel registered through this API.
+    pub origin: &'static str,
 }
 
 /// One live connection, as listed by

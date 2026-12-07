@@ -682,6 +682,7 @@ async fn http_session_end_removes_all_routes() {
         RegisteredTunnel::Http(tunnel),
         "127.0.0.1:8080".into(),
         new_http_tunnel("web", &["app.example.com"]),
+        super::TunnelOrigin::Config,
     )
     .await;
     assert!(gw.lookup("app.example.com", "/", "").await.is_some());
