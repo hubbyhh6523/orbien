@@ -44,6 +44,26 @@ jobs:
       - name: Verify client binary
         run: docker run --rm --entrypoint which orbien-client:ci orbien
 
+      # ── Image hardening: non-root, no 8020 EXPOSE, volume, healthcheck ──────
+      - name: Verify image hardening
+        shell: bash
+        run: |
+          set -euo pipefail
+          for img in orbien-server:ci orbien-client:ci; do
+            user="$(docker image inspect -f '{{.Config.User}}' "$img")"
+            echo "$img User=$user"
+            [ -n "$user" ] && [ "$user" != "root" ] && [ "$user" != "0" ]
+            uid="$(docker run --rm --entrypoint id "$img" -u)"
+            echo "$img uid=$uid"
+            [ "$uid" != "0" ]
+            docker image inspect -f '{{json .Config.Volumes}}' "$img" | grep -q '/var/lib/orbien'
+          done
+          exposed="$(docker image inspect -f '{{json .Config.ExposedPorts}}' orbien-server:ci)"
+          echo "server ExposedPorts=$exposed"
+          case "$exposed" in *8020*) echo "FAIL: 8020 must not be EXPOSEd"; exit 1;; esac
+          docker image inspect -f '{{json .Config.Healthcheck}}' orbien-server:ci | grep -q '9527'
+          echo "PASS: image hardening checks"
+
       # ── Smoke test: TCP tunnel through Docker ─────────────────────────────────
       - name: TCP tunnel smoke test
         shell: bash
@@ -117,6 +137,8 @@ jobs:
             exit 1
           }
           echo "Server container ready"
+          [ "$(docker exec orbien-server-ci id -u)" != "0" ] || {
+            echo "FAIL: server container runs as root"; exit 1; }
 
           # Start client container (host network)
           docker run -d \

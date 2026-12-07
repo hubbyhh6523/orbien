@@ -18,3 +18,4 @@ listen = "0.0.0.0:9527"
 #port = 8020
 #user = "YOUR_USERNAME"      # Required when port > 0
 #password = "YOUR_PASSWORD"  # Required when port > 0; use a strong password
+#passkeyStorePath = "/var/lib/orbien/passkeys.json"  # Persist passkeys in the data volume
