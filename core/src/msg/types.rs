@@ -49,17 +49,20 @@ pub const TYPE_PUSH_TUNNEL: u8 = b'U';
 pub const CAPABILITY_PUSH_TUNNEL_V1: &str = "push-tunnel-v1";
 
 /// Capability a client advertises in `Login` when it speaks the
-/// hardened P2P broker protocol (#7): it understands the
-/// `tunnel_name`/`responder` fields on `P2pInfo`/`P2pReady` and
-/// refuses to act as a P2P responder for any tunnel not explicitly
-/// marked as a P2P service in its config. The broker only pairs
-/// sessions that both advertised it, so an old client — which
-/// would punch-connect into any of its tunnels' backends on
-/// request — is never paired. The server advertises the same
-/// string in `LoginResp`; a client ignores P2P messages from a
-/// server that did not advertise it (an old server brokers without
-/// any of these checks).
-pub const CAPABILITY_P2P_V1: &str = "p2p-v1";
+/// encrypted P2P protocol (#7): it understands the
+/// `tunnel_name`/`responder` fields on `P2pInfo`/`P2pReady`,
+/// refuses to act as a P2P responder for any tunnel not
+/// explicitly marked as a P2P service in its config, and runs a
+/// Noise NNpsk0 handshake (per-tunnel `secretKey`) before any
+/// direct-channel frame. The broker only pairs sessions that
+/// both advertised it, so neither a pre-#7 client (which would
+/// punch-connect into any of its tunnels' backends on request)
+/// nor a slice-2 client (plaintext direct channel) is ever
+/// paired — there is no plaintext downgrade. The server
+/// advertises the same string in `LoginResp`; a client ignores
+/// P2P messages from a server that did not advertise it (an old
+/// server brokers without any of these checks).
+pub const CAPABILITY_P2P_V2: &str = "p2p-v2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Login {
@@ -493,7 +496,7 @@ pub struct P2pReady {
     /// responder re-checks its per-tunnel P2P service opt-in for
     /// `tunnel_name` before punching; the initiator's copy has it
     /// false. False from an old server — but a client only acts
-    /// on P2P messages from a server that advertised `p2p-v1`.
+    /// on P2P messages from a server that advertised `p2p-v2`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub responder: bool,
 }

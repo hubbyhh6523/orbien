@@ -104,7 +104,7 @@ pub struct ServerConfig {
     pub limits: LimitsConfig,
 
     /// #7: master switch for the P2P broker. Default true: the
-    /// broker only pairs clients that both advertised `p2p-v1`,
+    /// broker only pairs clients that both advertised `p2p-v2`,
     /// and a client only acts as responder for tunnels it marked
     /// `p2p = { service = true }`, so an idle broker is harmless.
     /// Set false to refuse every P2P pairing request outright.

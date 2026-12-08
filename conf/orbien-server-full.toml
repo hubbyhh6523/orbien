@@ -11,7 +11,7 @@ proxyAddr = "0.0.0.0"
 udpPacketSize = 1500
 
 # P2P broker master switch (#7). Default true: the broker only
-# pairs clients that both advertised p2p-v1, and a client only
+# pairs clients that both advertised p2p-v2, and a client only
 # acts as responder for tunnels it marked `p2p = { service = true }`.
 # Set false to refuse every P2P pairing. Read at startup.
 #allowP2p = false

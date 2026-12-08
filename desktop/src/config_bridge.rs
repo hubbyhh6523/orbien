@@ -851,11 +851,19 @@ mod tests {
             protocol: "tcp".into(),
             service: "127.0.0.1:8080".into(),
             remote_port: 9000,
-            p2p: Some(orbien_core::config::TunnelP2pConfig { service: true }),
+            p2p: Some(orbien_core::config::TunnelP2pConfig {
+                service: true,
+                secret_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            }),
             ..Default::default()
         }];
         let merged = save_round_trip(&old);
         assert!(merged[0].p2p_service(), "marking survives a desktop save");
+        assert_eq!(
+            merged[0].p2p_secret_key(),
+            Some([0u8; 32]),
+            "secretKey survives a desktop save"
+        );
     }
 
     #[test]
@@ -1308,6 +1316,7 @@ name = "ssh-remote"
 bindPort = 2222
 peerSessionId = "abc123"
 tunnelName = "ssh"
+secretKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 "#,
         )
         .unwrap();

@@ -374,14 +374,14 @@ impl Control {
             .any(|c| c == CAPABILITY_PUSH_TUNNEL_V1)
     }
 
-    /// #7: whether this client advertised `p2p-v1` at login. The
+    /// #7: whether this client advertised `p2p-v2` at login. The
     /// broker only pairs sessions that both did: an old client
     /// would punch-connect into any of its tunnels' backends on
     /// request, with no per-tunnel opt-in check.
     pub fn supports_p2p(&self) -> bool {
         self.capabilities
             .iter()
-            .any(|c| c == orbien_core::msg::CAPABILITY_P2P_V1)
+            .any(|c| c == orbien_core::msg::CAPABILITY_P2P_V2)
     }
 
     /// #10: ask this client to register (`Create`) or replace

@@ -4,7 +4,7 @@
 # into a stock client's tunnel
 # backend unless that tunnel is marked `p2p = { service = true }`.
 # Also: duplicate token / self-pairing / malformed token /
-# unknown peer rejected, old clients (no p2p-v1) never paired,
+# unknown peer rejected, old clients (no p2p-v2) never paired,
 # and a marked tunnel completes the broker handshake.
 set -Eeuo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -81,7 +81,7 @@ name        = "svc"
 protocol    = "tcp"
 service     = "127.0.0.1:$ECHO_PORT"
 remotePort  = $SVC_REMOTE
-p2p         = { service = true }
+p2p         = { service = true, secretKey = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=" }
 EOF
 
 start_bg "$LOG_DIR/server-p2p.log" \

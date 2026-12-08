@@ -16,7 +16,7 @@ use orbien_core::config::{
 use orbien_core::msg::{
     self, CloseTunnel, HealthReport, Login, Message, MessageReadError, NewDataConn, NewTunnel,
     NewTunnelResp, P2pAddr, P2pInfo, P2pReady, P2pReq, Ping, PushAction, PushTunnel,
-    CAPABILITY_P2P_V1, CAPABILITY_PUSH_TUNNEL_V1,
+    CAPABILITY_P2P_V2, CAPABILITY_PUSH_TUNNEL_V1,
 };
 use orbien_core::p2p::{
     bind_punch_sockets, filter_remote_candidates, gather_candidates, parse_candidates, punch,
@@ -129,7 +129,7 @@ pub struct Control {
     /// this is true, so a new client never sends an unknown message to
     /// an old server.
     health_supported: bool,
-    /// #7: whether the server advertised `p2p-v1` in `LoginResp`.
+    /// #7: whether the server advertised `p2p-v2` in `LoginResp`.
     /// P2P messages from a server that did not are ignored: an old
     /// server brokers without the capability gate or the responder
     /// marking, so acting on its `P2pInfo`/`P2pReady` would reopen
@@ -209,14 +209,14 @@ impl Control {
         // opt-in is on — advertisement means protocol support, and
         // a push to an opted-out client is rejected with a clear
         // error instead of looking like an old client.
-        // #7: same for p2p-v1 — it means "I check the per-tunnel
+        // #7: same for p2p-v2 — it means "I check the per-tunnel
         // service opt-in before acting as responder", not "pair
         // with me"; unmarked tunnels are refused locally.
         let capabilities = vec![
             CAPABILITY_CHALLENGE_AUTH_V1.to_string(),
             CAPABILITY_HEALTH_REPORT_V1.to_string(),
             CAPABILITY_PUSH_TUNNEL_V1.to_string(),
-            CAPABILITY_P2P_V1.to_string(),
+            CAPABILITY_P2P_V2.to_string(),
         ];
         // #11: prove possession of the previous session's secret when
         // resuming its id. Without a stored secret (or with a wrong one)
@@ -324,7 +324,7 @@ impl Control {
             .capabilities
             .iter()
             .any(|c| c == CAPABILITY_HEALTH_REPORT_V1);
-        let p2p_supported = resp.capabilities.iter().any(|c| c == CAPABILITY_P2P_V1);
+        let p2p_supported = resp.capabilities.iter().any(|c| c == CAPABILITY_P2P_V2);
         let (health_tx, health_rx) = mpsc::channel::<HealthReport>(32);
         let ctl = Arc::new(Control {
             cfg: cfg.clone(),
@@ -1276,7 +1276,7 @@ impl Control {
     /// whole exchange shares one deadline (`p2p.timeoutSecs`).
     async fn negotiate_p2p(self: Arc<Self>, visitor: P2pVisitorConfig) -> Result<P2pChannel> {
         if !self.p2p_supported {
-            bail!("server did not advertise p2p-v1");
+            bail!("server did not advertise p2p-v2");
         }
         let deadline = Instant::now() + self.p2p_budget();
         let token = uuid::Uuid::new_v4().simple().to_string();
@@ -1392,7 +1392,7 @@ impl Control {
         // #7: an old server brokers without any authorization
         // checks; never act on its P2P messages.
         if !self.p2p_supported {
-            tracing::warn!("ignoring P2pInfo: server did not advertise p2p-v1");
+            tracing::warn!("ignoring P2pInfo: server did not advertise p2p-v2");
             return Ok(());
         }
         if !self.cfg.p2p_enable_udp() {
@@ -1433,7 +1433,7 @@ impl Control {
     /// or serve the marked tunnel's backend (responder).
     async fn handle_p2p_ready(self: Arc<Self>, ready: P2pReady) -> Result<()> {
         if !self.p2p_supported {
-            tracing::warn!("ignoring P2pReady: server did not advertise p2p-v1");
+            tracing::warn!("ignoring P2pReady: server did not advertise p2p-v2");
             return Ok(());
         }
         if !self.cfg.p2p_enable_udp() {
@@ -1504,6 +1504,16 @@ impl Control {
                 tracing::warn!("refusing P2P channel: responder channel cap reached");
                 return Ok(());
             }
+            // #7 slice 3: no key, no channel — config validation
+            // requires secretKey with service=true, but a
+            // --watch reload may have dropped it since pairing.
+            let Some(secret_key) = self.tunnels.p2p_secret_key_of(&ready.tunnel_name) else {
+                tracing::warn!(
+                    tunnel = %sanitize_for_logging(&ready.tunnel_name),
+                    "refusing P2P channel: tunnel has no p2p.secretKey"
+                );
+                return Ok(());
+            };
             let protocol = self
                 .tunnels
                 .protocol_of(&ready.tunnel_name)
@@ -1529,6 +1539,7 @@ impl Control {
                 &ready.tunnel_name,
                 &protocol,
                 &service,
+                &secret_key,
                 Instant::now() + self.p2p_budget(),
                 self.cancel.clone(),
             )
@@ -1549,15 +1560,26 @@ impl Control {
                                 %peer,
                                 "P2P punch succeeded; opening direct channel"
                             );
-                            connect_initiator(
-                                sock,
-                                peer,
-                                &visitor.tunnel_name,
-                                visitor.protocol.trim(),
-                                deadline,
-                                self.cancel.clone(),
-                            )
-                            .await
+                            match visitor.secret_key_bytes() {
+                                Some(secret_key) => {
+                                    connect_initiator(
+                                        sock,
+                                        peer,
+                                        &visitor.tunnel_name,
+                                        visitor.protocol.trim(),
+                                        &secret_key,
+                                        deadline,
+                                        self.cancel.clone(),
+                                    )
+                                    .await
+                                }
+                                // Config validation requires the
+                                // key; this is belt-and-braces.
+                                None => Err(anyhow!(
+                                    "p2p visitor `{}` has no valid secretKey",
+                                    visitor.name
+                                )),
+                            }
                         }
                         None => Err(anyhow!("P2P negotiation already ended")),
                     }

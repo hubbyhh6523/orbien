@@ -1,4 +1,4 @@
-//! End-to-end tests for the P2P direct channel (#7 slice 2):
+//! End-to-end tests for the P2P direct channel (#7 slices 2-3):
 //! initiator `connect_initiator` <-> responder `serve_responder`
 //! over real loopback UDP + KCP, wired to real local backends.
 //!
@@ -16,6 +16,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use orbien_client::control::p2p::{connect_initiator, serve_responder, MuxEvent, P2pChannel};
+
+const KEY: [u8; 32] = [7u8; 32];
 
 async fn bind_udp() -> (UdpSocket, SocketAddr) {
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -39,7 +41,16 @@ async fn channel_pair(
         let cancel = cancel.clone();
         let tunnel_proto = tunnel_proto.to_string();
         tokio::spawn(async move {
-            serve_responder(resp_sock, "svc", &tunnel_proto, &service, deadline, cancel).await
+            serve_responder(
+                resp_sock,
+                "svc",
+                &tunnel_proto,
+                &service,
+                &KEY,
+                deadline,
+                cancel,
+            )
+            .await
         })
     };
     let channel = timeout(
@@ -49,6 +60,7 @@ async fn channel_pair(
             resp_addr,
             "svc",
             visitor_proto,
+            &KEY,
             deadline,
             cancel.clone(),
         ),
@@ -171,16 +183,68 @@ async fn protocol_mismatch_refused() {
         "svc",
         "udp",
         "127.0.0.1:53",
+        &KEY,
         deadline,
         cancel.clone(),
     ));
     let result = timeout(
         Duration::from_secs(6),
-        connect_initiator(init_sock, resp_addr, "svc", "tcp", deadline, cancel.clone()),
+        connect_initiator(
+            init_sock,
+            resp_addr,
+            "svc",
+            "tcp",
+            &KEY,
+            deadline,
+            cancel.clone(),
+        ),
     )
     .await
     .expect("connect timed out");
     assert!(result.is_err(), "mismatched visitor must not connect");
     let _ = timeout(Duration::from_secs(2), responder).await;
+    cancel.cancel();
+}
+
+/// A visitor with the wrong secretKey fails the Noise
+/// handshake: no channel, and the backend is never dialed
+/// (the responder errors out before serving).
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_secret_key_refused() {
+    let (resp_sock, resp_addr) = bind_udp().await;
+    let (init_sock, _) = bind_udp().await;
+    let cancel = CancellationToken::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let responder = tokio::spawn(serve_responder(
+        resp_sock,
+        "svc",
+        "tcp",
+        "127.0.0.1:9",
+        &KEY,
+        deadline,
+        cancel.clone(),
+    ));
+    let wrong = [9u8; 32];
+    let result = timeout(
+        Duration::from_secs(6),
+        connect_initiator(
+            init_sock,
+            resp_addr,
+            "svc",
+            "tcp",
+            &wrong,
+            deadline,
+            cancel.clone(),
+        ),
+    )
+    .await
+    .expect("connect timed out");
+    assert!(result.is_err(), "wrong key must not establish a channel");
+    let responder_result = timeout(Duration::from_secs(2), responder)
+        .await
+        .expect("responder should exit after handshake failure")
+        .expect("responder task panicked");
+    assert!(responder_result.is_err(), "responder must refuse");
     cancel.cancel();
 }
