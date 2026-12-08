@@ -159,6 +159,8 @@ fn apply_config_to_ui(ui: &AppWindow, cfg: &orbien_client::ClientConfig) {
     ui.set_config_quic_keepalive(cfg.transport.quic.keepalive_period.to_string().into());
     ui.set_config_quic_idle(cfg.transport.quic.max_idle_timeout.to_string().into());
     ui.set_config_quic_streams(cfg.transport.quic.max_incoming_streams.to_string().into());
+    ui.set_config_allow_server_tunnels(cfg.allow_server_tunnels);
+    ui.set_config_server_tunnel_allow_list(cfg.server_tunnel_allow_list.join(", ").into());
     let rows: Vec<TunnelRow> = cfg.tunnels.iter().map(tunnel_to_row).collect();
     ui.set_tunnels(slint::ModelRc::new(slint::VecModel::from(rows)));
 }
@@ -179,6 +181,8 @@ fn persist_tunnels(
         &ui.get_pool_count(),
         ui.get_tcp_mux(),
         ui.get_tls_enable(),
+        ui.get_config_allow_server_tunnels(),
+        &ui.get_config_server_tunnel_allow_list(),
         tunnels,
     )
     .map_err(|e| e.to_string())?;
@@ -219,6 +223,8 @@ fn persist_server_config(
         &ui.get_config_quic_keepalive(),
         &ui.get_config_quic_idle(),
         &ui.get_config_quic_streams(),
+        ui.get_config_allow_server_tunnels(),
+        &ui.get_config_server_tunnel_allow_list(),
         tunnels,
     )
     .map_err(|e| e.to_string())?;
@@ -762,6 +768,8 @@ fn main() -> Result<(), slint::PlatformError> {
                             &ui.get_config_quic_keepalive(),
                             &ui.get_config_quic_idle(),
                             &ui.get_config_quic_streams(),
+                            ui.get_config_allow_server_tunnels(),
+                            &ui.get_config_server_tunnel_allow_list(),
                             tunnels,
                         )
                         .map_err(|e| e.to_string())
@@ -820,9 +828,19 @@ fn main() -> Result<(), slint::PlatformError> {
 
             {
                 let mut gen = remotes_gen.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((next_gen, map)) = runtime::tunnel_remotes_if_changed(*gen) {
+                if let Some((next_gen, map, pushed)) = runtime::tunnel_remotes_if_changed(*gen) {
                     *gen = next_gen;
                     apply_tunnel_remotes(&ui, &map);
+                    let rows: Vec<PushedTunnelRow> = pushed
+                        .iter()
+                        .map(|p| PushedTunnelRow {
+                            name: p.name.clone().into(),
+                            tunnel_type: p.protocol.clone().into(),
+                            local_addr: p.local_addr.clone().into(),
+                            remote_addr: display_remote_addr(&p.protocol, &p.remote_addr).into(),
+                        })
+                        .collect();
+                    ui.set_pushed_tunnels(slint::ModelRc::new(slint::VecModel::from(rows)));
                 }
             }
 
@@ -1307,6 +1325,8 @@ fn wire_tunnel_and_config(
             ui.set_config_quic_keepalive("10".into());
             ui.set_config_quic_idle("30".into());
             ui.set_config_quic_streams("100000".into());
+            ui.set_config_allow_server_tunnels(false);
+            ui.set_config_server_tunnel_allow_list("".into());
             ui.set_config_show_advanced(false);
             match config_bridge::default_config_path() {
                 Ok(p) => {

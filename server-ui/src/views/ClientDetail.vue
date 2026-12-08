@@ -4,6 +4,7 @@ import {useRoute, useRouter} from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
 import OsBadge from '@/components/OsBadge.vue'
 import PaginationBar from '@/components/PaginationBar.vue'
+import PushTunnelForm from '@/components/PushTunnelForm.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import TrafficIO from '@/components/TrafficIO.vue'
 import {fetchClient, fetchReconnects, fetchTunnels, kickClient} from '@/api'
@@ -365,6 +366,7 @@ onUnmounted(() => {
               <div class="tunnel-title">
                 <h3 class="tunnel-name">{{ p.name }}</h3>
                 <span class="tunnel-type">{{ (p.type || '—').toUpperCase() }}</span>
+                <span v-if="p.origin === 'pushed'" class="tunnel-pushed">{{ t('tunnels.pushed') }}</span>
               </div>
               <div class="tunnel-meta">
                 <span class="meta-endpoint">
@@ -404,6 +406,12 @@ onUnmounted(() => {
             :total="total"
         />
       </section>
+
+      <PushTunnelForm
+          :session-id="client.sessionId"
+          :online="isOnline(client.status)"
+          @pushed="loadTunnels"
+      />
 
       <section class="reconnects-panel card">
         <div class="tunnels-header">
@@ -848,6 +856,15 @@ onUnmounted(() => {
   font-weight: 700;
   color: var(--text);
   letter-spacing: -0.01em;
+}
+
+.tunnel-pushed {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.1rem 0.4rem;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: 999px;
+  color: var(--accent-text);
 }
 
 .tunnel-type {

@@ -198,6 +198,7 @@ async function onDelete(name: string, evt: Event) {
               class="tunnel-shared"
               :title="t('tunnels.sharedPort')"
           >{{ t('tunnels.sharedPort') }}</span>
+          <span v-if="tunnel.origin === 'pushed'" class="tunnel-pushed">{{ t('tunnels.pushed') }}</span>
         </div>
         <div class="tunnel-meta">
           <span class="meta-endpoint">
@@ -436,6 +437,15 @@ async function onDelete(name: string, evt: Event) {
   font-size: 0.72rem;
   font-weight: 700;
   letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.tunnel-pushed {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.1rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
   color: var(--muted);
 }
 

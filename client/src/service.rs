@@ -1,5 +1,5 @@
 use crate::control::{Control, SessionEnd};
-use crate::handle::ClientStatus;
+use crate::handle::{ClientStatus, OnTunnelRemote};
 use crate::sanitize::sanitize_for_logging;
 use crate::session_id;
 use crate::watch::{run_watch_loop, WatchCtx, WatchShared};
@@ -55,7 +55,7 @@ impl Service {
         cancel: CancellationToken,
         mut on_status: impl FnMut(ClientStatus),
         mut on_log: impl FnMut(String),
-        on_tunnel_remote: Arc<dyn Fn(String, String) + Send + Sync>,
+        on_tunnel_remote: OnTunnelRemote,
         on_remotes_clear: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<()> {
         let mut session_id = session_id::load(&self.config_path);

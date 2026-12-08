@@ -85,6 +85,9 @@ export interface TunnelInfo {
     localAddr: string
     sessionId: string
     status: PresenceStatus
+    /** #10: `config` (from the client's config file) or `pushed`
+        (registered through the push API). Absent from an old server. */
+    origin?: 'config' | 'pushed' | (string & {})
     /** #4: backend health as last reported by the owning client.
         Absent from an old server; treat as `unknown`. */
     health?: HealthState

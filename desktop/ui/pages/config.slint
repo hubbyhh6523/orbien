@@ -118,6 +118,8 @@ export component ConfigPage inherits Rectangle {
     in-out property <string> quic-idle: "30";
     in-out property <string> quic-streams: "100000";
     in-out property <string> config-file-path: "";
+    in-out property <bool> allow-server-tunnels: false;
+    in-out property <string> server-tunnel-allow-list: "";
     callback save-clicked;
     callback reset-clicked;
     callback reset-pin-clicked;
@@ -277,6 +279,22 @@ export component ConfigPage inherits Rectangle {
                     }
                     if root.warn-skip-verify: WarningBanner {
                         text: Tr.config-tls-warn-skip-verify;
+                    }
+                }
+
+                Panel {
+                    SectionTitle { text: Tr.config-push-title; }
+                    SwitchRow {
+                        label: Tr.config-push-allow;
+                        checked <=> root.allow-server-tunnels;
+                    }
+                    if root.allow-server-tunnels: WarningBanner {
+                        text: Tr.config-push-warn;
+                    }
+                    FormField {
+                        label: Tr.config-push-allow-list;
+                        value <=> root.server-tunnel-allow-list;
+                        placeholder: Tr.config-push-allow-list-hint;
                     }
                 }
 

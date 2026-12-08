@@ -41,6 +41,16 @@ pub(crate) struct TunnelEntry {
     allow_list: Option<Arc<Vec<AllowTarget>>>,
 }
 
+/// One live server-pushed tunnel, for read-only display (#10 slice 3).
+/// Never persisted: it ends with the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushedTunnelInfo {
+    pub name: String,
+    pub protocol: String,
+    pub local_addr: String,
+    pub remote_addr: String,
+}
+
 pub struct TunnelManager {
     by_name: std::sync::Mutex<HashMap<String, TunnelEntry>>,
     /// #17: the client's own server endpoint, resolved once; the SOCKS5
@@ -91,6 +101,14 @@ impl TunnelManager {
     /// Origin of the live entry `name`, if any (#10).
     pub fn origin_of(&self, name: &str) -> Option<TunnelOrigin> {
         self.get(name).map(|e| e.origin)
+    }
+
+    /// `(protocol, local target)` of the live entry `name` when it is
+    /// server-pushed, for the desktop's read-only listing (#10).
+    pub fn pushed_target_of(&self, name: &str) -> Option<(String, String)> {
+        self.get(name)
+            .filter(|e| e.origin == TunnelOrigin::Pushed)
+            .map(|e| (e.cfg.protocol.clone(), e.cfg.service.clone()))
     }
 
     fn build_entry_with_addrs(

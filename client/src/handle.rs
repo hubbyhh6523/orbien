@@ -1,4 +1,5 @@
 use crate::service::Service;
+use crate::tunnel::PushedTunnelInfo;
 use anyhow::{bail, Result};
 use orbien_core::config::ClientConfig;
 use std::collections::HashMap;
@@ -6,6 +7,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+/// Registration result for the UI: tunnel name, remote address, and
+/// `(protocol, local target)` when the tunnel is server-pushed (#10).
+pub(crate) type OnTunnelRemote =
+    Arc<dyn Fn(String, String, Option<(String, String)>) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientStatus {
@@ -29,6 +35,9 @@ impl ClientStatus {
 struct TunnelRemoteState {
     gen: u64,
     by_name: HashMap<String, String>,
+    /// Live server-pushed tunnels by name (#10), for the desktop's
+    /// read-only listing. Cleared with the remotes on disconnect.
+    pushed: HashMap<String, PushedTunnelInfo>,
 }
 
 struct Inner {
@@ -91,10 +100,12 @@ impl ClientHandle {
         )
     }
 
+    /// Remote addresses by tunnel name plus the live server-pushed
+    /// tunnels (sorted by name), when either changed since `since_gen`.
     pub fn tunnel_remotes_if_changed(
         &self,
         since_gen: u64,
-    ) -> Option<(u64, HashMap<String, String>)> {
+    ) -> Option<(u64, HashMap<String, String>, Vec<PushedTunnelInfo>)> {
         let g = self
             .inner
             .tunnel_remotes
@@ -103,7 +114,9 @@ impl ClientHandle {
         if g.gen == since_gen {
             return None;
         }
-        Some((g.gen, g.by_name.clone()))
+        let mut pushed: Vec<PushedTunnelInfo> = g.pushed.values().cloned().collect();
+        pushed.sort_by(|a, b| a.name.cmp(&b.name));
+        Some((g.gen, g.by_name.clone(), pushed))
     }
 
     pub fn clear_tunnel_remotes(&self) {
@@ -113,6 +126,7 @@ impl ClientHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         g.by_name.clear();
+        g.pushed.clear();
         g.gen = g.gen.wrapping_add(1);
     }
 
@@ -124,12 +138,19 @@ impl ClientHandle {
             .tunnel_remotes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if g.by_name.remove(name).is_some() {
+        let removed_remote = g.by_name.remove(name).is_some();
+        let removed_pushed = g.pushed.remove(name).is_some();
+        if removed_remote || removed_pushed {
             g.gen = g.gen.wrapping_add(1);
         }
     }
 
-    fn set_tunnel_remote(&self, name: String, remote_addr: String) {
+    fn set_tunnel_remote(
+        &self,
+        name: String,
+        remote_addr: String,
+        pushed: Option<(String, String)>,
+    ) {
         if name.is_empty() {
             return;
         }
@@ -138,11 +159,32 @@ impl ClientHandle {
             .tunnel_remotes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if g.by_name.get(&name) == Some(&remote_addr) {
-            return;
+        let mut changed = g.by_name.get(&name) != Some(&remote_addr);
+        g.by_name.insert(name.clone(), remote_addr.clone());
+        match pushed {
+            Some((protocol, local_addr)) => {
+                let info = PushedTunnelInfo {
+                    name: name.clone(),
+                    protocol,
+                    local_addr,
+                    remote_addr,
+                };
+                if g.pushed.get(&name) != Some(&info) {
+                    g.pushed.insert(name, info);
+                    changed = true;
+                }
+            }
+            // A config registration of this name (config wins, #10)
+            // ends its life as a pushed tunnel.
+            None => {
+                if g.pushed.remove(&name).is_some() {
+                    changed = true;
+                }
+            }
         }
-        g.by_name.insert(name, remote_addr);
-        g.gen = g.gen.wrapping_add(1);
+        if changed {
+            g.gen = g.gen.wrapping_add(1);
+        }
     }
 
     fn enqueue_log(&self, line: String) {
@@ -203,7 +245,7 @@ impl ClientHandle {
                 },
                 {
                     let h = self.clone();
-                    Arc::new(move |name, remote| h.set_tunnel_remote(name, remote))
+                    Arc::new(move |name, remote, pushed| h.set_tunnel_remote(name, remote, pushed))
                 },
                 {
                     let h = self.clone();
@@ -243,9 +285,9 @@ impl ClientHandle {
                     h.enqueue_log(line);
                 }
             };
-            let on_tunnel_remote: Arc<dyn Fn(String, String) + Send + Sync> = {
+            let on_tunnel_remote: OnTunnelRemote = {
                 let h = handle.clone();
-                Arc::new(move |name: String, remote: String| h.set_tunnel_remote(name, remote))
+                Arc::new(move |name, remote, pushed| h.set_tunnel_remote(name, remote, pushed))
             };
             let on_remotes_clear: Arc<dyn Fn() + Send + Sync> = {
                 let h = handle.clone();
@@ -317,5 +359,43 @@ impl ClientHandle {
             self.set_status(ClientStatus::Stopped);
         }
         self.clear_tunnel_remotes();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pushed_tunnels_track_registration_and_removal() {
+        let h = ClientHandle::new();
+        h.set_tunnel_remote(
+            "web".into(),
+            "h:18080".into(),
+            Some(("tcp".into(), "127.0.0.1:8080".into())),
+        );
+        h.set_tunnel_remote("cfg".into(), "h:9000".into(), None);
+        let (gen, remotes, pushed) = h.tunnel_remotes_if_changed(0).unwrap();
+        assert_eq!(remotes.len(), 2);
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0].name, "web");
+        assert_eq!(pushed[0].local_addr, "127.0.0.1:8080");
+        assert!(h.tunnel_remotes_if_changed(gen).is_none());
+
+        // Config wins over the pushed name: no longer listed as pushed.
+        h.set_tunnel_remote("web".into(), "h:18080".into(), None);
+        let (_, _, pushed) = h.tunnel_remotes_if_changed(gen).unwrap();
+        assert!(pushed.is_empty());
+
+        // Push again, then remove (DELETE / session end clears both).
+        h.set_tunnel_remote(
+            "web".into(),
+            "h:18081".into(),
+            Some(("tcp".into(), "127.0.0.1:8081".into())),
+        );
+        h.remove_tunnel_remote("web");
+        let (_, remotes, pushed) = h.tunnel_remotes_if_changed(0).unwrap();
+        assert!(!remotes.contains_key("web"));
+        assert!(pushed.is_empty());
     }
 }

@@ -2,13 +2,14 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { IconCloud, IconPlus } from "../icons.slint";
 import { Tr } from "../i18n.slint";
-import { TunnelRow } from "tunnel_parts/types.slint";
+import { TunnelRow, PushedTunnelRow } from "tunnel_parts/types.slint";
 import { TunnelCardGrid } from "tunnel_parts/card.slint";
 import { TunnelEditor } from "tunnel_parts/editor.slint";
 
-export { TunnelRow }
+export { TunnelRow, PushedTunnelRow }
 export component TunnelPage inherits Rectangle {
     in property <[TunnelRow]> tunnels;
+    in property <[PushedTunnelRow]> pushed-tunnels;
     in property <int> editing-index: -1;
     in-out property <bool> editor-open: false;
     in-out property <string> edit-name: "";
@@ -137,6 +138,70 @@ export component TunnelPage inherits Rectangle {
                     edit-row(i) => { root.edit-row(i); }
                     delete-row(i) => { root.delete-row(i); }
                     copy-remote(t) => { root.copy-remote(t); }
+                }
+
+                if root.pushed-tunnels.length > 0: VerticalLayout {
+                    spacing: 8px;
+                    vertical-stretch: 0;
+                    alignment: stretch;
+
+                    Text {
+                        text: Tr.tunnel-pushed-title;
+                        color: Theme.text;
+                        font-size: 15px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: Tr.tunnel-pushed-hint;
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    for item in root.pushed-tunnels: Rectangle {
+                        background: Theme.panel;
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        vertical-stretch: 0;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+                            alignment: stretch;
+                            Text {
+                                text: item.name;
+                                color: Theme.text;
+                                font-size: 15px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                border-radius: 3px;
+                                background: Theme.accent-soft;
+                                horizontal-stretch: 0;
+                                vertical-stretch: 0;
+                                height: 22px;
+                                y: (parent.height - self.height) / 2;
+                                HorizontalLayout {
+                                    padding-left: 7px;
+                                    padding-right: 7px;
+                                    Text {
+                                        text: Tr.tunnel-pushed-badge;
+                                        color: Theme.accent-strong;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            Text {
+                                text: item.tunnel-type + "  " + item.remote-addr + " → " + item.local-addr;
+                                color: Theme.muted;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
                 }
             }
         }

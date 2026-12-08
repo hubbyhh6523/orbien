@@ -134,6 +134,44 @@ export function fetchTunnel(name: string) {
     return api<TunnelInfo>(`/api/v1/tunnels/${encodeURIComponent(name)}`)
 }
 
+// ── server-pushed tunnels (#10) ────────────────────────────────────────────────
+
+/** Body of POST/PUT /api/v1/clients/:sessionId/tunnels[/:name].
+ *  `basicAuthPassword` is write-only: sent once, never returned. */
+export interface PushTunnelReq {
+    name: string
+    protocol: 'tcp' | 'udp' | 'http' | 'https' | 'tcpmux'
+    remotePort?: number
+    localIp?: string
+    localPort?: number
+    domains?: string[]
+    locations?: string[]
+    basicAuthUser?: string
+    basicAuthPassword?: string
+    hostHeaderRewrite?: string
+}
+
+export interface PushTunnelResp {
+    name: string
+    sessionId: string
+    remoteAddr: string
+    origin: string
+}
+
+/** Push a tunnel to a connected client. `replace=false` is create-only
+ *  (409 when the name is taken); `replace=true` replaces a pushed tunnel
+ *  or creates it when absent. Errors carry the HTTP status: 501 old
+ *  client, 403 opt-in off / allow-list / config name, 404 offline,
+ *  504 timeout. */
+export function pushTunnel(sessionId: string, req: PushTunnelReq, replace: boolean) {
+    const base = `/api/v1/clients/${encodeURIComponent(sessionId)}/tunnels`
+    return api<PushTunnelResp>(replace ? `${base}/${encodeURIComponent(req.name)}` : base, {
+        method: replace ? 'PUT' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(req),
+    })
+}
+
 export function kickProxy(name: string) {
     return api<unknown>(`/api/v1/proxies/${encodeURIComponent(name)}`, { method: 'DELETE' })
 }
