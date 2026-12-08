@@ -1,617 +1,1175 @@
-//! P2P direct-tunnel data-plane helpers.
+//! P2P direct-channel data plane (#7 slice 2).
 //!
-//! # Structure
+//! After hole-punching, both sides hold a UDP socket connected to
+//! the peer. The initiator wraps it in a KCP stream
+//! (`connect_with_transport`), the responder accepts on a
+//! `KcpListener` over its socket, and the two exchange a hello
+//! frame naming the tunnel and visitor protocol. Application
+//! connections then ride one multiplexed channel:
 //!
-//! Two clearly separated sections:
+//! ```text
+//! frame = stream_id u32 BE | kind u8 | len u32 BE | payload[len]
+//! kind: 0 hello (stream 0) | 1 open | 2 data | 3 shutdown-write
+//!       4 close | 5 ping | 6 pong        (ping/pong on stream 0)
+//! ```
 //!
-//! ## TCP (production path)
+//! Only the initiator opens streams. A `data` frame is a chunk
+//! of a TCP stream or exactly one UDP datagram, depending on the
+//! visitor protocol — datagram boundaries are preserved by the
+//! frame length. The framing carries no plaintext assumptions:
+//! the encryption slice wraps the whole KCP byte stream, mux
+//! frames inside it unchanged.
 //!
-//! [`run_p2p_tcp_session`] is the production implementation.  It receives a
-//! `TcpStream` that was produced by a successful hole-punch (or TCP
-//! simultaneous-open), dials the local backend service configured for the
-//! named tunnel, and joins the two streams with `orbien_core::io::join`.
-//!
-//! ## UDP (production path — KCP reliable layer)
-//!
-//! [`run_p2p_udp_session`] wraps the punched `UdpSocket` in a `KcpStream`
-//! to obtain a reliable, ordered byte stream, then dials the local UDP
-//! backend socket and splices both streams with `orbien_core::io::join`.
-//! Error / fallback semantics are identical to the TCP path.
-//!
-//! The local UDP socket is wrapped in [`UdpStreamAdapter`] so that
-//! `io::join` can write *into* it (KCP → backend direction) as well as
-//! read from it (backend → KCP direction).
+//! WARNING: this slice's channel is **unencrypted** and the
+//! responder's only authorization is the per-tunnel
+//! `p2p = { service = true }` marking. The hello is a sanity
+//! check, not authentication.
 
-use anyhow::{anyhow, Result};
-use orbien_core::io;
+use anyhow::{anyhow, bail, Result};
+use orbien_core::config::{P2pConfig, P2pVisitorConfig};
+use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpStream, UdpSocket};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::time::{sleep, timeout_at, Instant};
+use tokio_util::sync::CancellationToken;
 
-// Conservative per-packet MTU for KCP: 1200 bytes leaves room for outer
-// UDP/IP headers on any typical path (Ethernet, PPPoE, VPN).
+// Conservative per-packet MTU for KCP: 1200 bytes leaves room for
+// outer UDP/IP headers on any typical path.
 const KCP_MTU: u32 = 1200;
+const MAX_FRAME_PAYLOAD: usize = 64 * 1024;
+const TCP_CHUNK: usize = 32 * 1024;
+const MAX_STREAMS: usize = 256;
+const FRAME_QUEUE: usize = 64;
+const STREAM_QUEUE: usize = 32;
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+/// No frame (data or pong) for this long = channel dead (NAT
+/// mapping gone, peer vanished): visitor re-negotiates.
+const CHANNEL_SILENCE_LIMIT: Duration = Duration::from_secs(15);
 
-// ───────────────────────────────────────────────────────────────────
-// UdpStreamAdapter — bidirectional AsyncRead + AsyncWrite over UDP
-// ───────────────────────────────────────────────────────────────────
+const KIND_HELLO: u8 = 0;
+const KIND_OPEN: u8 = 1;
+const KIND_DATA: u8 = 2;
+const KIND_SHUTDOWN_WRITE: u8 = 3;
+const KIND_CLOSE: u8 = 4;
+const KIND_PING: u8 = 5;
+const KIND_PONG: u8 = 6;
 
-/// A thin wrapper around a **connected** `UdpSocket` that implements both
-/// [`AsyncRead`] and [`AsyncWrite`], allowing it to be used as one side of
-/// `io::join`.
-///
-/// # Datagram boundary contract
-///
-/// `poll_read` returns exactly one datagram per call (the bytes that arrived
-/// in a single UDP `recv`).  `poll_write` sends exactly one datagram per call
-/// and always reports `n = buf.len()` on success — it never asks the caller
-/// to retry a partial write.  This preserves the datagram boundary that the
-/// local backend expects while appearing as a byte stream to `io::join`.
-///
-/// # Flush / shutdown
-///
-/// Both are no-ops; UDP has no connection teardown concept at the socket API
-/// level.
-struct UdpStreamAdapter {
-    sock: Arc<UdpSocket>,
-}
-
-impl UdpStreamAdapter {
-    fn new(sock: Arc<UdpSocket>) -> Self {
-        Self { sock }
+fn kcp_config() -> kcp_tokio::KcpConfig {
+    kcp_tokio::KcpConfig {
+        mtu: KCP_MTU,
+        keep_alive: Some(Duration::from_secs(5)),
+        ..kcp_tokio::KcpConfig::default()
     }
 }
 
-impl AsyncRead for UdpStreamAdapter {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        self.sock.poll_recv(cx, buf)
-    }
+// ───────────────────────────────────────────────────────────────────
+// Framing
+// ───────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Frame {
+    stream: u32,
+    kind: u8,
+    payload: Vec<u8>,
 }
 
-impl AsyncWrite for UdpStreamAdapter {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match self.sock.poll_send(cx, buf) {
-            Poll::Ready(Ok(_)) => Poll::Ready(Ok(buf.len())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
+impl Frame {
+    fn new(stream: u32, kind: u8, payload: Vec<u8>) -> Self {
+        Self {
+            stream,
+            kind,
+            payload,
         }
     }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        // UDP has no kernel send buffer that needs explicit flushing.
-        Poll::Ready(Ok(()))
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(9 + self.payload.len());
+        buf.extend_from_slice(&self.stream.to_be_bytes());
+        buf.push(self.kind);
+        buf.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&self.payload);
+        buf
     }
+}
 
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        // UDP sockets have no graceful close; nothing to do.
-        Poll::Ready(Ok(()))
+async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame> {
+    let mut header = [0u8; 9];
+    reader.read_exact(&mut header).await?;
+    let stream = u32::from_be_bytes(header[0..4].try_into().unwrap());
+    let kind = header[4];
+    let len = u32::from_be_bytes(header[5..9].try_into().unwrap()) as usize;
+    if len > MAX_FRAME_PAYLOAD {
+        bail!("P2P frame payload too large: {len}");
+    }
+    if kind > KIND_PONG {
+        bail!("P2P frame kind unknown: {kind}");
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    Ok(Frame {
+        stream,
+        kind,
+        payload,
+    })
+}
+
+fn hello_payload(protocol: &str, tunnel_name: &str) -> Vec<u8> {
+    format!("orbien-p2p/1 {protocol} {tunnel_name}").into_bytes()
+}
+
+fn parse_hello(payload: &[u8]) -> Result<(String, String)> {
+    let text = std::str::from_utf8(payload).map_err(|_| anyhow!("P2P hello is not UTF-8"))?;
+    let mut parts = text.splitn(3, ' ');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("orbien-p2p/1"), Some(proto), Some(tunnel))
+            if (proto == "tcp" || proto == "udp") && !tunnel.is_empty() =>
+        {
+            Ok((proto.to_string(), tunnel.to_string()))
+        }
+        _ => bail!("P2P hello malformed"),
     }
 }
 
 // ───────────────────────────────────────────────────────────────────
-// TCP — PRODUCTION PATH
+// Channel
 // ───────────────────────────────────────────────────────────────────
 
-/// Connect the P2P `TcpStream` (from hole-punch) to the local backend service
-/// for `tunnel_name`, then join the two streams bidirectionally.
-///
-/// # Arguments
-/// * `p2p_stream`  — the connected TCP stream produced by hole-punching.
-/// * `local_addr`  — `host:port` string of the local backend (e.g. `"127.0.0.1:8080"`).
-/// * `tunnel_name` — used only for log messages.
-///
-/// # Errors
-/// Returns an error if the local backend dial fails.  The error propagates
-/// to `handle_p2p_ready`, which logs it as a warning and keeps relay mode.
-/// The join itself is best-effort; EOF on either side is treated as a clean
-/// close (not an error).
-pub async fn run_p2p_tcp_session(
-    p2p_stream: TcpStream,
-    local_addr: &str,
-    tunnel_name: &str,
-) -> Result<()> {
-    let local = TcpStream::connect(local_addr).await.map_err(|e| {
-        anyhow!(
-            "P2P TCP: dial local backend '{}' for tunnel '{}': {}",
-            local_addr,
-            tunnel_name,
-            e
-        )
-    })?;
+type StreamMap = Arc<Mutex<HashMap<u32, mpsc::Sender<Frame>>>>;
 
-    orbien_core::net::enable_nodelay(&local);
-    orbien_core::net::enable_nodelay(&p2p_stream);
-
-    tracing::info!(
-        tunnel = %tunnel_name,
-        %local_addr,
-        "P2P TCP session: joining p2p <-> local backend"
-    );
-
-    if let Err(e) = io::join(p2p_stream, local).await {
-        tracing::debug!(tunnel = %tunnel_name, error = %e, "P2P TCP join ended");
-    } else {
-        tracing::debug!(tunnel = %tunnel_name, "P2P TCP join closed cleanly");
-    }
-    Ok(())
+/// One established direct channel. Cheap to clone; streams are
+/// opened by the initiator side only.
+#[derive(Clone)]
+pub struct P2pChannel {
+    frames: mpsc::Sender<Frame>,
+    streams: StreamMap,
+    next_id: Arc<AtomicU32>,
+    alive: Arc<AtomicBool>,
+    last_seen: Arc<Mutex<Instant>>,
 }
 
-// ───────────────────────────────────────────────────────────────────
-// UDP — PRODUCTION PATH (KCP reliable layer)
-// ───────────────────────────────────────────────────────────────────
+impl P2pChannel {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
 
-/// Connect the P2P `UdpSocket` (from hole-punch) to the local UDP backend
-/// service for `tunnel_name` using KCP as the reliability layer, then join
-/// both streams bidirectionally.
-///
-/// This is a thin wrapper around [`run_p2p_udp_session_with_config`] that
-/// supplies the production-default KCP configuration (MTU 1200, all other
-/// fields from `KcpConfig::default()`).  The public signature is stable and
-/// must not be changed.
-///
-/// # Arguments
-/// * `p2p_sock`    — connected `UdpSocket` from hole-punch.
-/// * `local_addr`  — `SocketAddr` of the local UDP service.
-/// * `tunnel_name` — used only for log messages.
-///
-/// # Errors
-/// Returns an error if the KCP stream cannot be established or the local
-/// backend socket cannot be bound / connected.  The caller (`handle_p2p_ready`)
-/// logs the error as a warning and keeps relay mode.
-pub async fn run_p2p_udp_session(
-    p2p_sock: UdpSocket,
-    local_addr: SocketAddr,
-    tunnel_name: &str,
-) -> Result<()> {
-    use kcp_tokio::KcpConfig;
-    let cfg = KcpConfig {
-        mtu: KCP_MTU,
-        keep_alive: Some(std::time::Duration::from_secs(5)),
-        ..KcpConfig::default()
+    async fn silence(&self) -> Duration {
+        self.last_seen.lock().await.elapsed()
+    }
+
+    /// Open a stream to the responder's backend. `None` when the
+    /// channel is dead or the stream cap is hit.
+    pub async fn open_stream(&self) -> Option<MuxStream> {
+        if !self.is_alive() {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel(STREAM_QUEUE);
+        {
+            let mut streams = self.streams.lock().await;
+            if streams.len() >= MAX_STREAMS {
+                return None;
+            }
+            streams.insert(id, tx);
+        }
+        if self
+            .frames
+            .send(Frame::new(id, KIND_OPEN, Vec::new()))
+            .await
+            .is_err()
+        {
+            self.streams.lock().await.remove(&id);
+            return None;
+        }
+        Some(MuxStream {
+            id,
+            rx,
+            channel: self.clone(),
+        })
+    }
+
+    async fn send(&self, frame: Frame) -> bool {
+        self.frames.send(frame).await.is_ok()
+    }
+
+    async fn forget_stream(&self, id: u32) {
+        self.streams.lock().await.remove(&id);
+    }
+}
+
+/// What a mux stream delivers to its owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MuxEvent {
+    Data(Vec<u8>),
+    ShutdownWrite,
+    Closed,
+}
+
+/// One application stream over a [`P2pChannel`] (initiator side).
+pub struct MuxStream {
+    id: u32,
+    rx: mpsc::Receiver<Frame>,
+    channel: P2pChannel,
+}
+
+impl MuxStream {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+    /// Send one chunk (TCP) / datagram (UDP). False = channel dead.
+    pub async fn send(&self, payload: &[u8]) -> bool {
+        // Frame payload cap: chunk oversized sends (TCP path
+        // already chunks; a max-size UDP datagram fits whole).
+        for chunk in payload.chunks(MAX_FRAME_PAYLOAD) {
+            if !self
+                .channel
+                .send(Frame::new(self.id, KIND_DATA, chunk.to_vec()))
+                .await
+            {
+                return false;
+            }
+        }
+        true
+    }
+    pub async fn recv(&mut self) -> Option<MuxEvent> {
+        loop {
+            let frame = self.rx.recv().await?;
+            match frame.kind {
+                KIND_DATA => return Some(MuxEvent::Data(frame.payload)),
+                KIND_SHUTDOWN_WRITE => return Some(MuxEvent::ShutdownWrite),
+                KIND_CLOSE => return Some(MuxEvent::Closed),
+                _ => continue,
+            }
+        }
+    }
+    pub async fn shutdown_write(&self) {
+        let _ = self
+            .channel
+            .send(Frame::new(self.id, KIND_SHUTDOWN_WRITE, Vec::new()))
+            .await;
+    }
+    pub async fn close(self) {
+        let _ = self
+            .channel
+            .send(Frame::new(self.id, KIND_CLOSE, Vec::new()))
+            .await;
+        self.channel.forget_stream(self.id).await;
+    }
+}
+
+/// Spawn reader/writer/ping tasks over an established stream
+/// (hello already exchanged). `on_open` is responder-side: a new
+/// stream id + its frame receiver, to be wired to the backend.
+/// Initiator passes a handler that closes unexpected opens.
+fn spawn_channel<S>(
+    stream: S,
+    cancel: CancellationToken,
+    on_open: Arc<dyn Fn(u32, mpsc::Receiver<Frame>, P2pChannel) + Send + Sync>,
+) -> P2pChannel
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Frame>(FRAME_QUEUE);
+    let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+    let alive = Arc::new(AtomicBool::new(true));
+    let last_seen = Arc::new(Mutex::new(Instant::now()));
+
+    let channel = P2pChannel {
+        frames: frame_tx,
+        streams: Arc::clone(&streams),
+        next_id: Arc::new(AtomicU32::new(1)),
+        alive: Arc::clone(&alive),
+        last_seen: Arc::clone(&last_seen),
     };
-    run_p2p_udp_session_with_config(p2p_sock, local_addr, tunnel_name, cfg).await
+
+    // Writer: frames -> wire. Any write error kills the channel.
+    {
+        let alive = Arc::clone(&alive);
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    frame = frame_rx.recv() => {
+                        let Some(frame) = frame else { break };
+                        if writer.write_all(&frame.encode()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            alive.store(false, Ordering::SeqCst);
+            let _ = writer.shutdown().await;
+        });
+    }
+
+    // Reader: wire -> per-stream queues. EOF/error kills the
+    // channel and drops every stream sender, ending copy tasks.
+    {
+        let channel = channel.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    frame = read_frame(&mut reader) => match frame {
+                        Ok(f) => f,
+                        Err(_) => break,
+                    },
+                };
+                *channel.last_seen.lock().await = Instant::now();
+                match frame.kind {
+                    KIND_PING => {
+                        let _ = channel.send(Frame::new(0, KIND_PONG, Vec::new())).await;
+                    }
+                    KIND_PONG | KIND_HELLO => {}
+                    KIND_OPEN => {
+                        let (tx, rx) = mpsc::channel(STREAM_QUEUE);
+                        let accepted = {
+                            let mut streams = channel.streams.lock().await;
+                            if streams.len() >= MAX_STREAMS || streams.contains_key(&frame.stream) {
+                                false
+                            } else {
+                                streams.insert(frame.stream, tx);
+                                true
+                            }
+                        };
+                        if accepted {
+                            on_open(frame.stream, rx, channel.clone());
+                        } else {
+                            let _ = channel
+                                .send(Frame::new(frame.stream, KIND_CLOSE, Vec::new()))
+                                .await;
+                        }
+                    }
+                    KIND_DATA | KIND_SHUTDOWN_WRITE | KIND_CLOSE => {
+                        let tx = channel.streams.lock().await.get(&frame.stream).cloned();
+                        if let Some(tx) = tx {
+                            // Bounded queue: a stalled backend stalls
+                            // the reader, which stalls KCP window —
+                            // backpressure, at the cost of head-of-line
+                            // blocking between streams.
+                            // ponytail: per-stream flow control if a
+                            // slow stream ever starves the others.
+                            if tx.send(frame.clone()).await.is_err() {
+                                channel.forget_stream(frame.stream).await;
+                            }
+                        }
+                        if frame.kind == KIND_CLOSE {
+                            channel.forget_stream(frame.stream).await;
+                        }
+                    }
+                    _ => break, // read_frame already rejects unknown kinds
+                }
+            }
+            channel.alive.store(false, Ordering::SeqCst);
+            channel.streams.lock().await.clear();
+        });
+    }
+
+    // Ping: keep NAT mapping + KCP warm, detect silence.
+    {
+        let channel = channel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = sleep(PING_INTERVAL) => {}
+                }
+                if !channel.is_alive() {
+                    break;
+                }
+                if channel.silence().await > CHANNEL_SILENCE_LIMIT {
+                    tracing::warn!("P2P channel silent too long; marking dead");
+                    channel.alive.store(false, Ordering::SeqCst);
+                    channel.streams.lock().await.clear();
+                    break;
+                }
+                if !channel.send(Frame::new(0, KIND_PING, Vec::new())).await {
+                    break;
+                }
+            }
+        });
+    }
+
+    channel
 }
 
-/// Inner implementation of the UDP P2P session, accepting an explicit
-/// [`kcp_tokio::KcpConfig`].
-///
-/// # Visibility
-/// `pub(crate)` — reachable only from unit tests inside this crate
-/// (`mod tests` below).  It is **not** visible to the integration tests in
-/// `client/tests/`, which are a separate crate.  Callers that need the
-/// production defaults should use [`run_p2p_udp_session`].
-///
-/// # Design
-/// A `KcpStream` is layered on the punched socket to provide ordering and
-/// retransmission.  A second `UdpSocket` bound on loopback talks to the
-/// local service, wrapped in [`UdpStreamAdapter`] to provide
-/// `AsyncRead + AsyncWrite` so that `io::join` can splice both directions.
-///
-/// # Datagram boundaries
-/// `UdpStreamAdapter::poll_write` sends each `io::join` write as a single
-/// UDP datagram.  KCP segments arriving in one `poll_read` call are
-/// forwarded as one datagram.  Backends that parse datagrams independently
-/// will see correct framing; stream-oriented backends are unaffected.
-///
-/// # MTU
-/// The MTU in the supplied `cfg` is used as-is.  The production default is
-/// [`KCP_MTU`] (1200 bytes).
-pub(crate) async fn run_p2p_udp_session_with_config(
-    p2p_sock: UdpSocket,
-    local_addr: SocketAddr,
+/// Initiator: KCP-connect over the punched socket, exchange
+/// hellos, return the channel. The hello write also kicks the
+/// KCP handshake immediately (no probe byte into any backend:
+/// the responder consumes the hello frame itself).
+pub async fn connect_initiator(
+    sock: UdpSocket,
+    peer: SocketAddr,
     tunnel_name: &str,
-    cfg: kcp_tokio::KcpConfig,
-) -> Result<()> {
+    protocol: &str,
+    deadline: Instant,
+    cancel: CancellationToken,
+) -> Result<P2pChannel> {
     use kcp_tokio::{KcpStream, UdpTransport};
+    let mut stream =
+        KcpStream::connect_with_transport(Arc::new(UdpTransport::new(sock)), peer, kcp_config())
+            .await
+            .map_err(|e| anyhow!("P2P KCP connect failed: {e}"))?;
+    let hello = Frame::new(0, KIND_HELLO, hello_payload(protocol, tunnel_name));
+    timeout_at(deadline, stream.write_all(&hello.encode()))
+        .await
+        .map_err(|_| anyhow!("P2P hello write timed out"))??;
+    let ack = timeout_at(deadline, read_frame(&mut stream))
+        .await
+        .map_err(|_| anyhow!("P2P hello ack timed out"))??;
+    if ack.kind != KIND_HELLO {
+        bail!("P2P peer did not answer hello");
+    }
+    let (proto, tunnel) = parse_hello(&ack.payload)?;
+    if proto != protocol || tunnel != tunnel_name {
+        bail!("P2P hello mismatch: peer answered for {proto} tunnel {tunnel:?}");
+    }
+    Ok(spawn_channel(
+        stream,
+        cancel,
+        Arc::new(|id, _rx, channel| {
+            // Initiator never accepts opens.
+            tokio::spawn(async move {
+                let _ = channel.send(Frame::new(id, KIND_CLOSE, Vec::new())).await;
+                channel.forget_stream(id).await;
+            });
+        }),
+    ))
+}
 
-    let peer_addr = p2p_sock.peer_addr().map_err(|e| {
-        anyhow!(
-            "P2P UDP: cannot read peer addr for tunnel '{}': {}",
-            tunnel_name,
-            e
-        )
-    })?;
+/// Responder: KCP-accept over the punched socket, verify the
+/// hello names this tunnel and a compatible protocol, then
+/// serve streams to the local backend until the channel dies or
+/// `cancel` fires. `protocol` is the tunnel's configured
+/// protocol; `service` its local backend `host:port`.
+pub async fn serve_responder(
+    sock: UdpSocket,
+    tunnel_name: &str,
+    protocol: &str,
+    service: &str,
+    deadline: Instant,
+    cancel: CancellationToken,
+) -> Result<()> {
+    use kcp_tokio::{KcpListener, UdpTransport};
+    let mut listener = KcpListener::with_transport(Arc::new(UdpTransport::new(sock)), kcp_config())
+        .await
+        .map_err(|e| anyhow!("P2P KCP listener failed: {e}"))?;
+    let (mut stream, _peer) = timeout_at(deadline, listener.accept())
+        .await
+        .map_err(|_| anyhow!("P2P KCP accept timed out"))?
+        .map_err(|e| anyhow!("P2P KCP accept failed: {e}"))?;
+    let hello = timeout_at(deadline, read_frame(&mut stream))
+        .await
+        .map_err(|_| anyhow!("P2P hello read timed out"))??;
+    if hello.kind != KIND_HELLO {
+        bail!("P2P peer did not send hello");
+    }
+    let (visitor_proto, tunnel) = parse_hello(&hello.payload)?;
+    if tunnel != tunnel_name {
+        bail!("P2P hello names a different tunnel");
+    }
+    let want_udp = protocol == "udp";
+    if (visitor_proto == "udp") != want_udp {
+        bail!("P2P visitor protocol {visitor_proto} does not match tunnel protocol {protocol}");
+    }
+    let ack = Frame::new(0, KIND_HELLO, hello_payload(&visitor_proto, tunnel_name));
+    timeout_at(deadline, stream.write_all(&ack.encode()))
+        .await
+        .map_err(|_| anyhow!("P2P hello ack write timed out"))??;
 
-    // Wrap the punched socket in a KCP stream (reliable + ordered).
-    // kcp-tokio 0.7 has no connect_with_config; wrap the existing connected
-    // socket in a UdpTransport and use connect_with_transport instead. The
-    // client picks a random conv, which KcpListener's conv=0 handshake
-    // convention accepts.
-    let mut kcp_stream = KcpStream::connect_with_transport(
-        Arc::new(UdpTransport::new(p2p_sock)),
-        peer_addr,
-        cfg,
-    )
-    .await
-    .map_err(|e| {
-            anyhow!(
-                "P2P UDP: KCP connect failed for tunnel '{}': {}",
-                tunnel_name,
-                e
-            )
-        })?;
-
-    // Kick the KCP handshake immediately by writing a probe byte.  Without
-    // this, the first packet is a keep-alive probe scheduled at `keep_alive`
-    // (5s), which macOS CI runners can miss inside the accept deadline.
-    // Writing now triggers an immediate PUSH so the peer's `accept()` resolves
-    // right away instead of waiting on keep-alive timing.
-    kcp_stream.write_all(b"\0").await.map_err(|e| {
-        anyhow!(
-            "P2P UDP: initial KCP write failed for tunnel '{}': {}",
-            tunnel_name,
-            e
-        )
-    })?;
-
-    // Bind a loopback UDP socket, connect it to the local service, then wrap
-    // it in UdpStreamAdapter so io::join can splice both directions.
-    let local_sock = UdpSocket::bind("127.0.0.1:0").await.map_err(|e| {
-        anyhow!(
-            "P2P UDP: bind loopback socket for tunnel '{}': {}",
-            tunnel_name,
-            e
-        )
-    })?;
-    local_sock.connect(local_addr).await.map_err(|e| {
-        anyhow!(
-            "P2P UDP: connect to local backend '{}' for tunnel '{}': {}",
-            local_addr,
-            tunnel_name,
-            e
-        )
-    })?;
-    let local_adapter = UdpStreamAdapter::new(Arc::new(local_sock));
-
-    tracing::info!(
-        tunnel = %tunnel_name,
-        %local_addr,
-        "P2P UDP session: joining kcp <-> local backend"
+    let service = service.to_string();
+    let tunnel_name = tunnel_name.to_string();
+    let channel = spawn_channel(
+        stream,
+        cancel.clone(),
+        Arc::new(move |id, rx, channel| {
+            let service = service.clone();
+            tokio::spawn(async move {
+                let result = if want_udp {
+                    serve_udp_stream(id, rx, &channel, &service).await
+                } else {
+                    serve_tcp_stream(id, rx, &channel, &service).await
+                };
+                if let Err(e) = result {
+                    tracing::debug!(stream = id, error = %e, "P2P backend stream ended");
+                }
+                let _ = channel.send(Frame::new(id, KIND_CLOSE, Vec::new())).await;
+                channel.forget_stream(id).await;
+            });
+        }),
     );
+    tracing::info!(tunnel = %tunnel_name, "P2P direct channel established (responder)");
 
-    if let Err(e) = io::join(kcp_stream, local_adapter).await {
-        tracing::debug!(tunnel = %tunnel_name, error = %e, "P2P UDP join ended");
+    // Hold the listener (its routing task) and serve until the
+    // channel dies or the session ends.
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = sleep(Duration::from_millis(250)) => {
+                if !channel.is_alive() {
+                    break;
+                }
+            }
+        }
+    }
+    drop(listener);
+    Ok(())
+}
+
+/// Responder stream -> local TCP backend, both directions,
+/// half-close preserved.
+async fn serve_tcp_stream(
+    id: u32,
+    mut rx: mpsc::Receiver<Frame>,
+    channel: &P2pChannel,
+    service: &str,
+) -> Result<()> {
+    let backend = TcpStream::connect(service)
+        .await
+        .map_err(|e| anyhow!("dial local backend {service}: {e}"))?;
+    orbien_core::net::enable_nodelay(&backend);
+    let (mut backend_rx, mut backend_tx) = backend.into_split();
+    let channel = channel.clone();
+    let to_backend = async move {
+        while let Some(frame) = rx.recv().await {
+            match frame.kind {
+                KIND_DATA => {
+                    if backend_tx.write_all(&frame.payload).await.is_err() {
+                        break;
+                    }
+                }
+                KIND_SHUTDOWN_WRITE => {
+                    let _ = backend_tx.shutdown().await;
+                }
+                KIND_CLOSE => break,
+                _ => {}
+            }
+        }
+        let _ = backend_tx.shutdown().await;
+    };
+    let from_backend = async move {
+        let mut buf = vec![0u8; TCP_CHUNK];
+        loop {
+            match backend_rx.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if !channel
+                        .send(Frame::new(id, KIND_DATA, buf[..n].to_vec()))
+                        .await
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = channel
+            .send(Frame::new(id, KIND_SHUTDOWN_WRITE, Vec::new()))
+            .await;
+    };
+    tokio::join!(to_backend, from_backend);
+    Ok(())
+}
+
+/// Responder stream -> local UDP backend. One frame = one
+/// datagram in both directions; nothing extra is ever written
+/// to the backend (the hello was consumed by the channel).
+async fn serve_udp_stream(
+    id: u32,
+    mut rx: mpsc::Receiver<Frame>,
+    channel: &P2pChannel,
+    service: &str,
+) -> Result<()> {
+    let backend_addr: SocketAddr = service
+        .parse()
+        .map_err(|e| anyhow!("invalid UDP service address {service:?}: {e}"))?;
+    let bind = if backend_addr.is_ipv6() {
+        "[::]:0"
     } else {
-        tracing::debug!(tunnel = %tunnel_name, "P2P UDP join closed cleanly");
+        "0.0.0.0:0"
+    };
+    let sock = Arc::new(UdpSocket::bind(bind).await?);
+    sock.connect(backend_addr).await?;
+    let channel = channel.clone();
+    let to_backend = {
+        let sock = Arc::clone(&sock);
+        async move {
+            while let Some(frame) = rx.recv().await {
+                match frame.kind {
+                    KIND_DATA => {
+                        if sock.send(&frame.payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    KIND_CLOSE => break,
+                    _ => {}
+                }
+            }
+        }
+    };
+    let from_backend = async move {
+        let mut buf = vec![0u8; 65536];
+        while let Ok(n) = sock.recv(&mut buf).await {
+            if !channel
+                .send(Frame::new(id, KIND_DATA, buf[..n].to_vec()))
+                .await
+            {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        _ = to_backend => {}
+        _ = from_backend => {}
     }
     Ok(())
+}
+
+// ───────────────────────────────────────────────────────────────────
+// Visitor
+// ───────────────────────────────────────────────────────────────────
+
+/// Visitor negotiation state (#7). Reported in logs now;
+/// dashboard reporting is a later slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum P2pState {
+    Negotiating,
+    Direct,
+    Relay,
+    Failed,
+}
+
+/// Consecutive negotiation attempts before the visitor settles
+/// into Relay/Failed for a cooldown, then tries again.
+const MAX_NEGOTIATE_ATTEMPTS: u32 = 5;
+const RELAY_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Backoff before retry `attempt` (1-based failure count):
+/// 1s, 2s, 4s, 8s, 16s, capped at 30s.
+pub fn negotiate_backoff(failures: u32) -> Duration {
+    let secs = 1u64.checked_shl(failures.saturating_sub(1)).unwrap_or(30);
+    Duration::from_secs(secs.min(30))
+}
+
+/// How the visitor obtains a channel: the session layer runs
+/// the broker exchange + punch + KCP hello for this visitor.
+pub type NegotiateFn = Arc<
+    dyn Fn(P2pVisitorConfig) -> Pin<Box<dyn Future<Output = Result<P2pChannel>> + Send>>
+        + Send
+        + Sync,
+>;
+
+struct VisitorShared {
+    state: Mutex<P2pState>,
+    channel: Mutex<Option<P2pChannel>>,
+    changed: Notify,
+    /// A negotiation has failed at least once: app connections
+    /// stop waiting for direct and use relay immediately while
+    /// retries continue in the background.
+    ever_failed: AtomicBool,
+}
+
+impl VisitorShared {
+    async fn set_state(&self, name: &str, state: P2pState) {
+        let mut cur = self.state.lock().await;
+        if *cur != state {
+            tracing::info!(visitor = %name, state = ?state, "P2P visitor state");
+            *cur = state;
+        }
+        drop(cur);
+        self.changed.notify_waiters();
+    }
+    async fn live_channel(&self) -> Option<P2pChannel> {
+        self.channel.lock().await.clone().filter(|c| c.is_alive())
+    }
+}
+
+/// Run one visitor entry until `cancel`: local listener +
+/// negotiation loop with bounded backoff and relay fallback.
+pub async fn run_visitor(
+    visitor: P2pVisitorConfig,
+    global: P2pConfig,
+    negotiate: NegotiateFn,
+    cancel: CancellationToken,
+) {
+    let shared = Arc::new(VisitorShared {
+        state: Mutex::new(P2pState::Negotiating),
+        channel: Mutex::new(None),
+        changed: Notify::new(),
+        ever_failed: AtomicBool::new(false),
+    });
+    let relay_allowed =
+        visitor.relay_allowed(global.allow_relay) && !visitor.relay_addr.trim().is_empty();
+
+    // Negotiation loop.
+    {
+        let shared = Arc::clone(&shared);
+        let visitor = visitor.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut failures = 0u32;
+            loop {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if !global.enable_udp {
+                    // Relay-only visitor (validated to have a
+                    // relayAddr): never negotiate.
+                    shared.set_state(&visitor.name, P2pState::Relay).await;
+                    cancel.cancelled().await;
+                    break;
+                }
+                shared.set_state(&visitor.name, P2pState::Negotiating).await;
+                let attempt = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    r = negotiate(visitor.clone()) => r,
+                };
+                match attempt {
+                    Ok(channel) => {
+                        failures = 0;
+                        *shared.channel.lock().await = Some(channel.clone());
+                        shared.set_state(&visitor.name, P2pState::Direct).await;
+                        // Wait for the channel to die (peer gone,
+                        // NAT mapping changed, silence limit),
+                        // then re-negotiate immediately.
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => return,
+                                _ = sleep(Duration::from_millis(250)) => {
+                                    if !channel.is_alive() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        *shared.channel.lock().await = None;
+                        tracing::warn!(visitor = %visitor.name, "P2P direct channel lost; re-negotiating");
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        shared.ever_failed.store(true, Ordering::SeqCst);
+                        shared.changed.notify_waiters();
+                        tracing::warn!(
+                            visitor = %visitor.name,
+                            attempt = failures,
+                            error = %e,
+                            "P2P negotiation failed"
+                        );
+                        if failures >= MAX_NEGOTIATE_ATTEMPTS {
+                            shared
+                                .set_state(
+                                    &visitor.name,
+                                    if relay_allowed {
+                                        P2pState::Relay
+                                    } else {
+                                        P2pState::Failed
+                                    },
+                                )
+                                .await;
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                _ = sleep(RELAY_COOLDOWN) => {}
+                            }
+                            failures = 0;
+                        } else {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                _ = sleep(negotiate_backoff(failures)) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    if visitor.protocol.trim().eq_ignore_ascii_case("udp") {
+        run_udp_visitor(&visitor, &global, &shared, relay_allowed, cancel).await;
+    } else {
+        run_tcp_visitor(&visitor, &global, &shared, relay_allowed, cancel).await;
+    }
+}
+
+/// Wait briefly for a direct channel (negotiation in flight),
+/// up to the configured budget.
+async fn wait_channel(shared: &VisitorShared, budget: Duration) -> Option<P2pChannel> {
+    let deadline = Instant::now() + budget;
+    loop {
+        if let Some(ch) = shared.live_channel().await {
+            return Some(ch);
+        }
+        if shared.ever_failed.load(Ordering::SeqCst) || Instant::now() >= deadline {
+            return None;
+        }
+        tokio::select! {
+            _ = shared.changed.notified() => {}
+            _ = sleep(Duration::from_millis(100)) => {}
+        }
+    }
+}
+
+async fn run_tcp_visitor(
+    visitor: &P2pVisitorConfig,
+    global: &P2pConfig,
+    shared: &Arc<VisitorShared>,
+    relay_allowed: bool,
+    cancel: CancellationToken,
+) {
+    let bind = format!("{}:{}", visitor.bind_addr.trim(), visitor.bind_port);
+    // Retry briefly: on reconnect the previous session's
+    // listener may not have dropped yet.
+    let listener = {
+        let mut attempt = TcpListener::bind(&bind).await;
+        for _ in 0..20 {
+            if attempt.is_ok() || cancel.is_cancelled() {
+                break;
+            }
+            sleep(Duration::from_millis(250)).await;
+            attempt = TcpListener::bind(&bind).await;
+        }
+        match attempt {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!(visitor = %visitor.name, %bind, error = %e, "P2P visitor bind failed; visitor disabled for this session");
+                return;
+            }
+        }
+    };
+    tracing::info!(visitor = %visitor.name, %bind, tunnel = %visitor.tunnel_name, "P2P visitor listening (tcp)");
+    loop {
+        let (app, _peer) = tokio::select! {
+            _ = cancel.cancelled() => break,
+            accepted = listener.accept() => match accepted {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(visitor = %visitor.name, error = %e, "P2P visitor accept failed");
+                    sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+        };
+        let shared = Arc::clone(shared);
+        let visitor = visitor.clone();
+        let budget = Duration::from_secs(global.timeout_secs as u64);
+        tokio::spawn(async move {
+            if let Some(channel) = wait_channel(&shared, budget).await {
+                if let Some(stream) = channel.open_stream().await {
+                    copy_tcp_app(app, stream).await;
+                    return;
+                }
+            }
+            if relay_allowed {
+                relay_tcp_app(app, &visitor).await;
+            } else {
+                tracing::warn!(visitor = %visitor.name, "P2P direct unavailable and relay not allowed; closing connection");
+                drop(app);
+            }
+        });
+    }
+}
+
+async fn copy_tcp_app(app: TcpStream, mut stream: MuxStream) {
+    orbien_core::net::enable_nodelay(&app);
+    let (mut app_rx, mut app_tx) = app.into_split();
+    let sender = stream.channel.clone();
+    let id = stream.id;
+    let to_peer = async move {
+        let mut buf = vec![0u8; TCP_CHUNK];
+        loop {
+            match app_rx.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = sender
+                        .send(Frame::new(id, KIND_SHUTDOWN_WRITE, Vec::new()))
+                        .await;
+                    break;
+                }
+                Ok(n) => {
+                    if !sender
+                        .send(Frame::new(id, KIND_DATA, buf[..n].to_vec()))
+                        .await
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    };
+    let from_peer = async move {
+        while let Some(event) = stream.recv().await {
+            match event {
+                MuxEvent::Data(payload) => {
+                    if app_tx.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                }
+                MuxEvent::ShutdownWrite => {
+                    let _ = app_tx.shutdown().await;
+                }
+                MuxEvent::Closed => break,
+            }
+        }
+        let _ = app_tx.shutdown().await;
+        stream.close().await;
+    };
+    tokio::join!(to_peer, from_peer);
+}
+
+async fn relay_tcp_app(app: TcpStream, visitor: &P2pVisitorConfig) {
+    match TcpStream::connect(visitor.relay_addr.trim()).await {
+        Ok(relay) => {
+            tracing::debug!(visitor = %visitor.name, relay = %visitor.relay_addr, "P2P visitor relaying via server");
+            let (mut a_rx, mut a_tx) = app.into_split();
+            let (mut r_rx, mut r_tx) = relay.into_split();
+            tokio::join!(
+                async move {
+                    let _ = tokio::io::copy(&mut a_rx, &mut r_tx).await;
+                    let _ = r_tx.shutdown().await;
+                },
+                async move {
+                    let _ = tokio::io::copy(&mut r_rx, &mut a_tx).await;
+                    let _ = a_tx.shutdown().await;
+                },
+            );
+        }
+        Err(e) => {
+            tracing::warn!(visitor = %visitor.name, relay = %visitor.relay_addr, error = %e, "P2P relay connect failed");
+        }
+    }
+}
+
+async fn run_udp_visitor(
+    visitor: &P2pVisitorConfig,
+    global: &P2pConfig,
+    shared: &Arc<VisitorShared>,
+    relay_allowed: bool,
+    cancel: CancellationToken,
+) {
+    let bind = format!("{}:{}", visitor.bind_addr.trim(), visitor.bind_port);
+    let sock = {
+        let mut attempt = UdpSocket::bind(&bind).await;
+        for _ in 0..20 {
+            if attempt.is_ok() || cancel.is_cancelled() {
+                break;
+            }
+            sleep(Duration::from_millis(250)).await;
+            attempt = UdpSocket::bind(&bind).await;
+        }
+        match attempt {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                tracing::error!(visitor = %visitor.name, %bind, error = %e, "P2P visitor bind failed; visitor disabled for this session");
+                return;
+            }
+        }
+    };
+    tracing::info!(visitor = %visitor.name, %bind, tunnel = %visitor.tunnel_name, "P2P visitor listening (udp)");
+    // source -> (stream id, channel, last activity)
+    let mut streams: HashMap<SocketAddr, (u32, P2pChannel, Instant)> = HashMap::new();
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let recv = tokio::select! {
+            _ = cancel.cancelled() => break,
+            r = sock.recv_from(&mut buf) => r,
+        };
+        let (n, src) = match recv {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(visitor = %visitor.name, error = %e, "P2P visitor recv failed");
+                sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        // Idle stream cleanup (60s), opportunistic.
+        streams.retain(|_, (_, _, last)| last.elapsed() < Duration::from_secs(60));
+
+        let existing = streams
+            .get(&src)
+            .filter(|(_, ch, _)| ch.is_alive())
+            .map(|(id, ch, _)| (*id, ch.clone()));
+        let (id, channel) = match existing {
+            Some(v) => v,
+            None => {
+                let budget = Duration::from_secs(global.timeout_secs as u64);
+                match wait_channel(shared, budget).await {
+                    Some(channel) => match channel.open_stream().await {
+                        Some(mut stream) => {
+                            let id = stream.id();
+                            // Reply path: frames -> datagrams to src.
+                            let sock = Arc::clone(&sock);
+                            tokio::spawn(async move {
+                                while let Some(event) = stream.recv().await {
+                                    match event {
+                                        MuxEvent::Data(payload) => {
+                                            let _ = sock.send_to(&payload, src).await;
+                                        }
+                                        MuxEvent::Closed => break,
+                                        MuxEvent::ShutdownWrite => {}
+                                    }
+                                }
+                            });
+                            streams.insert(src, (id, channel.clone(), Instant::now()));
+                            (id, channel)
+                        }
+                        None => continue,
+                    },
+                    None => {
+                        if relay_allowed {
+                            relay_udp_datagram(visitor, &sock, src, &buf[..n]).await;
+                        } else {
+                            tracing::warn!(visitor = %visitor.name, "P2P direct unavailable and relay not allowed; dropping datagram");
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        if let Some(entry) = streams.get_mut(&src) {
+            entry.2 = Instant::now();
+        }
+        if !channel
+            .send(Frame::new(id, KIND_DATA, buf[..n].to_vec()))
+            .await
+        {
+            streams.remove(&src);
+        }
+    }
+}
+
+/// One-shot UDP relay for a datagram when direct is down: send
+/// to the relay address and forward replies for a short window.
+/// (A relayed UDP visitor is a fallback, not the fast path.)
+async fn relay_udp_datagram(
+    visitor: &P2pVisitorConfig,
+    listen: &Arc<UdpSocket>,
+    src: SocketAddr,
+    payload: &[u8],
+) {
+    let relay_addr = visitor.relay_addr.trim().to_string();
+    let listen = Arc::clone(listen);
+    let payload = payload.to_vec();
+    tokio::spawn(async move {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+            return;
+        };
+        if sock.connect(&relay_addr).await.is_err() {
+            return;
+        }
+        if sock.send(&payload).await.is_err() {
+            return;
+        }
+        let mut buf = vec![0u8; 65536];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while let Ok(Ok(n)) = timeout_at(deadline, sock.recv(&mut buf)).await {
+            let _ = listen.send_to(&buf[..n], src).await;
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddr;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream, UdpSocket};
-    use tokio::time::{timeout, Duration};
-    use tokio_util::sync::CancellationToken;
 
-    // ── helpers ────────────────────────────────────────────────────────────
-
-    async fn loopback_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (server, client) = tokio::join!(
-            async { listener.accept().await.unwrap().0 },
-            TcpStream::connect(addr),
-        );
-        (server, client.unwrap())
-    }
-
-    // ── UdpStreamAdapter unit test: bidirectional loopback ─────────────────
-    //
-    // Two connected UDP sockets, each wrapped in UdpStreamAdapter.
-    // Write bytes through one adapter, read them back through the other.
-    // Verifies both AsyncWrite (poll_send path) and AsyncRead (poll_recv path).
-    #[tokio::test]
-    async fn udp_adapter_is_truly_bidirectional() {
-        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr_a = sock_a.local_addr().unwrap();
-        let addr_b = sock_b.local_addr().unwrap();
-        sock_a.connect(addr_b).await.unwrap();
-        sock_b.connect(addr_a).await.unwrap();
-
-        let mut adapter_a = UdpStreamAdapter::new(Arc::new(sock_a));
-        let mut adapter_b = UdpStreamAdapter::new(Arc::new(sock_b));
-
-        // a → b
-        timeout(Duration::from_secs(2), adapter_a.write_all(b"ping"))
-            .await.expect("write timed out").unwrap();
-        let mut buf = vec![0u8; 4];
-        timeout(Duration::from_secs(2), adapter_b.read_exact(&mut buf))
-            .await.expect("read timed out").unwrap();
-        assert_eq!(&buf, b"ping");
-
-        // b → a
-        timeout(Duration::from_secs(2), adapter_b.write_all(b"pong"))
-            .await.expect("write timed out").unwrap();
-        timeout(Duration::from_secs(2), adapter_a.read_exact(&mut buf))
-            .await.expect("read timed out").unwrap();
-        assert_eq!(&buf, b"pong");
-    }
-
-    // ── TCP test 1: success path ────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn tcp_session_forwards_real_payload_bidirectionally() {
-        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend_addr = backend_listener.local_addr().unwrap();
-        let (p2p_server, p2p_client) = loopback_pair().await;
-
-        let session = tokio::spawn(async move {
-            run_p2p_tcp_session(p2p_server, &backend_addr.to_string(), "demo").await
-        });
-
-        let (mut backend, _) = timeout(
-            Duration::from_secs(2),
-            backend_listener.accept(),
-        )
-        .await
-        .expect("backend accept timed out")
-        .unwrap();
-
-        let (mut p2p_rx, mut p2p_tx) = p2p_client.into_split();
-
-        p2p_tx.write_all(b"hello-from-p2p").await.unwrap();
-        let mut buf = vec![0u8; 14];
-        timeout(Duration::from_secs(2), backend.read_exact(&mut buf))
-            .await.expect("p2p→backend timed out").unwrap();
-        assert_eq!(&buf, b"hello-from-p2p");
-
-        backend.write_all(b"hello-from-backend").await.unwrap();
-        let mut buf2 = vec![0u8; 18];
-        timeout(Duration::from_secs(2), p2p_rx.read_exact(&mut buf2))
-            .await.expect("backend→p2p timed out").unwrap();
-        assert_eq!(&buf2, b"hello-from-backend");
-
-        drop(p2p_tx); drop(p2p_rx); drop(backend);
-        timeout(Duration::from_secs(2), session)
-            .await.expect("session task timed out").unwrap().unwrap();
-    }
-
-    // ── TCP test 2: failure path ────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn tcp_session_returns_err_on_connection_refused_backend() {
-        let refused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refused_addr = refused_listener.local_addr().unwrap();
-        drop(refused_listener);
-
-        let (p2p_server, _p2p_client) = loopback_pair().await;
-
-        let result = timeout(
-            Duration::from_secs(3),
-            run_p2p_tcp_session(p2p_server, &refused_addr.to_string(), "test-tunnel"),
-        )
-        .await
-        .expect("run_p2p_tcp_session hung");
-
-        assert!(result.is_err(), "expected Err when backend is unreachable");
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("test-tunnel"), "error should mention tunnel name; got: {msg}");
-    }
-
-    // ── UDP test 2: unreachable backend returns Err ─────────────────────────
-    //
-    // sock_a is connected to sock_b (which is not a KCP peer), so
-    // KcpStream::connect_with_transport will time out waiting for a KCP
-    // handshake.  The outer 4s timeout converts that into an Err, which is
-    // what the production fallback path relies on.
-    #[tokio::test]
-    async fn udp_session_returns_err_on_unreachable_backend() {
-        let refused = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let refused_addr: SocketAddr = refused.local_addr().unwrap();
-        drop(refused);
-
-        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr_b = sock_b.local_addr().unwrap();
-        sock_a.connect(addr_b).await.unwrap();
-
-        let result = timeout(
-            Duration::from_secs(4),
-            run_p2p_udp_session(sock_a, refused_addr, "udp-test-tunnel"),
-        )
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out — treated as unreachable")));
-
-        assert!(
-            result.is_err(),
-            "expected Err when backend is unreachable; got Ok"
-        );
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // UDP 控制面分支测试
-    //
-    // 覆盖 run_p2p_udp_session 的三条错误路径入口，以及 session.rs 调用方
-    // 的 service 地址 parse 逻辑。不重复 p2p_udp_integration.rs 中已覆盖的
-    // 真实 KCP 握手和数据面转发场景。
-    // ═══════════════════════════════════════════════════════════════════════
-
-    // ── 控制面测试 1：未连接 socket 触发 peer_addr 失败，错误含 tunnel_name ─
-
-    /// `run_p2p_udp_session` 的第一个 guard 是 `p2p_sock.peer_addr()`。
-    /// 当传入一个**未连接**的 UdpSocket 时，该调用失败并返回 Err，错误信息
-    /// 必须包含 tunnel_name，便于 `handle_p2p_ready` 的 warn! 日志定位。
-    #[tokio::test]
-    async fn udp_session_peer_addr_fail_err_contains_tunnel_name() {
-        // 绑定但不 connect —— peer_addr() 会返回 ENOTCONN
-        let unconnected = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        // 随便一个合法的 SocketAddr 作为 local_addr 占位；到不了 bind 步骤
-        let dummy_local: SocketAddr = "127.0.0.1:1".parse().unwrap();
-
-        let result = timeout(
-            Duration::from_secs(2),
-            run_p2p_udp_session(unconnected, dummy_local, "my-tunnel"),
-        )
-        .await
-        .expect("run_p2p_udp_session hung unexpectedly");
-
-        assert!(result.is_err(), "expected Err on unconnected socket");
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("my-tunnel"),
-            "error must reference tunnel name for tracing; got: {msg}"
-        );
-    }
-
-    /// 空字符串 tunnel_name 不应 panic，错误信息包含空字符串本身。
-    #[tokio::test]
-    async fn udp_session_empty_tunnel_name_does_not_panic() {
-        let unconnected = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let dummy_local: SocketAddr = "127.0.0.1:1".parse().unwrap();
-
-        let result = timeout(
-            Duration::from_secs(2),
-            run_p2p_udp_session(unconnected, dummy_local, ""),
-        )
-        .await
-        .expect("hung");
-
-        // 关键断言：不 panic，且返回 Err（peer_addr 失败路径）
-        assert!(
-            result.is_err(),
-            "expected Err; empty tunnel_name must not open a no-op Ok path"
-        );
-    }
-
-    // ── 控制面测试 2：KCP 对端静默时，会话可通过取消干净退出 ───────────────
-
-    /// `peer_addr()` 成功（socket 已 connect）但对端不回应 KCP 握手时，
-    /// `kcp-tokio` 0.7 的 `connect_with_transport` 不等待握手即返回，
-    /// 会话会进入 `io::join` 并因 UDP 无 EOF 而一直挂起，不会返回 Err。
-    /// 本测试验证：此时外层取消能让任务在 1 秒内以 Ok 退出，不泄漏任务。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn udp_session_cancel_exits_cleanly_when_kcp_peer_silent() {
-        use kcp_tokio::KcpConfig;
-
-        // sock_a connected → sock_b；sock_b 不做任何 KCP 响应
-        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr_b = sock_b.local_addr().unwrap();
-        sock_a.connect(addr_b).await.unwrap();
-
-        let dummy_local: SocketAddr = "127.0.0.1:1".parse().unwrap();
-
-        let cancel = CancellationToken::new();
-        let cancel_task = cancel.clone();
-        let task = tokio::spawn(async move {
-            tokio::select! {
-                _ = cancel_task.cancelled() => Ok(()),
-                res = run_p2p_udp_session_with_config(
-                    sock_a,
-                    dummy_local,
-                    "kcp-fail-tunnel",
-                    KcpConfig::default(),
-                ) => res,
-            }
-        });
-
-        // 让会话进入 join 后取消，必须在 1s 内干净退出。
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        cancel.cancel();
-        let result = timeout(Duration::from_secs(1), task)
-            .await
-            .expect("session task did not exit within 1s after cancel")
-            .expect("session task panicked");
-        assert!(result.is_ok(), "cancelled session should exit Ok");
-    }
-
-    // ── 控制面测试 3：调用方 service 地址 parse 失败路径 ───────────────────
-
-    /// `run_p2p_udp_session` 的第二参数是强类型 `SocketAddr`，非法地址在
-    /// Rust 类型系统层已被阻断。这里测试 session.rs 调用方的 parse 逻辑：
-    /// `service.parse::<SocketAddr>()` 失败时，anyhow error 应同时包含
-    /// tunnel name 和原始 service 字符串，便于运维排查配置错误。
     #[test]
-    fn caller_service_parse_failure_error_contains_context() {
-        let tunnel_name = "bad-addr-tunnel";
-        let bad_service = "not-a-valid-addr";
-
-        // 内联模拟 session.rs handle_p2p_ready 中的 parse 逻辑
-        let result: Result<SocketAddr> = bad_service.parse().map_err(|e| {
-            anyhow!(
-                "P2P UDP: parse service addr '{}' for tunnel '{}': {}",
-                bad_service,
-                tunnel_name,
-                e
-            )
+    fn frame_roundtrip_and_limits() {
+        let frame = Frame::new(7, KIND_DATA, b"hello".to_vec());
+        let bytes = frame.encode();
+        assert_eq!(bytes.len(), 14);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut slice: &[u8] = &bytes;
+            assert_eq!(read_frame(&mut slice).await.unwrap(), frame);
+            // Oversized payload header is rejected before reading.
+            let mut bad = Vec::new();
+            bad.extend_from_slice(&1u32.to_be_bytes());
+            bad.push(KIND_DATA);
+            bad.extend_from_slice(&((MAX_FRAME_PAYLOAD + 1) as u32).to_be_bytes());
+            let mut slice: &[u8] = &bad;
+            assert!(read_frame(&mut slice).await.is_err());
+            // Unknown kind rejected.
+            let mut bad = Frame::new(1, 99, Vec::new()).encode();
+            bad[4] = 99;
+            let mut slice: &[u8] = &bad;
+            assert!(read_frame(&mut slice).await.is_err());
         });
-
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains(tunnel_name),
-            "error must contain tunnel name; got: {msg}"
-        );
-        assert!(
-            msg.contains(bad_service),
-            "error must contain original bad service value; got: {msg}"
-        );
     }
 
-    // ── TCP test 4: single-side EOF keeps forwarding until both close ──────
-    //
-    // Ground truth (tokio 1.47.1 copy_bidirectional): the join only returns
-    // when BOTH directions reach EOF. A single-side half-close therefore
-    // must NOT end the session — the surviving direction keeps forwarding.
-    // This is the intermediate state that test 1 (drop both ends) does not
-    // cover.
+    #[test]
+    fn hello_parse() {
+        assert_eq!(
+            parse_hello(&hello_payload("udp", "dns")).unwrap(),
+            ("udp".to_string(), "dns".to_string())
+        );
+        assert!(parse_hello(b"orbien-p2p/1 sctp dns").is_err());
+        assert!(parse_hello(b"garbage").is_err());
+        assert!(parse_hello(b"orbien-p2p/1 tcp ").is_err());
+    }
+
+    #[test]
+    fn backoff_grows_and_caps() {
+        assert_eq!(negotiate_backoff(1), Duration::from_secs(1));
+        assert_eq!(negotiate_backoff(2), Duration::from_secs(2));
+        assert_eq!(negotiate_backoff(3), Duration::from_secs(4));
+        assert_eq!(negotiate_backoff(5), Duration::from_secs(16));
+        assert_eq!(negotiate_backoff(20), Duration::from_secs(30));
+    }
+
+    /// Mux over an in-memory duplex: several streams, data
+    /// intact per stream, closing one leaves the others.
     #[tokio::test]
-    async fn tcp_session_single_side_eof_keeps_forwarding_until_both_close() {
-        // 1) backend 监听与就绪
-        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend_addr = backend_listener.local_addr().unwrap();
-        let (p2p_server, p2p_client) = loopback_pair().await;
-        let session = tokio::spawn(async move {
-            run_p2p_tcp_session(p2p_server, &backend_addr.to_string(), "demo").await
-        });
-
-        // 2) backend 接受连接
-        let (mut backend, _) = timeout(Duration::from_secs(2), backend_listener.accept())
-            .await.expect("backend accept timed out").unwrap();
-        let (mut p2p_rx, mut p2p_tx) = p2p_client.into_split();
-
-        // 3) p2p 发送数据，backend 仍可读 (p2p→backend 方向正常)
-        p2p_tx.write_all(b"hello-from-p2p").await.unwrap();
-        let mut buf = vec![0u8; 14];
-        timeout(Duration::from_secs(2), backend.read_exact(&mut buf))
-            .await.expect("p2p→backend read timed out").unwrap();
-        assert_eq!(&buf, b"hello-from-p2p");
-
-        // 4) 单端半关闭：p2p 端写半部关闭 (p2p→backend 方向 EOF)
-        //    此时 session 必须仍存活——backend→p2p 方向还没 EOF。
-        p2p_tx.shutdown().await.unwrap();
-
-        // 5) 验证 session 未结束：backend 仍能把数据转发到 p2p 读半部
-        backend.write_all(b"hello-from-backend").await.unwrap();
-        let mut buf2 = vec![0u8; 18];
-        timeout(Duration::from_secs(2), p2p_rx.read_exact(&mut buf2))
-            .await.expect("backend→p2p read timed out").unwrap();
-        assert_eq!(&buf2, b"hello-from-backend");
-
-        // 6) 双端均关闭，session 才结束 (copy_bidirectional 需双端 EOF)
-        drop(p2p_rx); drop(backend);
-        timeout(Duration::from_secs(2), session)
-            .await.expect("session task timed out").unwrap().unwrap();
+    async fn mux_streams_are_independent() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let cancel = CancellationToken::new();
+        // Responder side: echo each stream's data back.
+        let _responder = spawn_channel(
+            b,
+            cancel.clone(),
+            Arc::new(|id, mut rx, channel| {
+                tokio::spawn(async move {
+                    while let Some(frame) = rx.recv().await {
+                        if frame.kind == KIND_DATA {
+                            let _ = channel.send(Frame::new(id, KIND_DATA, frame.payload)).await;
+                        } else if frame.kind == KIND_CLOSE {
+                            break;
+                        }
+                    }
+                });
+            }),
+        );
+        let initiator = spawn_channel(
+            a,
+            cancel.clone(),
+            Arc::new(|id, _rx, channel| {
+                tokio::spawn(async move {
+                    let _ = channel.send(Frame::new(id, KIND_CLOSE, Vec::new())).await;
+                });
+            }),
+        );
+        let mut streams = Vec::new();
+        for i in 0..4u8 {
+            let stream = initiator.open_stream().await.unwrap();
+            streams.push((stream, i));
+        }
+        for (stream, i) in &streams {
+            assert!(stream.send(&vec![*i; 100]).await);
+        }
+        // Close stream 0, others still echo.
+        let (stream0, _) = streams.remove(0);
+        stream0.close().await;
+        for (stream, i) in &mut streams {
+            let event = tokio::time::timeout(Duration::from_secs(2), stream.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event, MuxEvent::Data(vec![*i; 100]));
+        }
+        cancel.cancel();
     }
 }

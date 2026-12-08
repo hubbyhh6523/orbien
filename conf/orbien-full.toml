@@ -48,7 +48,7 @@ remotePort = 9000
 # Offer this tunnel over direct P2P tunnels (#7). Default off:
 # without this marking the client refuses every P2P pairing for
 # the tunnel. WARNING: until the pairing secret + encryption
-# slices land, a marked tunnel accepts direct connections from
+# slice lands, a marked tunnel accepts direct connections from
 # any authenticated client that knows this client's session id
 # and the tunnel name, unencrypted — only mark tunnels on
 # trusted networks.
@@ -151,3 +151,28 @@ password = "CHANGE_ME_base64"
 # authMaxFailures = 5  # 0 disables the lockout
 # authLockoutSecs = 600
 # idleTimeoutSecs = 300  # 0 disables the idle timeout
+
+# Direct P2P tunnels (#7). Nothing here sends packets until a
+# visitor is configured or a peer pairs with a marked tunnel.
+# WARNING: the direct channel is unencrypted until the pairing
+# secret + encryption slice lands — trusted networks only.
+#[p2p]
+# STUN servers for public-address discovery. Absent = defaults
+# (stun.cloudflare.com:3478, stun.l.google.com:19302);
+# [] disables STUN (same-LAN candidates only).
+#stunServers = ["stun.cloudflare.com:3478"]
+# Total budget per negotiation attempt (STUN + broker + punch).
+#timeoutSecs = 10
+# Direct is UDP hole-punch + KCP only; false disables direct.
+#enableUdp = true
+# Fall back to relayAddr when punching fails (default true).
+#allowRelay = true
+#
+#[[p2p.visitors]]
+#name = "ssh-remote"
+#protocol = "tcp"            # tcp (default) or udp; must match the tunnel kind
+#bindAddr = "127.0.0.1"
+#bindPort = 2222
+#peerSessionId = "<session id of the service client, see dashboard>"
+#tunnelName = "ssh"
+#relayAddr = "server.example.com:9000"  # server + the tunnel's remotePort

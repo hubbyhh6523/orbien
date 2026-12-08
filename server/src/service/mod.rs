@@ -319,9 +319,9 @@ impl Service {
         let policy = AccessPolicy::from_server_config(cfg)
             .map_err(|e| e.context("access policy preflight"))?;
         let tls = &cfg.transport.tls;
-        let tls_config = transport::new_server_tls_config(
-            &tls.cert_file, &tls.key_file, &tls.trusted_ca_file,
-        ).map_err(|e| e.context("transport.tls preflight"))?;
+        let tls_config =
+            transport::new_server_tls_config(&tls.cert_file, &tls.key_file, &tls.trusted_ca_file)
+                .map_err(|e| e.context("transport.tls preflight"))?;
         if cfg.quic_enabled() {
             Self::transport_bind_addr(cfg, cfg.quic_port)?;
             let mut crypto = (*tls_config).clone();
@@ -494,7 +494,9 @@ impl Service {
         let mut offline = self.offline_clients.lock().await;
         let now = SystemTime::now();
         offline.retain(|_, r| {
-            now.duration_since(r.disconnected_at).unwrap_or(Duration::ZERO) < OFFLINE_TTL
+            now.duration_since(r.disconnected_at)
+                .unwrap_or(Duration::ZERO)
+                < OFFLINE_TTL
         });
         if offline.len() >= MAX_TRACKED_CLIENTS {
             if let Some(oldest) = offline
@@ -632,15 +634,41 @@ impl Service {
 
     /// Look up a live `Control` by session ID.  Returns `None` if the session
     /// is not currently connected.
-    pub(crate) async fn control_by_session(
-        &self,
-        session_id: &str,
-    ) -> Option<Arc<Control>> {
+    pub(crate) async fn control_by_session(&self, session_id: &str) -> Option<Arc<Control>> {
         self.controls.lock().await.get(session_id).cloned()
     }
 
     /// Handle an incoming `P2pReq` from `initiator_ctrl`.
     pub(crate) async fn handle_p2p_req(
+        self: &Arc<Self>,
+        req: orbien_core::msg::P2pReq,
+        initiator_ctrl: Arc<Control>,
+        initiator_peer: std::net::SocketAddr,
+    ) -> anyhow::Result<()> {
+        // #7 slice 2: a real visitor waits on this request, so a
+        // rejection is reported back as `P2pInfo.error` (the
+        // initiator fails fast instead of running to its
+        // negotiation budget). Error strings are already generic
+        // (no session id / token echo beyond the sender's own
+        // token, which correlates the reply).
+        let token = req.token.clone();
+        let result = self
+            .handle_p2p_req_inner(req, Arc::clone(&initiator_ctrl), initiator_peer)
+            .await;
+        if let Err(e) = &result {
+            if token.len() <= 64 {
+                let info = orbien_core::msg::Message::P2pInfo(orbien_core::msg::P2pInfo {
+                    token,
+                    error: e.to_string(),
+                    ..Default::default()
+                });
+                let _ = initiator_ctrl.send_p2p_msg(info).await;
+            }
+        }
+        result
+    }
+
+    async fn handle_p2p_req_inner(
         self: &Arc<Self>,
         req: orbien_core::msg::P2pReq,
         initiator_ctrl: Arc<Control>,
@@ -709,7 +737,10 @@ mod tests {
         }
         let offline = svc.offline_clients.lock().await;
         assert_eq!(offline.len(), MAX_TRACKED_CLIENTS);
-        assert!(!offline.contains_key("stale"), "expired record must be gone");
+        assert!(
+            !offline.contains_key("stale"),
+            "expired record must be gone"
+        );
         assert!(
             !offline.contains_key("s0000"),
             "oldest record must be dropped at the cap"

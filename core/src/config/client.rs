@@ -46,11 +46,7 @@ pub struct ClientConfig {
     /// this file, and can never select a plugin or replace a tunnel
     /// defined here. Changing this needs a client restart (or
     /// reconnect); `--watch` only hot-reloads `[[tunnels]]`.
-    #[serde(
-        default,
-        rename = "allowServerTunnels",
-        alias = "allow_server_tunnels"
-    )]
+    #[serde(default, rename = "allowServerTunnels", alias = "allow_server_tunnels")]
     pub allow_server_tunnels: bool,
 
     /// #10: local targets a pushed tunnel may point at. Each entry
@@ -69,6 +65,178 @@ pub struct ClientConfig {
         alias = "server_tunnel_allow_list"
     )]
     pub server_tunnel_allow_list: Vec<String>,
+
+    /// Direct P2P tunnels (#7): STUN servers, punch budget, relay
+    /// fallback and visitor entries. Absent (the default) means no
+    /// visitor listeners and no STUN traffic — a tunnel marked
+    /// `p2p = { service = true }` can still be paired with, using
+    /// the defaults in [`P2pConfig`]. Nothing here sends packets
+    /// until a visitor is configured or a peer asks to pair with a
+    /// marked tunnel.
+    #[serde(default, skip_serializing_if = "P2pConfig::is_default")]
+    pub p2p: P2pConfig,
+}
+
+/// Default STUN servers for P2P public-address discovery (#7).
+/// Only queried when a visitor negotiates or a marked tunnel is
+/// paired with; set `p2p.stunServers = []` to disable STUN
+/// entirely (same-LAN candidates only).
+pub const DEFAULT_STUN_SERVERS: &[&str] = &["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
+
+/// The `[p2p]` section (#7).
+///
+/// WARNING: until the pairing secret + encryption slice lands,
+/// the direct channel is **unencrypted** and a marked tunnel
+/// accepts direct connections from any authenticated client that
+/// knows the session id and tunnel name. Only use P2P on trusted
+/// networks for now.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct P2pConfig {
+    /// STUN servers (`host:port`) for public-address discovery.
+    /// Absent = [`DEFAULT_STUN_SERVERS`]; an explicit empty list
+    /// disables STUN (local interface candidates only, which is
+    /// enough on one LAN).
+    #[serde(
+        default,
+        rename = "stunServers",
+        alias = "stun_servers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stun_servers: Option<Vec<String>>,
+
+    /// Total budget in seconds for one negotiation attempt:
+    /// STUN, broker exchange and hole-punching share this
+    /// deadline (not each phase separately). Default 10.
+    #[serde(
+        default = "default_p2p_timeout_secs",
+        rename = "timeoutSecs",
+        alias = "timeout_secs"
+    )]
+    pub timeout_secs: u32,
+
+    /// Whether the UDP hole-punch path is enabled. Default true.
+    /// The direct channel is UDP+KCP only (there is no TCP
+    /// connect path), so `false` disables direct tunnels:
+    /// visitors fall back to relay (or fail), and a marked tunnel
+    /// refuses pairing.
+    #[serde(default = "default_true", rename = "enableUdp", alias = "enable_udp")]
+    pub enable_udp: bool,
+
+    /// Fall back to the server relay when punching fails.
+    /// Default true. Relay means the visitor proxies to its
+    /// `relayAddr` (the service tunnel's server-side
+    /// `remotePort`); without a `relayAddr` there is nothing to
+    /// fall back to and the connection fails either way. With
+    /// `false` a failed punch always fails the connection.
+    #[serde(default = "default_true", rename = "allowRelay", alias = "allow_relay")]
+    pub allow_relay: bool,
+
+    /// Visitor entries: local listeners whose connections are
+    /// carried to a peer client's marked tunnel over the direct
+    /// channel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visitors: Vec<P2pVisitorConfig>,
+}
+
+impl Default for P2pConfig {
+    fn default() -> Self {
+        Self {
+            stun_servers: None,
+            timeout_secs: default_p2p_timeout_secs(),
+            enable_udp: true,
+            allow_relay: true,
+            visitors: Vec::new(),
+        }
+    }
+}
+
+impl P2pConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Effective STUN server list (defaults when unset).
+    pub fn effective_stun_servers(&self) -> Vec<String> {
+        match &self.stun_servers {
+            Some(list) => list.clone(),
+            None => DEFAULT_STUN_SERVERS.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_p2p_timeout_secs() -> u32 {
+    10
+}
+
+/// One `[[p2p.visitors]]` entry (#7): listen locally, carry
+/// connections to `tunnelName` on the client whose session id is
+/// `peerSessionId` (visible in the dashboard; the id is stable
+/// across reconnects of that client as long as it keeps its
+/// config directory).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct P2pVisitorConfig {
+    pub name: String,
+
+    /// Listener protocol: `"tcp"` (default) or `"udp"`. Must
+    /// match the service tunnel's kind: a `udp` visitor reaches a
+    /// `udp` tunnel (datagram boundaries preserved); a `tcp`
+    /// visitor reaches a `tcp`/`http`/`https`/`tcpmux` tunnel's
+    /// local backend as a raw stream.
+    #[serde(default = "default_visitor_protocol")]
+    pub protocol: String,
+
+    /// Local listen address. Default loopback — binding wider
+    /// exposes the peer's service to your network.
+    #[serde(
+        default = "default_bind_addr",
+        rename = "bindAddr",
+        alias = "bind_addr"
+    )]
+    pub bind_addr: String,
+
+    #[serde(rename = "bindPort", alias = "bind_port")]
+    pub bind_port: u16,
+
+    #[serde(rename = "peerSessionId", alias = "peer_session_id")]
+    pub peer_session_id: String,
+
+    #[serde(rename = "tunnelName", alias = "tunnel_name")]
+    pub tunnel_name: String,
+
+    /// Relay fallback target `host:port` — normally the server
+    /// address with the service tunnel's `remotePort`. Used only
+    /// when direct negotiation fails and relay is allowed.
+    #[serde(default, rename = "relayAddr", alias = "relay_addr")]
+    pub relay_addr: String,
+
+    /// Per-visitor override of `p2p.allowRelay`.
+    #[serde(
+        default,
+        rename = "allowRelay",
+        alias = "allow_relay",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_relay: Option<bool>,
+}
+
+impl P2pVisitorConfig {
+    pub fn relay_allowed(&self, global: bool) -> bool {
+        self.allow_relay.unwrap_or(global)
+    }
+}
+
+fn default_visitor_protocol() -> String {
+    "tcp".into()
+}
+
+fn default_bind_addr() -> String {
+    "127.0.0.1".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -291,21 +459,37 @@ pub struct HealthCheckConfig {
     pub probe_type: String,
 
     /// Seconds between probes. Minimum 1, maximum 3600.
-    #[serde(default = "default_health_check_interval_secs", rename = "intervalSecs", alias = "interval_secs")]
+    #[serde(
+        default = "default_health_check_interval_secs",
+        rename = "intervalSecs",
+        alias = "interval_secs"
+    )]
     pub interval_secs: u64,
 
     /// Seconds a single probe may take. Must be smaller than
     /// `interval_secs`; a timeout counts as a failed probe.
-    #[serde(default = "default_health_check_timeout_secs", rename = "timeoutSecs", alias = "timeout_secs")]
+    #[serde(
+        default = "default_health_check_timeout_secs",
+        rename = "timeoutSecs",
+        alias = "timeout_secs"
+    )]
     pub timeout_secs: u64,
 
     /// Consecutive failed probes before the tunnel is `unhealthy`.
-    #[serde(default = "default_health_check_unhealthy_threshold", rename = "unhealthyThreshold", alias = "unhealthy_threshold")]
+    #[serde(
+        default = "default_health_check_unhealthy_threshold",
+        rename = "unhealthyThreshold",
+        alias = "unhealthy_threshold"
+    )]
     pub unhealthy_threshold: u32,
 
     /// Consecutive successful probes before an `unhealthy` tunnel is
     /// `healthy` again.
-    #[serde(default = "default_health_check_healthy_threshold", rename = "healthyThreshold", alias = "healthy_threshold")]
+    #[serde(
+        default = "default_health_check_healthy_threshold",
+        rename = "healthyThreshold",
+        alias = "healthy_threshold"
+    )]
     pub healthy_threshold: u32,
 }
 
@@ -368,7 +552,11 @@ pub struct PluginConfig {
     /// Allow SOCKS5 targets in loopback/link-local/private ranges (#17).
     /// Default false: those targets are refused. This never allows the
     /// client's own server address; use `allowedTargets` for that.
-    #[serde(default, rename = "allowPrivateTargets", alias = "allow_private_targets")]
+    #[serde(
+        default,
+        rename = "allowPrivateTargets",
+        alias = "allow_private_targets"
+    )]
     pub allow_private_targets: bool,
 
     /// Destination allow list (#17): CIDR ranges or single IPs that bypass
@@ -799,8 +987,7 @@ impl ClientConfig {
         // only be pointed at loopback. Filled in here so the
         // effective list is what every later reader sees.
         if self.allow_server_tunnels && self.server_tunnel_allow_list.is_empty() {
-            self.server_tunnel_allow_list =
-                vec!["127.0.0.1".into(), "::1".into()];
+            self.server_tunnel_allow_list = vec!["127.0.0.1".into(), "::1".into()];
         }
     }
 
@@ -845,10 +1032,10 @@ impl ClientConfig {
         // nothing (or, worse, be ignored while the operator believes
         // a restriction is in place).
         for entry in &self.server_tunnel_allow_list {
-            AllowTarget::parse(entry).map_err(|e| {
-                anyhow!("invalid serverTunnelAllowList entry {entry:?}: {e}")
-            })?;
+            AllowTarget::parse(entry)
+                .map_err(|e| anyhow!("invalid serverTunnelAllowList entry {entry:?}: {e}"))?;
         }
+        self.validate_p2p()?;
         if self.transport.heartbeat_timeout > 0
             && self.transport.heartbeat_interval > 0
             && self.transport.heartbeat_timeout < self.transport.heartbeat_interval
@@ -871,10 +1058,7 @@ impl ClientConfig {
                 return Err(anyhow!("duplicate tunnel name `{}`", t.name));
             }
             let proto = t.protocol.trim().to_ascii_lowercase();
-            if !matches!(
-                proto.as_str(),
-                "tcp" | "udp" | "http" | "https" | "tcpmux"
-            ) {
+            if !matches!(proto.as_str(), "tcp" | "udp" | "http" | "https" | "tcpmux") {
                 return Err(anyhow!(
                     "tunnel `{}` unsupported protocol {:?}",
                     t.name,
@@ -984,7 +1168,8 @@ impl ClientConfig {
         if hc.timeout_secs == 0 || hc.timeout_secs >= hc.interval_secs {
             return Err(anyhow!(
                 "tunnel `{name}` healthCheck.timeoutSecs ({}) must be > 0 and < intervalSecs ({})",
-                hc.timeout_secs, hc.interval_secs
+                hc.timeout_secs,
+                hc.interval_secs
             ));
         }
         if hc.unhealthy_threshold < 1 {
@@ -1112,24 +1297,117 @@ impl ClientConfig {
             )
     }
 
-    // ── P2P defaults ────────────────────────────────────────────────────────
-    // ponytail: no dedicated p2p config section yet; these return fixed
-    // defaults.  Upgrade path: add a `p2p` config section (enable_udp,
-    // stun_servers, timeout_secs) and read from it here.
+    // ── P2P (#7) ────────────────────────────────────────────────────────────
 
     /// Whether the UDP hole-punch path is enabled for P2P tunnels.
     pub fn p2p_enable_udp(&self) -> bool {
-        true
+        self.p2p.enable_udp
     }
 
-    /// STUN servers used for public-address discovery (empty = local-only).
+    /// Effective STUN servers (defaults unless explicitly set;
+    /// an explicit empty list means local-only candidates).
     pub fn p2p_stun_servers(&self) -> Vec<String> {
-        Vec::new()
+        self.p2p.effective_stun_servers()
     }
 
-    /// P2P hole-punch timeout in seconds (0 = use the 10 s fallback).
+    /// Total negotiation budget in seconds (validated 1..=60).
     pub fn p2p_timeout_secs(&self) -> u32 {
-        10
+        self.p2p.timeout_secs
+    }
+
+    fn validate_p2p(&self) -> anyhow::Result<()> {
+        let p2p = &self.p2p;
+        if !(1..=60).contains(&p2p.timeout_secs) {
+            return Err(anyhow!(
+                "p2p.timeoutSecs must be 1..=60, got {}",
+                p2p.timeout_secs
+            ));
+        }
+        if let Some(servers) = &p2p.stun_servers {
+            for s in servers {
+                let (host, port) = parse_host_port(s.trim(), 0)
+                    .map_err(|e| anyhow!("invalid p2p.stunServers entry {s:?}: {e}"))?;
+                if host.is_empty() || port == 0 {
+                    return Err(anyhow!(
+                        "invalid p2p.stunServers entry {s:?}: host:port required"
+                    ));
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut seen_binds = std::collections::HashSet::new();
+        for v in &p2p.visitors {
+            if v.name.trim().is_empty() {
+                return Err(anyhow!("p2p visitor name is required"));
+            }
+            if !seen.insert(v.name.clone()) {
+                return Err(anyhow!("duplicate p2p visitor name `{}`", v.name));
+            }
+            let proto = v.protocol.trim().to_ascii_lowercase();
+            if proto != "tcp" && proto != "udp" {
+                return Err(anyhow!(
+                    "p2p visitor `{}` unsupported protocol {:?} (tcp|udp)",
+                    v.name,
+                    v.protocol
+                ));
+            }
+            if v.bind_port == 0 {
+                return Err(anyhow!("p2p visitor `{}` bindPort is required", v.name));
+            }
+            let bind_ip: std::net::IpAddr = v.bind_addr.trim().parse().map_err(|_| {
+                anyhow!(
+                    "p2p visitor `{}` bindAddr {:?} is not an IP address",
+                    v.name,
+                    v.bind_addr
+                )
+            })?;
+            if !seen_binds.insert((proto.clone(), bind_ip, v.bind_port)) {
+                return Err(anyhow!(
+                    "p2p visitor `{}` bind {}:{} ({}) duplicates another visitor",
+                    v.name,
+                    bind_ip,
+                    v.bind_port,
+                    proto
+                ));
+            }
+            if v.peer_session_id.trim().is_empty() {
+                return Err(anyhow!(
+                    "p2p visitor `{}` peerSessionId is required",
+                    v.name
+                ));
+            }
+            if v.tunnel_name.trim().is_empty()
+                || v.tunnel_name
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(anyhow!(
+                    "p2p visitor `{}` tunnelName is required and must not contain whitespace",
+                    v.name
+                ));
+            }
+            if !v.relay_addr.trim().is_empty() {
+                let (host, port) = parse_host_port(v.relay_addr.trim(), 0)
+                    .map_err(|e| anyhow!("p2p visitor `{}` invalid relayAddr: {e}", v.name))?;
+                if host.is_empty() || port == 0 {
+                    return Err(anyhow!(
+                        "p2p visitor `{}` relayAddr must be host:port",
+                        v.name
+                    ));
+                }
+            }
+            // A visitor that can neither punch nor relay can never
+            // carry a connection; fail at load instead of listening
+            // and refusing everything.
+            let has_relay = v.relay_allowed(p2p.allow_relay) && !v.relay_addr.trim().is_empty();
+            if !p2p.enable_udp && !has_relay {
+                return Err(anyhow!(
+                    "p2p visitor `{}`: p2p.enableUdp is false and no relay fallback is configured",
+                    v.name
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1151,6 +1429,7 @@ mod tests {
             udp_max_sessions: default_udp_max_sessions(),
             allow_server_tunnels: false,
             server_tunnel_allow_list: Vec::new(),
+            p2p: Default::default(),
         }
     }
 
@@ -1299,7 +1578,7 @@ remotePort = 80
         assert_eq!(cfg.tunnels.len(), 1);
         assert_eq!(cfg.tunnels[0].name, "web");
         assert_eq!(cfg.transport.protocol, "tcp"); // default
-        // No [auth] block present -> AuthConfig::default() -> auth_type is "token".
+                                                   // No [auth] block present -> AuthConfig::default() -> auth_type is "token".
         assert_eq!(cfg.auth.auth_type, "token");
         std::fs::remove_file(&path).ok();
     }
@@ -1400,6 +1679,109 @@ remotePort = 9002
         });
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("p2p.service"), "{err}");
+    }
+
+    // ── #7 slice 2: [p2p] section + visitors ────────────────────────────
+
+    #[test]
+    fn p2p_section_defaults_and_visitor_parse() {
+        // Absent section: defaults, default STUN list, no visitors,
+        // and serialization omits the section entirely.
+        let cfg = sample();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.p2p_stun_servers().len(), DEFAULT_STUN_SERVERS.len());
+        assert_eq!(cfg.p2p_timeout_secs(), 10);
+        assert!(cfg.p2p_enable_udp());
+        assert!(cfg.p2p.allow_relay);
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(!text.contains("[p2p]"), "default section omitted: {text}");
+
+        let dir = std::env::temp_dir();
+        let path = dir.join("orbien_test_p2p_section.toml");
+        std::fs::write(
+            &path,
+            r#"
+server = "127.0.0.1:9527"
+[p2p]
+stunServers = []
+timeoutSecs = 5
+allowRelay = false
+[[p2p.visitors]]
+name = "ssh-remote"
+bindPort = 2222
+peerSessionId = "abc123"
+tunnelName = "ssh"
+relayAddr = "127.0.0.1:9000"
+allowRelay = true
+"#,
+        )
+        .unwrap();
+        let cfg = ClientConfig::load(&path).unwrap();
+        // Explicit empty list disables STUN (LAN-only), unlike absent.
+        assert!(cfg.p2p_stun_servers().is_empty());
+        assert_eq!(cfg.p2p_timeout_secs(), 5);
+        assert!(!cfg.p2p.allow_relay);
+        let v = &cfg.p2p.visitors[0];
+        assert_eq!(v.protocol, "tcp");
+        assert_eq!(v.bind_addr, "127.0.0.1");
+        assert!(v.relay_allowed(cfg.p2p.allow_relay), "per-visitor override");
+        let text = toml::to_string(&cfg).unwrap();
+        let back: ClientConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.p2p, cfg.p2p, "roundtrip: {text}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn p2p_section_validation_rejects_bad_values() {
+        fn visitor(name: &str) -> P2pVisitorConfig {
+            P2pVisitorConfig {
+                name: name.into(),
+                protocol: "tcp".into(),
+                bind_addr: "127.0.0.1".into(),
+                bind_port: 2222,
+                peer_session_id: "abc".into(),
+                tunnel_name: "ssh".into(),
+                relay_addr: String::new(),
+                allow_relay: None,
+            }
+        }
+        for mutate in [
+            (|c: &mut ClientConfig| c.p2p.timeout_secs = 0) as fn(&mut ClientConfig),
+            |c| c.p2p.timeout_secs = 61,
+            |c| c.p2p.stun_servers = Some(vec!["no port here".into()]),
+            |c| c.p2p.visitors = vec![visitor("a"), visitor("a")],
+            |c| {
+                let mut v = visitor("a");
+                v.protocol = "sctp".into();
+                c.p2p.visitors = vec![v];
+            },
+            |c| {
+                let mut v = visitor("a");
+                v.bind_port = 0;
+                c.p2p.visitors = vec![v];
+            },
+            |c| {
+                let mut v = visitor("a");
+                v.peer_session_id = String::new();
+                c.p2p.visitors = vec![v];
+            },
+            |c| {
+                // UDP off + no relay = can never carry traffic.
+                c.p2p.enable_udp = false;
+                c.p2p.visitors = vec![visitor("a")];
+            },
+        ] {
+            let mut cfg = sample();
+            mutate(&mut cfg);
+            assert!(cfg.validate().is_err(), "bad p2p config accepted");
+        }
+        // UDP off with a relay fallback is a valid relay-only visitor.
+        let mut cfg = sample();
+        cfg.p2p.enable_udp = false;
+        let mut v = visitor("a");
+        v.relay_addr = "127.0.0.1:9000".into();
+        cfg.p2p.visitors = vec![v];
+        cfg.validate().unwrap();
     }
 
     // ── #4: healthCheck validation ──────────────────────────────────────
@@ -1563,8 +1945,15 @@ healthCheck = { intervalSecs = 5 }
         assert!(bare.allows(addr("[::1:8080]:22")));
         assert!(!bare.allows(addr("[::1]:8080")));
 
-        for bad in ["", "localhost", "127.0.0.1:0", "127.0.0.1:9000-8000",
-                    "10.0.0.0/33", "[::1", "127.0.0.1:http"] {
+        for bad in [
+            "",
+            "localhost",
+            "127.0.0.1:0",
+            "127.0.0.1:9000-8000",
+            "10.0.0.0/33",
+            "[::1",
+            "127.0.0.1:http",
+        ] {
             assert!(AllowTarget::parse(bad).is_err(), "accepted {bad:?}");
         }
     }
