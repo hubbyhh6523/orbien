@@ -13,7 +13,7 @@ use orbien_core::config::{
 use orbien_core::msg::{
     self, CloseTunnel, HealthReport, Login, Message, MessageReadError, NewDataConn, NewTunnel,
     NewTunnelResp, P2pAddr, P2pInfo, P2pReady, Ping, PushAction, PushTunnel,
-    CAPABILITY_PUSH_TUNNEL_V1,
+    CAPABILITY_P2P_V1, CAPABILITY_PUSH_TUNNEL_V1,
 };
 use orbien_core::p2p::{
     parse_candidates, punch, query_public_addrs, HolePunchConfig, HolePunchResult,
@@ -125,6 +125,12 @@ pub struct Control {
     /// this is true, so a new client never sends an unknown message to
     /// an old server.
     health_supported: bool,
+    /// #7: whether the server advertised `p2p-v1` in `LoginResp`.
+    /// P2P messages from a server that did not are ignored: an old
+    /// server brokers without the capability gate or the responder
+    /// marking, so acting on its `P2pInfo`/`P2pReady` would reopen
+    /// the unauthenticated-attach hole this capability closes.
+    p2p_supported: bool,
     /// #4: probe tasks send state changes here; one forwarder task
     /// drains the channel onto the control stream.
     health_tx: mpsc::Sender<HealthReport>,
@@ -177,10 +183,14 @@ impl Control {
         // opt-in is on — advertisement means protocol support, and
         // a push to an opted-out client is rejected with a clear
         // error instead of looking like an old client.
+        // #7: same for p2p-v1 — it means "I check the per-tunnel
+        // service opt-in before acting as responder", not "pair
+        // with me"; unmarked tunnels are refused locally.
         let capabilities = vec![
             CAPABILITY_CHALLENGE_AUTH_V1.to_string(),
             CAPABILITY_HEALTH_REPORT_V1.to_string(),
             CAPABILITY_PUSH_TUNNEL_V1.to_string(),
+            CAPABILITY_P2P_V1.to_string(),
         ];
         // #11: prove possession of the previous session's secret when
         // resuming its id. Without a stored secret (or with a wrong one)
@@ -291,6 +301,7 @@ impl Control {
             .capabilities
             .iter()
             .any(|c| c == CAPABILITY_HEALTH_REPORT_V1);
+        let p2p_supported = resp.capabilities.iter().any(|c| c == CAPABILITY_P2P_V1);
         let (health_tx, health_rx) = mpsc::channel::<HealthReport>(32);
         let ctl = Arc::new(Control {
             cfg: cfg.clone(),
@@ -311,6 +322,7 @@ impl Control {
             watch_rx: Mutex::new(watch_rx),
             on_remote_removed,
             health_supported,
+            p2p_supported,
             health_tx,
             health_tasks: std::sync::Mutex::new(HashMap::new()),
         });
@@ -1206,15 +1218,36 @@ impl Control {
 
     async fn handle_p2p_info(&self, info: P2pInfo) -> Result<()> {
         if !info.error.is_empty() {
-            return Err(anyhow!("broker rejected P2P request: {}", info.error));
+            return Err(anyhow!(
+                "broker rejected P2P request: {}",
+                sanitize_for_logging(&info.error)
+            ));
+        }
+        // #7: an old server brokers without any authorization
+        // checks; never act on its P2P messages.
+        if !self.p2p_supported {
+            tracing::warn!("ignoring P2pInfo: server did not advertise p2p-v1");
+            return Ok(());
+        }
+        // #7 responder default-deny: the direct tunnel would
+        // attach to this tunnel's local backend, so it proceeds
+        // only if the operator marked that tunnel as a P2P
+        // service. Refuse before reporting candidates — the
+        // initiator learns nothing, and the broker entry expires.
+        if info.responder && !self.tunnels.p2p_service_of(&info.tunnel_name) {
+            tracing::warn!(
+                tunnel = %sanitize_for_logging(&info.tunnel_name),
+                "refusing P2P pairing: tunnel is not marked p2p.service"
+            );
+            return Ok(());
         }
 
         let local_candidates = self.collect_local_p2p_candidates().await;
         let candidates = join_candidates(&local_candidates);
 
         tracing::info!(
-            token = %info.token,
-            peer_addr = %info.peer_addr,
+            token = %sanitize_for_logging(&info.token),
+            peer_addr = %sanitize_for_logging(&info.peer_addr),
             candidates = %candidates,
             "received P2pInfo; reporting local candidates"
         );
@@ -1242,12 +1275,30 @@ impl Control {
     /// | UDP KCP init / backend connect fails | `run_p2p_udp_session` returns `Err` → warn |
     /// | hole-punch timed out / failed | `return Ok(())` with info |
     async fn handle_p2p_ready(self: Arc<Self>, ready: P2pReady) -> Result<()> {
+        // #7: same gate as P2pInfo — an old server's broker has
+        // no authorization checks, so its P2pReady is ignored.
+        if !self.p2p_supported {
+            tracing::warn!("ignoring P2pReady: server did not advertise p2p-v1");
+            return Ok(());
+        }
+        // #7 responder default-deny, re-checked here (the marking
+        // may have been removed by a --watch reload since
+        // P2pInfo): no punch, no backend dial, for a tunnel the
+        // operator did not mark as a P2P service.
+        if ready.responder && !self.tunnels.p2p_service_of(&ready.tunnel_name) {
+            tracing::warn!(
+                tunnel = %sanitize_for_logging(&ready.tunnel_name),
+                "refusing P2P punch: tunnel is not marked p2p.service"
+            );
+            return Ok(());
+        }
+
         let local_candidates = self.collect_local_p2p_candidates().await;
         let remote_candidates = self.select_remote_candidates(&ready);
 
         if remote_candidates.is_empty() {
             tracing::warn!(
-                token = %ready.token,
+                token = %sanitize_for_logging(&ready.token),
                 "P2P ready received but remote candidate set is empty; keep relay mode"
             );
             return Ok(());
@@ -1264,8 +1315,8 @@ impl Control {
         };
 
         tracing::info!(
-            token = %ready.token,
-            tunnel = %ready.tunnel_name,
+            token = %sanitize_for_logging(&ready.token),
+            tunnel = %sanitize_for_logging(&ready.tunnel_name),
             remote_candidates = ?remote_candidates,
             timeout_secs,
             "received P2pReady; start hole punching"
@@ -1278,7 +1329,7 @@ impl Control {
 
                 if tunnel_name.is_empty() {
                     tracing::warn!(
-                        token = %ready.token,
+                        token = %sanitize_for_logging(&ready.token),
                         "P2P TCP punch succeeded but P2pReady.tunnel_name is empty \
                          (old server?); keeping relay mode"
                     );
@@ -1298,8 +1349,8 @@ impl Control {
                     })?;
 
                 tracing::info!(
-                    token = %ready.token,
-                    tunnel = %tunnel_name,
+                    token = %sanitize_for_logging(&ready.token),
+                    tunnel = %sanitize_for_logging(&tunnel_name),
                     %local_addr,
                     "P2P TCP hole punch succeeded; attaching to local backend"
                 );
@@ -1314,7 +1365,7 @@ impl Control {
                 // ① Empty tunnel_name — old server did not propagate it.
                 if tunnel_name.is_empty() {
                     tracing::warn!(
-                        token = %ready.token,
+                        token = %sanitize_for_logging(&ready.token),
                         "P2P UDP punch succeeded but P2pReady.tunnel_name is empty \
                          (old server?); keeping relay mode"
                     );
@@ -1343,8 +1394,8 @@ impl Control {
                     })?;
 
                 tracing::info!(
-                    token = %ready.token,
-                    tunnel = %tunnel_name,
+                    token = %sanitize_for_logging(&ready.token),
+                    tunnel = %sanitize_for_logging(&tunnel_name),
                     %local_addr,
                     "P2P UDP hole punch succeeded; attaching to local backend via KCP"
                 );
@@ -1356,8 +1407,8 @@ impl Control {
             // ── Hole-punch timed out / all candidates failed ──────────────────
             HolePunchResult::Failed => {
                 tracing::info!(
-                    token        = %ready.token,
-                    tunnel       = %ready.tunnel_name,
+                    token        = %sanitize_for_logging(&ready.token),
+                    tunnel       = %sanitize_for_logging(&ready.tunnel_name),
                     timeout_secs,
                     "P2P hole punch timed out or all candidates failed; keeping relay mode"
                 );
@@ -1595,6 +1646,10 @@ fn validate_push(
         plugin: None,
         max_connections: np.max_connections,
         health_check: np.health_check.clone(),
+        // #7: a pushed tunnel is never a P2P service — the push
+        // carries no marking, and the direct attach would bypass
+        // the push allow-list.
+        p2p: None,
     })
 }
 

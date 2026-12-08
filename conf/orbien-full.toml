@@ -45,6 +45,14 @@ name = "ssh"
 protocol = "tcp"
 service = "127.0.0.1:22"
 remotePort = 9000
+# Offer this tunnel over direct P2P tunnels (#7). Default off:
+# without this marking the client refuses every P2P pairing for
+# the tunnel. WARNING: until the pairing secret + encryption
+# slices land, a marked tunnel accepts direct connections from
+# any authenticated client that knows this client's session id
+# and the tunnel name, unencrypted — only mark tunnels on
+# trusted networks.
+#p2p = { service = true }
 
 [tunnels.transport]
 bandwidth = 10

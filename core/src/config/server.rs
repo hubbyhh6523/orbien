@@ -102,6 +102,19 @@ pub struct ServerConfig {
     /// approved values; every field is optional in the file.
     #[serde(default)]
     pub limits: LimitsConfig,
+
+    /// #7: master switch for the P2P broker. Default true: the
+    /// broker only pairs clients that both advertised `p2p-v1`,
+    /// and a client only acts as responder for tunnels it marked
+    /// `p2p = { service = true }`, so an idle broker is harmless.
+    /// Set false to refuse every P2P pairing request outright.
+    /// Read at startup; a config reload does not re-apply it.
+    #[serde(default = "default_allow_p2p", rename = "allowP2p", alias = "allow_p2p")]
+    pub allow_p2p: bool,
+}
+
+fn default_allow_p2p() -> bool {
+    true
 }
 
 /// Pre-login and visitor resource limits (#13).
@@ -914,6 +927,7 @@ impl Default for ServerConfig {
             ctrl_heartbeat_interval_secs: 0,
             ctrl_heartbeat_timeout_secs: 0,
             limits: LimitsConfig::default(),
+            allow_p2p: true,
         }
     }
 }

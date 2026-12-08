@@ -1,8 +1,9 @@
 use anyhow::{anyhow, bail, Context, Result};
+use rand::RngExt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::net::{lookup_host, UdpSocket};
-use tokio::time::timeout;
+use tokio::time::{timeout_at, Instant};
 
 const STUN_BINDING_REQUEST: u16 = 0x0001;
 const STUN_BINDING_SUCCESS_RESPONSE: u16 = 0x0101;
@@ -86,21 +87,35 @@ pub async fn query_public_addr_with_socket(
         .await
         .with_context(|| format!("send STUN Binding Request to {server_addr}"))?;
 
+    // #7: only a response from the exact server we queried, with
+    // our transaction id, counts. Anything else — a forged packet
+    // from another source, garbage, a stale response to an earlier
+    // query on this socket — is dropped and we keep waiting until
+    // the deadline, so one spoofed datagram can neither poison
+    // the candidate set nor kill the query.
+    let deadline = Instant::now() + options.timeout;
     let mut buf = [0u8; 1024];
-    let (n, from) = timeout(options.timeout, socket.recv_from(&mut buf))
-        .await
-        .context("STUN receive timeout")?
-        .with_context(|| format!("receive STUN response from {server_addr}"))?;
+    loop {
+        let (n, from) = timeout_at(deadline, socket.recv_from(&mut buf))
+            .await
+            .context("STUN receive timeout")?
+            .with_context(|| format!("receive STUN response from {server_addr}"))?;
 
-    if from.ip() != server_addr.ip() {
-        tracing::debug!(
-            expected = %server_addr,
-            actual = %from,
-            "received STUN response from unexpected source"
-        );
+        if from != server_addr {
+            tracing::debug!(
+                expected = %server_addr,
+                actual = %from,
+                "dropping STUN response from unexpected source"
+            );
+            continue;
+        }
+        match parse_binding_response(&buf[..n], txid) {
+            Ok(addr) => return Ok(addr),
+            Err(e) => {
+                tracing::debug!(error = %e, "dropping invalid STUN response");
+            }
+        }
     }
-
-    parse_binding_response(&buf[..n], txid)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -264,19 +279,12 @@ fn parse_mapped_address(value: &[u8]) -> Result<SocketAddr> {
     }
 }
 
-/// Generate a 96-bit transaction ID derived from the current nanosecond timestamp.
-/// Good enough for a minimal client that never retransmits concurrently.
+/// Generate a 96-bit transaction ID from the OS CSPRNG (#7). It
+/// was derived from the nanosecond clock before, which made it
+/// predictable enough to forge a response that passes the
+/// transaction-id check.
 fn new_transaction_id() -> [u8; 12] {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-
-    // u128 is 16 bytes; take the lower 12 bytes (drop the top 4)
-    let bytes = now.to_be_bytes();
-    let mut txid = [0u8; 12];
-    txid.copy_from_slice(&bytes[4..16]);
-    txid
+    rand::rng().random()
 }
 
 #[inline]
@@ -323,5 +331,81 @@ mod tests {
         buf[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
         let result = parse_binding_response(&buf, [0u8; 12]);
         assert!(result.is_err());
+    }
+
+    /// #7: transaction ids come from the CSPRNG, not the clock —
+    /// a burst of them must not repeat or march in step.
+    #[test]
+    fn transaction_ids_are_random() {
+        let ids: std::collections::HashSet<[u8; 12]> =
+            (0..256).map(|_| new_transaction_id()).collect();
+        assert_eq!(ids.len(), 256, "transaction ids must not repeat");
+    }
+
+    fn binding_success_response(txid: [u8; 12], mapped: SocketAddr) -> Vec<u8> {
+        // XOR-MAPPED-ADDRESS for an IPv4 mapped address.
+        let SocketAddr::V4(v4) = mapped else {
+            panic!("test helper is IPv4-only");
+        };
+        let cookie = STUN_MAGIC_COOKIE.to_be_bytes();
+        let ip = v4.ip().octets();
+        let x_port = v4.port() ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&STUN_BINDING_SUCCESS_RESPONSE.to_be_bytes());
+        buf.extend_from_slice(&12u16.to_be_bytes()); // one 8-byte attr + header
+        buf.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+        buf.extend_from_slice(&txid);
+        buf.extend_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+        buf.extend_from_slice(&8u16.to_be_bytes());
+        buf.extend_from_slice(&[0x00, 0x01]);
+        buf.extend_from_slice(&x_port.to_be_bytes());
+        for i in 0..4 {
+            buf.push(ip[i] ^ cookie[i]);
+        }
+        buf
+    }
+
+    /// #7: a forged response from a different source address —
+    /// even with the right transaction id — is dropped, and the
+    /// query still returns the real server's answer.
+    #[tokio::test]
+    async fn forged_source_response_is_ignored() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let forger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let fake_server = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (n, from) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, 20, "binding request is 20 bytes");
+            let mut txid = [0u8; 12];
+            txid.copy_from_slice(&buf[8..20]);
+            // Forged answer first, from the wrong source.
+            let forged = binding_success_response(
+                txid,
+                "203.0.113.99:9999".parse().unwrap(),
+            );
+            forger.send_to(&forged, from).await.unwrap();
+            // Then the real answer from the queried server.
+            let real = binding_success_response(
+                txid,
+                "198.51.100.7:12345".parse().unwrap(),
+            );
+            server.send_to(&real, from).await.unwrap();
+        });
+
+        let addr = query_public_addr_with_socket(
+            &client,
+            server_addr,
+            StunQueryOptions {
+                servers: Vec::new(),
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(addr, "198.51.100.7:12345".parse::<SocketAddr>().unwrap());
+        fake_server.await.unwrap();
     }
 }

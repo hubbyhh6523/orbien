@@ -48,6 +48,19 @@ pub const TYPE_PUSH_TUNNEL: u8 = b'U';
 /// capability) from a new client with the opt-in off.
 pub const CAPABILITY_PUSH_TUNNEL_V1: &str = "push-tunnel-v1";
 
+/// Capability a client advertises in `Login` when it speaks the
+/// hardened P2P broker protocol (#7): it understands the
+/// `tunnel_name`/`responder` fields on `P2pInfo`/`P2pReady` and
+/// refuses to act as a P2P responder for any tunnel not explicitly
+/// marked as a P2P service in its config. The broker only pairs
+/// sessions that both advertised it, so an old client — which
+/// would punch-connect into any of its tunnels' backends on
+/// request — is never paired. The server advertises the same
+/// string in `LoginResp`; a client ignores P2P messages from a
+/// server that did not advertise it (an old server brokers without
+/// any of these checks).
+pub const CAPABILITY_P2P_V1: &str = "p2p-v1";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Login {
     #[serde(default)]
@@ -420,7 +433,7 @@ pub struct P2pReq {
 
 /// Server → Client: peer information needed to begin hole-punching.
 /// Sent to *both* the initiator and the responder.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct P2pInfo {
     /// Shared broker token — same value echoed to both sides.
     pub token: String,
@@ -431,6 +444,18 @@ pub struct P2pInfo {
     /// Non-empty when the broker cannot fulfil the request.
     #[serde(default)]
     pub error: String,
+    /// Name of the tunnel the initiator wants to reach (#7). Set
+    /// only on the copy sent to the responder, which must check it
+    /// against its own config (per-tunnel P2P service opt-in)
+    /// before reporting candidates; empty on the initiator's copy
+    /// and from an old server.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tunnel_name: String,
+    /// True only on the copy sent to the responder (#7) — the side
+    /// whose local backend the direct tunnel would attach to, and
+    /// therefore the side that must authorize it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub responder: bool,
 }
 
 /// Client → Server: "here are my candidate addresses for hole-punching".
@@ -444,7 +469,7 @@ pub struct P2pAddr {
 }
 
 /// Server → both Clients: all addresses are exchanged, begin hole-punching.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct P2pReady {
     pub token: String,
     /// Candidates reported by the *initiator* side.
@@ -464,6 +489,13 @@ pub struct P2pReady {
     /// populate this field — clients fall back to relay mode when empty.
     #[serde(default)]
     pub tunnel_name: String,
+    /// True only on the copy sent to the responder (#7). The
+    /// responder re-checks its per-tunnel P2P service opt-in for
+    /// `tunnel_name` before punching; the initiator's copy has it
+    /// false. False from an old server — but a client only acts
+    /// on P2P messages from a server that advertised `p2p-v1`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub responder: bool,
 }
 
 mod b64_bytes {
@@ -570,9 +602,11 @@ mod compat_tests {
             initiator_observed_addr: String::new(),
             responder_observed_addr: String::new(),
             tunnel_name: "my-tunnel".into(),
+            responder: true,
         };
         let json = serde_json::to_string(&ready).unwrap();
         let back: P2pReady = serde_json::from_str(&json).unwrap();
         assert_eq!(back.tunnel_name, "my-tunnel");
+        assert!(back.responder);
     }
 }
