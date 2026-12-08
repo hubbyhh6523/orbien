@@ -77,13 +77,19 @@ fn kcp_config() -> kcp_tokio::KcpConfig {
     // "direct" slower than relay on any real network. Raising
     // the window + fast nodelay alone did not move it; the
     // proven settings are the ones core's KCP transport already
-    // uses (stream mode, congestion control off, 2048-segment
-    // windows, 4 MiB socket buffers), so reuse them and only
-    // keep the smaller MTU (NAT/PPPoE headroom) and a keep-alive
-    // inside the channel silence limit. Memory stays bounded by
-    // the window; responder channels are capped at 8 per client.
+    // uses (stream mode, congestion control off), so reuse them
+    // and only keep the smaller MTU (NAT/PPPoE headroom), a
+    // keep-alive inside the channel silence limit, and a much
+    // smaller window than core's 2048 segments: with 2048 the
+    // benchmark moved 12.6 MB in 0.37s then stalled ~64s on the
+    // tail (burst overrun -> loss recovery at max RTO). A
+    // 256-segment window (~300 KiB) still saturates a LAN RTT
+    // and keeps bursts inside socket buffers. Memory stays
+    // bounded by the window; responder channels cap at 8/client.
     let mut config = orbien_core::transport::default_kcp_config();
     config.mtu = KCP_MTU;
+    config.snd_wnd = 256;
+    config.rcv_wnd = 256;
     config.keep_alive = Some(Duration::from_secs(5));
     config
 }
