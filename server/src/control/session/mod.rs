@@ -39,13 +39,19 @@ type CtrlWrite = WriteHalf<DynStream>;
 /// (and the heartbeat watchdog then killed a healthy session). The
 /// serial queue keeps the ordering clients rely on — `NewTunnelResp`s
 /// go out in request order, and a `CloseTunnel` sent after a
-/// `NewTunnel` of the same name applies after it — while Ping, health
-/// reports and P2P messages are handled as they arrive. A Pong may
+/// `NewTunnel` of the same name applies after it — while Ping and
+/// P2P messages are handled as they arrive. A Pong may
 /// overtake a pending `NewTunnelResp`; clients match responses by
 /// tunnel name and treat Ping independently, so that is harmless.
+/// Health reports go through the queue too: a client reports its
+/// first probe result right after sending `NewTunnel`, and a report
+/// applied before that registration lands is dropped as an unknown
+/// tunnel — with no resend until the state changes again, the
+/// tunnel would stay `unknown` (and ungated) indefinitely.
 enum TunnelOp {
     New(Box<NewTunnel>),
     Close(CloseTunnel),
+    Health(HealthReport),
 }
 
 /// Pending tunnel operations per session. Twice the per-session tunnel
@@ -736,7 +742,7 @@ impl Control {
 
         // Tunnel register/close worker (#10 slice 1, see TunnelOp):
         // one task per session applying operations serially, so the
-        // read loop below stays free for Ping/health/P2P while a
+        // read loop below stays free for Ping/P2P while a
         // registration is slow. A failed response write means the
         // control stream is broken; that ended the session when
         // registration ran in the read loop, and still does.
@@ -747,6 +753,10 @@ impl Control {
                     let result = match op {
                         TunnelOp::New(np) => this.handle_new_tunnel(*np).await,
                         TunnelOp::Close(cp) => this.handle_close_tunnel(cp).await,
+                        TunnelOp::Health(report) => {
+                            this.handle_health_report(report).await;
+                            Ok(())
+                        }
                     };
                     if let Err(e) = result {
                         tracing::warn!(
@@ -813,8 +823,14 @@ impl Control {
                 // #4: a health report is a state update, not an error:
                 // a bad one is logged and dropped inside the handler,
                 // the session is not kicked and the counter below is
-                // not touched.
-                Message::HealthReport(r) => self.handle_health_report(r).await,
+                // not touched. Queued with register/close so a report
+                // sent right after `NewTunnel` cannot overtake the
+                // registration it refers to (see TunnelOp).
+                Message::HealthReport(r) => self
+                    .tunnel_ops_tx
+                    .send(TunnelOp::Health(r))
+                    .await
+                    .map_err(|_| anyhow!("tunnel operation queue closed"))?,
 
                 p2p_msg @ Message::P2pReq(_) | p2p_msg @ Message::P2pAddr(_) => {
                     if let Some(ref handler) = self.p2p_handler {
@@ -1115,6 +1131,62 @@ mod tests {
         let summaries = control.tunnel_summaries().await;
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].remote_addr, format!(":{p2}"));
+
+        control.shutdown().await;
+        let _ = run.await;
+    }
+
+    /// A health report sent right after `NewTunnel` must apply
+    /// after that registration, not overtake it in the read loop:
+    /// applied first it is dropped as an unknown tunnel and, since
+    /// the client only reports on state changes, the tunnel stays
+    /// `unknown` indefinitely. Registration is held behind the
+    /// access-policy lock so the overtake is deterministic.
+    #[tokio::test]
+    async fn health_report_applies_after_its_registration() {
+        use orbien_core::msg::{HealthReport, HealthState};
+
+        let (mut control, mut peer) = test_control("sess-health-order");
+        Arc::get_mut(&mut control)
+            .expect("fresh control is uniquely owned")
+            .set_capabilities(vec![
+                crate::tunnel::health::CAPABILITY_HEALTH_REPORT_V1.to_string(),
+            ]);
+        let run = tokio::spawn(Arc::clone(&control).run());
+        let port = free_port().await;
+
+        let policy_guard = control.access.write().await;
+        msg::write_msg(&mut peer, &Message::NewTunnel(tcp_tunnel("web", port)))
+            .await
+            .unwrap();
+        msg::write_msg(
+            &mut peer,
+            &Message::HealthReport(HealthReport {
+                tunnel_name: "web".into(),
+                state: HealthState::Healthy,
+            }),
+        )
+        .await
+        .unwrap();
+        drop(policy_guard);
+
+        match read_non_pool(&mut peer).await {
+            Message::NewTunnelResp(resp) => {
+                assert!(resp.error.is_empty(), "registration failed: {}", resp.error);
+            }
+            other => panic!("expected NewTunnelResp, got {other:?}"),
+        }
+        // The queued report applies right after the registration;
+        // poll briefly for the worker to reach it.
+        let mut state = control.health_state("web").await;
+        for _ in 0..50 {
+            if state == HealthState::Healthy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            state = control.health_state("web").await;
+        }
+        assert_eq!(state, HealthState::Healthy);
 
         control.shutdown().await;
         let _ = run.await;

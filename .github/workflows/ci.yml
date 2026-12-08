@@ -177,8 +177,10 @@ jobs:
           BIN_DIR: ${{ github.workspace }}/target/release
           RUN_DIR: ${{ github.workspace }}/.e2e
           LOG_DIR: ${{ github.workspace }}/.e2e/logs
-          DASHBOARD_USER: admin
-          DASHBOARD_PASSWORD: admin
+          # No DASHBOARD_USER/PASSWORD here: scripts that need them
+          # default to their own throwaway credentials, and the
+          # server refuses to start with an example/default dashboard
+          # password (admin/admin) — that env broke 06/15/16.
         run: bash tests/e2e/${{ matrix.script }}
 
       - name: Upload logs on failure
