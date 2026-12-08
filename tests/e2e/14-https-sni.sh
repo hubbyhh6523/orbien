@@ -108,14 +108,25 @@ while (( SECONDS < end )); do
 done
 
 # Each name reaches its own backend (distinct body).
-[[ "$(curl_sni "$SNI_A" "/")" == "body-a" ]]
-[[ "$(curl_sni "$SNI_B" "/")" == "body-b" ]]
+body_a="$(curl_sni "$SNI_A" "/" || true)"
+body_b="$(curl_sni "$SNI_B" "/" || true)"
+[[ "$body_a" == "body-a" ]] || { echo "FAIL: $SNI_A body is '$body_a', expected 'body-a'" >&2; exit 1; }
+[[ "$body_b" == "body-b" ]] || { echo "FAIL: $SNI_B body is '$body_b', expected 'body-b'" >&2; exit 1; }
 
 # Each backend presents its own certificate (the server has none).
-openssl s_client -connect 127.0.0.1:$VHOST_PORT -servername "$SNI_A" </dev/null 2>/dev/null \
-  | openssl x509 -noout -subject | grep -F "CN = $SNI_A"
-openssl s_client -connect 127.0.0.1:$VHOST_PORT -servername "$SNI_B" </dev/null 2>/dev/null \
-  | openssl x509 -noout -subject | grep -F "CN = $SNI_B"
+# -nameopt RFC2253 pins the subject format (CN=<name>) across
+# OpenSSL versions/configs; the default oneline format varies.
+cert_subject() { # <sni>
+  openssl s_client -connect 127.0.0.1:$VHOST_PORT -servername "$1" \
+      -ignore_unexpected_eof </dev/null 2>/dev/null \
+    | openssl x509 -noout -subject -nameopt RFC2253
+}
+subject_a="$(cert_subject "$SNI_A" || true)"
+subject_b="$(cert_subject "$SNI_B" || true)"
+grep -qF "CN=$SNI_A" <<<"$subject_a" \
+  || { echo "FAIL: $SNI_A cert subject is '$subject_a'" >&2; exit 1; }
+grep -qF "CN=$SNI_B" <<<"$subject_b" \
+  || { echo "FAIL: $SNI_B cert subject is '$subject_b'" >&2; exit 1; }
 
 # Large payload passes through unchanged (checksum).
 expected_md5=$(python3 -c "import hashlib; print(hashlib.md5(bytes(range(256)) * 4096).hexdigest())")

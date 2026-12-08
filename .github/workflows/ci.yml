@@ -23,139 +23,27 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  # ── L0: static checks & unit tests (3-platform matrix) ────────────────────
+  # ── L0: static checks & unit tests ───────────────────────────────────────
+  # Blocking legs: Build (and therefore E2E) needs these.
   test:
     name: Test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-14]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
+        os: [ubuntu-latest, windows-latest]
+    uses: ./.github/workflows/test-job.yml
+    with:
+      os: ${{ matrix.os }}
 
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: server-ui/package-lock.json
-
-      - name: Install web dependencies
-        working-directory: server-ui
-        run: npm ci
-
-      - name: Typecheck web UI
-        working-directory: server-ui
-        run: npm run typecheck
-
-      - name: Build web assets
-        working-directory: server-ui
-        run: npm run build
-
-      - name: Unit tests (vitest)
-        working-directory: server-ui
-        run: npm test
-
-      # Pinned to commit SHA to prevent supply-chain attacks via mutable ref
-      - uses: dtolnay/rust-toolchain@21dc36fb71dd22e3317045c0c31a3f4249868b17
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
-        with:
-          key: ci-${{ matrix.os }}-v2
-
-      - name: Install Linux system deps (Slint/desktop)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            libfontconfig1-dev \
-            libxkbcommon-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxcb1-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libgl1-mesa-dev openssl
-
-      - name: Install OpenSSL (Windows)
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
-          vcpkg install openssl:x64-windows-static-md
-          Add-Content $env:GITHUB_ENV "OPENSSL_DIR=$vcpkgRoot/installed/x64-windows-static-md"
-          Add-Content $env:GITHUB_ENV "OPENSSL_STATIC=1"
-          Add-Content $env:GITHUB_ENV "OPENSSL_NO_VENDOR=1"
-
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        if: runner.os == 'Linux'
-        with:
-          python-version: "3.12"
-
-      - name: Strict configuration checks (offline)
-        if: runner.os == 'Linux'
-        run: |
-          cargo build -p orbien-server -p orbien-client --bins --locked
-          python3 scripts/check-configs.py --bin-dir target/debug
-
-      - name: OpenAPI spec matches dashboard routes (#3)
-        if: runner.os == 'Linux'
-        run: |
-          python3 -m pip install -q pyyaml jsonschema
-          python3 scripts/check-openapi.py
-
-      # #5: /metrics must parse as valid Prometheus exposition text.
-      # promtool 3.x reads metrics from stdin. The step deliberately
-      # uses a live server (not a fixture) so a broken route or a
-      # bad sample is caught here, not by a user scraping the endpoint.
-      # Note: promtool does NOT reject interleaved samples of one
-      # family — the grouping is enforced by a Rust unit test
-      # (metrics_exports_cumulative_totals_grouped_by_family).
-      - name: Prometheus metrics parse (#5)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          PROM_VERSION=3.7.2
-          PROM_SHA256=6558bcc43c1d3df5ce24f0fe82e605ce8fd9da0d9e779fdfbaf5e97972215571
-          curl -fsSL -o /tmp/prometheus.tar.gz \
-            "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/prometheus-${PROM_VERSION}.linux-amd64.tar.gz"
-          echo "${PROM_SHA256}  /tmp/prometheus.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/prometheus.tar.gz -C /tmp \
-            "prometheus-${PROM_VERSION}.linux-amd64/promtool"
-          cat > /tmp/prom-metrics.toml <<'EOF'
-          listen = "127.0.0.1:49999"
-
-          # Throwaway test token (loopback-only server, lives for seconds).
-          [auth]
-          type = "token"
-          token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-
-          [dashboard]
-          addr = "127.0.0.1"
-          port = 49998
-          disableAuth = true
-          EOF
-          ./target/debug/orbien-server -c /tmp/prom-metrics.toml > /tmp/prom-server.log 2>&1 &
-          SERVER_PID=$!
-          trap 'kill $SERVER_PID || true' EXIT
-          for i in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:49998/metrics >/dev/null 2>&1 && break
-            sleep 1
-          done
-          curl -fsS http://127.0.0.1:49998/metrics \
-            | /tmp/prometheus-${PROM_VERSION}.linux-amd64/promtool check metrics
-
-      - name: cargo test
-        run: cargo test --workspace --locked
-
-      - name: cargo clippy
-        run: cargo clippy --workspace --locked -- -D warnings
+  # macOS runs the same steps but gates nothing: macos-14 runners are
+  # routinely cancelled within seconds, and when macOS was a leg of the
+  # matrix above, that cancellation skipped Build + the entire E2E suite
+  # on every run. continue-on-error is set inside test-job.yml.
+  test-macos:
+    name: Test (macos-14)
+    uses: ./.github/workflows/test-job.yml
+    with:
+      os: macos-14
 
   # ── L1: build release binaries (Linux, reused by E2E jobs) ────────────────
   build:
@@ -289,8 +177,10 @@ jobs:
           BIN_DIR: ${{ github.workspace }}/target/release
           RUN_DIR: ${{ github.workspace }}/.e2e
           LOG_DIR: ${{ github.workspace }}/.e2e/logs
-          DASHBOARD_USER: admin
-          DASHBOARD_PASSWORD: admin
+          # No DASHBOARD_USER/PASSWORD here: scripts that need them
+          # default to their own throwaway credentials, and the
+          # server refuses to start with an example/default dashboard
+          # password (admin/admin) — that env broke 06/15/16.
         run: bash tests/e2e/${{ matrix.script }}
 
       - name: Upload logs on failure

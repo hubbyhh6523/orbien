@@ -173,8 +173,14 @@ python3 "$script_dir/tcp_check.py" 127.0.0.1 $TCP_REMOTE
 curl -fsS -b "$COOKIE_JAR" -X POST \
   "http://127.0.0.1:$DASHBOARD_PORT/api/v1/clients/$session_b/kick" >/dev/null
 poll_until 30 '[[ $(reconnects_first_reason "$session_b") == kicked ]]'
-# The copy's process must have exited on its own after the kick.
-wait "$copy_pid" 2>/dev/null || true
+# The copy's process must exit on its own after the kick. It is not
+# a child of this script (start_bg runs in a command-substitution
+# subshell), so `wait` cannot reap it — poll for exit instead of
+# checking once, which raced the client's shutdown.
+end=$((SECONDS + 10))
+while (( SECONDS < end )) && kill -0 "$copy_pid" 2>/dev/null; do
+  sleep 0.25
+done
 if kill -0 "$copy_pid" 2>/dev/null; then
   echo "FAIL: kicked client is still running" >&2
   exit 1
