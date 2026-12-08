@@ -250,6 +250,33 @@ pub struct TunnelConfig {
     /// on it. Absent = no probing, the tunnel's health stays `unknown`.
     #[serde(default, rename = "healthCheck", alias = "health_check")]
     pub health_check: Option<HealthCheckConfig>,
+
+    /// Per-tunnel P2P settings (#7). Absent (the default) means this
+    /// tunnel can never be reached over a direct P2P tunnel: the
+    /// client refuses to act as P2P responder for it before any
+    /// candidate is reported or any punch is attempted. Marking a
+    /// tunnel as a P2P service is the opt-in that lets another
+    /// authenticated client ask the broker to pair with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p2p: Option<TunnelP2pConfig>,
+}
+
+/// Per-tunnel P2P settings (#7), written as
+/// `p2p = { service = true }` inside a `[[tunnels]]` entry.
+/// Later slices extend this table (the pairing secret key lands
+/// here); unknown fields are rejected so a typo cannot silently
+/// leave a tunnel unmarked — or marked.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelP2pConfig {
+    /// Offer this tunnel's local `service` over direct P2P
+    /// tunnels (#7). Default false. Until the pairing secret and
+    /// direct-path encryption land (later #7 slices), a marked
+    /// tunnel accepts direct connections from any authenticated
+    /// client that knows this client's session id and the tunnel
+    /// name, unencrypted — only mark tunnels on trusted networks.
+    #[serde(default)]
+    pub service: bool,
 }
 
 /// Backend health-check probe settings (#4). Only TCP connects are
@@ -515,6 +542,13 @@ impl TunnelConfig {
 
     pub fn requires_local_service(&self) -> bool {
         !self.has_plugin()
+    }
+
+    /// Whether this tunnel is explicitly offered as a P2P service
+    /// (#7). Default-deny: absent table or `service = false` both
+    /// refuse.
+    pub fn p2p_service(&self) -> bool {
+        self.p2p.as_ref().map(|p| p.service).unwrap_or(false)
     }
 }
 
@@ -881,6 +915,17 @@ impl ClientConfig {
                     ));
                 }
                 Self::validate_health_check(t.name.as_str(), hc)?;
+            }
+            // #7: a P2P direct tunnel attaches straight to the local
+            // `service`, bypassing any plugin — marking a plugin
+            // tunnel as a P2P service would silently expose the
+            // backend the plugin was supposed to front. Reject at
+            // load, like healthCheck on plugin tunnels.
+            if t.p2p_service() && t.has_plugin() {
+                return Err(anyhow!(
+                    "tunnel `{}` p2p.service is not supported for plugin tunnels",
+                    t.name
+                ));
             }
             match proto.as_str() {
                 // #6 slice 2: a tcpmux tunnel is a TCP tunnel whose
@@ -1285,6 +1330,76 @@ remotePort = 80
         });
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("duplicate tunnel name"), "{err}");
+    }
+
+    // ── #7: per-tunnel P2P service marking ──────────────────────────────
+
+    #[test]
+    fn p2p_service_defaults_to_refused() {
+        let mut cfg = sample();
+        cfg.tunnels.push(TunnelConfig {
+            name: "web".into(),
+            protocol: "tcp".into(),
+            service: "127.0.0.1:8080".into(),
+            remote_port: 9001,
+            ..Default::default()
+        });
+        assert!(!cfg.tunnels[0].p2p_service(), "absent table refuses");
+        cfg.tunnels[0].p2p = Some(TunnelP2pConfig { service: false });
+        assert!(!cfg.tunnels[0].p2p_service(), "service=false refuses");
+        cfg.tunnels[0].p2p = Some(TunnelP2pConfig { service: true });
+        assert!(cfg.tunnels[0].p2p_service());
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn p2p_service_load_parses_and_roundtrips() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("orbien_test_p2p_service.toml");
+        std::fs::write(
+            &path,
+            r#"
+server = "127.0.0.1:9527"
+[[tunnels]]
+name = "web"
+protocol = "tcp"
+service = "127.0.0.1:8080"
+remotePort = 9001
+p2p = { service = true }
+[[tunnels]]
+name = "plain"
+protocol = "tcp"
+service = "127.0.0.1:8081"
+remotePort = 9002
+"#,
+        )
+        .unwrap();
+        let cfg = ClientConfig::load(&path).unwrap();
+        assert!(cfg.tunnels[0].p2p_service());
+        assert!(!cfg.tunnels[1].p2p_service());
+        // Serializing back keeps the marking and omits the table
+        // for unmarked tunnels.
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(text.contains("service = true"), "{text}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn p2p_service_rejected_on_plugin_tunnel() {
+        let mut cfg = sample();
+        cfg.tunnels.push(TunnelConfig {
+            name: "proxy".into(),
+            protocol: "tcp".into(),
+            remote_port: 9001,
+            plugin: Some(PluginConfig {
+                plugin_type: "socks5".into(),
+                ..Default::default()
+            }),
+            p2p: Some(TunnelP2pConfig { service: true }),
+            ..Default::default()
+        });
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("p2p.service"), "{err}");
     }
 
     // ── #4: healthCheck validation ──────────────────────────────────────

@@ -231,6 +231,18 @@ impl TunnelManager {
             .map(|e| e.cfg.service.trim().to_string())
     }
 
+    /// Whether the live entry `name` is a config tunnel explicitly
+    /// marked as a P2P service (#7). Pushed tunnels never are:
+    /// a push carries no P2P marking, and the direct attach would
+    /// bypass the push allow-list. This is the responder-side
+    /// authorization check — default-deny.
+    pub fn p2p_service_of(&self, name: &str) -> bool {
+        self.get(name)
+            .filter(|e| e.origin == TunnelOrigin::Config)
+            .map(|e| e.cfg.p2p_service())
+            .unwrap_or(false)
+    }
+
     pub async fn handle_data_conn(&self, start: &StartDataConn, data: DynStream) -> Result<()> {
         let entry = self
             .get(&start.tunnel_name)

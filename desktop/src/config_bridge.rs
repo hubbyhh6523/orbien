@@ -425,6 +425,14 @@ fn merge_tunnels(old: &[TunnelConfig], form: Vec<TunnelConfig>) -> Vec<TunnelCon
             {
                 t.health_check = prev.health_check.clone();
             }
+            // #7: the P2P service marking has no form field yet;
+            // carry it over so a desktop save cannot silently
+            // un-mark (or, via a stale form value, mark) a tunnel.
+            // A plugin tunnel cannot be marked (config validation
+            // rejects it), so only carry when still plugin-free.
+            if !t.has_plugin() {
+                t.p2p = prev.p2p.clone();
+            }
             if let (Some(new_pl), Some(old_pl)) = (&mut t.plugin, &prev.plugin) {
                 if new_pl.plugin_type.eq_ignore_ascii_case(&old_pl.plugin_type) {
                     new_pl.request_headers = old_pl.request_headers.clone();
@@ -656,9 +664,10 @@ pub fn tunnel_from_parts(
         plugin,
         // No form fields for these; merge_tunnels carries the saved
         // values over on save (#16). New tunnels start unlimited and
-        // unprobed (`unknown` health, #4).
+        // unprobed (`unknown` health, #4), and unmarked for P2P (#7).
         max_connections: 0,
         health_check: None,
+        p2p: None,
     })
 }
 
@@ -829,6 +838,20 @@ mod tests {
         let merged = save_round_trip(&old);
         assert_eq!(merged[0].max_connections, 42);
         assert_eq!(merged[0].health_check, old[0].health_check);
+    }
+
+    #[test]
+    fn save_preserves_p2p_service_marking() {
+        let old = vec![TunnelConfig {
+            name: "web".into(),
+            protocol: "tcp".into(),
+            service: "127.0.0.1:8080".into(),
+            remote_port: 9000,
+            p2p: Some(orbien_core::config::TunnelP2pConfig { service: true }),
+            ..Default::default()
+        }];
+        let merged = save_round_trip(&old);
+        assert!(merged[0].p2p_service(), "marking survives a desktop save");
     }
 
     #[test]

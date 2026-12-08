@@ -9,7 +9,8 @@ pub use check::{
 
 pub use client::{
     allow_list_allows, AllowTarget, ClientConfig, ClientTlsConfig, HealthCheckConfig,
-    PluginConfig, PluginRequestHeaders, TransportConfig, TunnelConfig, TunnelTransportConfig,
+    PluginConfig, PluginRequestHeaders, TransportConfig, TunnelConfig, TunnelP2pConfig,
+    TunnelTransportConfig,
 };
 pub use env::{contains_env_placeholders, expand_env_placeholders};
 pub use server::{

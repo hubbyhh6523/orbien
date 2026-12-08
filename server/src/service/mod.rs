@@ -646,10 +646,22 @@ impl Service {
         initiator_ctrl: Arc<Control>,
         initiator_peer: std::net::SocketAddr,
     ) -> anyhow::Result<()> {
+        // #7: operator kill switch (startup config; reload does
+        // not re-apply it, like the gateway limits).
+        if !self.cfg.allow_p2p {
+            return Err(anyhow!("P2pReq: p2p is disabled on this server"));
+        }
+        // Generic error: the requested session id is
+        // attacker-chosen and must not be echoed into logs, and
+        // "malformed" vs "not connected" must not be
+        // distinguishable (#7).
+        if !crate::control::validate::valid_session_id(&req.peer_session_id) {
+            return Err(anyhow!("P2pReq: peer session not found"));
+        }
         let responder = self
             .control_by_session(&req.peer_session_id)
             .await
-            .ok_or_else(|| anyhow!("P2pReq: peer session not found: {}", req.peer_session_id))?;
+            .ok_or_else(|| anyhow!("P2pReq: peer session not found"))?;
         self.p2p
             .handle_req(req, initiator_ctrl, initiator_peer, responder)
             .await

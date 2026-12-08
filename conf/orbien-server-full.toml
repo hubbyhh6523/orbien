@@ -10,6 +10,12 @@ rootDomain = "example.com"
 proxyAddr = "0.0.0.0"
 udpPacketSize = 1500
 
+# P2P broker master switch (#7). Default true: the broker only
+# pairs clients that both advertised p2p-v1, and a client only
+# acts as responder for tunnels it marked `p2p = { service = true }`.
+# Set false to refuse every P2P pairing. Read at startup.
+#allowP2p = false
+
 # Deny inbound connections from these source CIDRs (blocklist).
 # Applies to tcp/udp tunnels, the control port and the http/https gateways.
 # denySrcCidrs = ["10.0.0.0/8", "192.168.0.0/16"]

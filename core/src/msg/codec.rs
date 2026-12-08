@@ -330,6 +330,8 @@ mod tests {
             token: "tok-123".into(),
             peer_addr: "1.2.3.4:54321".into(),
             error: "".into(),
+            tunnel_name: "tun-1".into(),
+            responder: true,
         }))
         .await;
 
@@ -346,6 +348,7 @@ mod tests {
             initiator_observed_addr: "1.2.3.4:54321".into(),
             responder_observed_addr: "5.6.7.8:60000".into(),
             tunnel_name: "tun-1".into(),
+            responder: true,
         }))
         .await;
     }
