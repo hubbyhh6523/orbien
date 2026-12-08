@@ -211,7 +211,7 @@ async fn handle_ingress(
 pub(crate) async fn handle_prepared_ingress<S>(
     control: Arc<Control>,
     tunnel_name: &str,
-    stream: S,
+    mut stream: S,
     peer: std::net::SocketAddr,
     source: std::net::SocketAddr,
     local: Option<std::net::SocketAddr>,
@@ -223,8 +223,12 @@ where
 {
     // #4: an unhealthy backend is refused before a data connection is
     // opened. Closing the accepted stream is the only signal TCP can
-    // give: the drop sends FIN (not RST — the client sees a clean
-    // close, not a reset). Only a *reported* unhealthy blocks;
+    // give: the visitor should see a clean FIN, not a reset. A bare
+    // drop does not guarantee that — if the visitor already sent
+    // bytes (the common case: it connected to make a request), the
+    // kernel answers the close of a socket with unread data with
+    // RST. So shut down the write side and briefly drain whatever
+    // arrived before dropping. Only a *reported* unhealthy blocks;
     // `unknown` passes through unchanged.
     if control.health_state(tunnel_name).await.is_unhealthy() {
         tracing::debug!(
@@ -232,6 +236,21 @@ where
             peer = %peer,
             "tcp tunnel unhealthy, closing ingress"
         );
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = stream.shutdown().await;
+        let mut buf = [0u8; 4096];
+        let drain = async {
+            // Bounded: a visitor flooding the gate gets cut off
+            // after 64 KiB regardless of the timeout below.
+            let mut drained = 0usize;
+            while drained < 64 * 1024 {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => drained += n,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), drain).await;
         return Ok(());
     }
     let data = control.get_data_conn(tunnel_name).await?;
