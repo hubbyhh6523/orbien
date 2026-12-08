@@ -15,7 +15,7 @@ tcpMux=false, plain) and asserts:
      no second pairing).
   3. Self-pairing, a malformed token, and an unknown peer session
      are rejected the same way.
-  4. A peer that never advertised `p2p-v1` (old client) is never
+  4. A peer that never advertised `p2p-v2` (old client) is never
      paired and receives nothing.
   5. Pairing with a stock client whose tunnel IS marked
      `p2p.service = true` completes the broker handshake
@@ -162,9 +162,9 @@ def check(label, cond):
 
 
 attacker, attacker_sid, server_caps = login(
-    "p2p-attacker", ["challenge-auth-v1", "p2p-v1"]
+    "p2p-attacker", ["challenge-auth-v1", "p2p-v2"]
 )
-check("server advertises p2p-v1", "p2p-v1" in server_caps)
+check("server advertises p2p-v2", "p2p-v2" in server_caps)
 
 # 1. Unmarked tunnel on a stock client: handshake never completes.
 p2p_req(attacker, VICTIM_SID, "atk-1", "cfg")
@@ -193,8 +193,10 @@ check("malformed token rejected", rejected(attacker))
 p2p_req(attacker, "0123456789abcdef", "atk-unknown", "cfg")
 check("unknown peer rejected", rejected(attacker))
 
-# 4. Old client (no p2p-v1) is never paired and receives nothing.
-old, old_sid, _ = login("p2p-old", ["challenge-auth-v1"])
+# 4. Old client (no p2p-v2) is never paired and receives nothing.
+# A slice-2 plaintext client advertises only p2p-v1: same refusal,
+# no downgrade path.
+old, old_sid, _ = login("p2p-old", ["challenge-auth-v1", "p2p-v1"])
 p2p_req(attacker, old_sid, "atk-old", "cfg")
 check("old client never paired", rejected(attacker))
 check(

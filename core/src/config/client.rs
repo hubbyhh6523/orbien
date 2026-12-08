@@ -85,11 +85,14 @@ pub const DEFAULT_STUN_SERVERS: &[&str] = &["stun.cloudflare.com:3478", "stun.l.
 
 /// The `[p2p]` section (#7).
 ///
-/// WARNING: until the pairing secret + encryption slice lands,
-/// the direct channel is **unencrypted** and a marked tunnel
-/// accepts direct connections from any authenticated client that
-/// knows the session id and tunnel name. Only use P2P on trusted
-/// networks for now.
+/// The direct channel is encrypted and authenticated with a
+/// per-tunnel shared secret (`secretKey`, Noise NNpsk0): a
+/// marked tunnel only pairs with a visitor presenting the same
+/// key, and the server cannot read or modify direct traffic.
+/// The server still sees pairing metadata (session ids, tunnel
+/// name, candidates), both peers learn each other's public IP,
+/// and direct traffic bypasses server traffic accounting and
+/// operator limits.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct P2pConfig {
@@ -223,11 +226,30 @@ pub struct P2pVisitorConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub allow_relay: Option<bool>,
+
+    /// Pairing secret for the direct channel (#7): base64 of 32
+    /// random bytes (`openssl rand -base64 32`), identical to
+    /// the service tunnel's `p2p.secretKey`. Required whenever
+    /// the direct path is enabled; the handshake proves
+    /// possession of the key and encrypts the channel, so a
+    /// visitor without it cannot reach the backend at all.
+    #[serde(
+        default,
+        rename = "secretKey",
+        alias = "secret_key",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub secret_key: String,
 }
 
 impl P2pVisitorConfig {
     pub fn relay_allowed(&self, global: bool) -> bool {
         self.allow_relay.unwrap_or(global)
+    }
+
+    /// Parsed pairing secret, if configured and valid.
+    pub fn secret_key_bytes(&self) -> Option<[u8; 32]> {
+        crate::p2p::crypto::parse_secret_key(&self.secret_key).ok()
     }
 }
 
@@ -430,21 +452,34 @@ pub struct TunnelConfig {
 }
 
 /// Per-tunnel P2P settings (#7), written as
-/// `p2p = { service = true }` inside a `[[tunnels]]` entry.
-/// Later slices extend this table (the pairing secret key lands
-/// here); unknown fields are rejected so a typo cannot silently
-/// leave a tunnel unmarked — or marked.
+/// `p2p = { service = true, secretKey = "..." }` inside a
+/// `[[tunnels]]` entry. Unknown fields are rejected so a typo
+/// cannot silently leave a tunnel unmarked — or marked.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TunnelP2pConfig {
     /// Offer this tunnel's local `service` over direct P2P
-    /// tunnels (#7). Default false. Until the pairing secret and
-    /// direct-path encryption land (later #7 slices), a marked
-    /// tunnel accepts direct connections from any authenticated
-    /// client that knows this client's session id and the tunnel
-    /// name, unencrypted — only mark tunnels on trusted networks.
+    /// tunnels (#7). Default false. Requires `secretKey`:
+    /// marking a tunnel without one is a config error, so there
+    /// is no window where a marked tunnel accepts
+    /// unauthenticated direct connections.
     #[serde(default)]
     pub service: bool,
+
+    /// Pairing secret for the direct channel (#7): base64 of 32
+    /// random bytes (`openssl rand -base64 32`). The visitor
+    /// must present the identical key; the Noise NNpsk0
+    /// handshake authenticates both sides and encrypts the
+    /// channel. Anyone holding this key can reach the tunnel's
+    /// local backend directly — treat it like a password and
+    /// use a distinct key per tunnel.
+    #[serde(
+        default,
+        rename = "secretKey",
+        alias = "secret_key",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub secret_key: String,
 }
 
 /// Backend health-check probe settings (#4). Only TCP connects are
@@ -737,6 +772,17 @@ impl TunnelConfig {
     /// refuse.
     pub fn p2p_service(&self) -> bool {
         self.p2p.as_ref().map(|p| p.service).unwrap_or(false)
+    }
+
+    /// Parsed pairing secret for a marked tunnel (#7). `None`
+    /// when unmarked or the key is missing/invalid — validation
+    /// rejects the latter at load, so a marked tunnel reaching
+    /// the pairing path always has a key.
+    pub fn p2p_secret_key(&self) -> Option<[u8; 32]> {
+        self.p2p
+            .as_ref()
+            .filter(|p| p.service)
+            .and_then(|p| crate::p2p::crypto::parse_secret_key(&p.secret_key).ok())
     }
 }
 
@@ -1111,6 +1157,25 @@ impl ClientConfig {
                     t.name
                 ));
             }
+            // #7 slice 3: a marked tunnel must carry the pairing
+            // secret — there is no unauthenticated direct mode.
+            // (Configs marked during the slice-2 window need a
+            // secretKey added; the error says so.)
+            if let Some(p2p) = &t.p2p {
+                if p2p.service {
+                    crate::p2p::crypto::parse_secret_key(&p2p.secret_key).map_err(|e| {
+                        anyhow!(
+                            "tunnel `{}` p2p.secretKey is required when p2p.service is true: {e}",
+                            t.name
+                        )
+                    })?;
+                } else if !p2p.secret_key.trim().is_empty() {
+                    return Err(anyhow!(
+                        "tunnel `{}` p2p.secretKey is set but p2p.service is not true",
+                        t.name
+                    ));
+                }
+            }
             match proto.as_str() {
                 // #6 slice 2: a tcpmux tunnel is a TCP tunnel whose
                 // remote port is shared via the prefix protocol, so it
@@ -1396,6 +1461,14 @@ impl ClientConfig {
                     ));
                 }
             }
+            // #7 slice 3: the direct handshake needs the pairing
+            // secret. A relay-only visitor (enableUdp = false)
+            // never handshakes, so the key is optional there —
+            // but a malformed one is still a config error.
+            if p2p.enable_udp || !v.secret_key.trim().is_empty() {
+                crate::p2p::crypto::parse_secret_key(&v.secret_key)
+                    .map_err(|e| anyhow!("p2p visitor `{}` secretKey is required: {e}", v.name))?;
+            }
             // A visitor that can neither punch nor relay can never
             // carry a connection; fail at load instead of listening
             // and refusing everything.
@@ -1624,9 +1697,15 @@ remotePort = 80
             ..Default::default()
         });
         assert!(!cfg.tunnels[0].p2p_service(), "absent table refuses");
-        cfg.tunnels[0].p2p = Some(TunnelP2pConfig { service: false });
+        cfg.tunnels[0].p2p = Some(TunnelP2pConfig {
+            service: false,
+            ..Default::default()
+        });
         assert!(!cfg.tunnels[0].p2p_service(), "service=false refuses");
-        cfg.tunnels[0].p2p = Some(TunnelP2pConfig { service: true });
+        cfg.tunnels[0].p2p = Some(TunnelP2pConfig {
+            service: true,
+            secret_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        });
         assert!(cfg.tunnels[0].p2p_service());
         cfg.validate().unwrap();
     }
@@ -1644,7 +1723,7 @@ name = "web"
 protocol = "tcp"
 service = "127.0.0.1:8080"
 remotePort = 9001
-p2p = { service = true }
+p2p = { service = true, secretKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" }
 [[tunnels]]
 name = "plain"
 protocol = "tcp"
@@ -1674,11 +1753,68 @@ remotePort = 9002
                 plugin_type: "socks5".into(),
                 ..Default::default()
             }),
-            p2p: Some(TunnelP2pConfig { service: true }),
+            p2p: Some(TunnelP2pConfig {
+                service: true,
+                secret_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            }),
             ..Default::default()
         });
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("p2p.service"), "{err}");
+    }
+
+    #[test]
+    fn p2p_service_requires_valid_secret_key() {
+        let mut cfg = sample();
+        cfg.tunnels.push(TunnelConfig {
+            name: "web".into(),
+            protocol: "tcp".into(),
+            service: "127.0.0.1:8080".into(),
+            remote_port: 9001,
+            // Slice-2 marking without a key: now a load error.
+            p2p: Some(TunnelP2pConfig {
+                service: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("secretKey"), "{err}");
+
+        cfg.tunnels[0].p2p.as_mut().unwrap().secret_key = "hunter2".into();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("secretKey"), "{err}");
+
+        // Key without the marking is also rejected (typo guard).
+        cfg.tunnels[0].p2p = Some(TunnelP2pConfig {
+            service: false,
+            secret_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        });
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("secretKey"), "{err}");
+    }
+
+    #[test]
+    fn p2p_visitor_requires_secret_key_unless_relay_only() {
+        let mut cfg = sample();
+        cfg.p2p.visitors.push(P2pVisitorConfig {
+            name: "v".into(),
+            protocol: "tcp".into(),
+            bind_addr: "127.0.0.1".into(),
+            bind_port: 2222,
+            peer_session_id: "abc".into(),
+            tunnel_name: "ssh".into(),
+            relay_addr: String::new(),
+            allow_relay: None,
+            secret_key: String::new(),
+        });
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("secretKey"), "{err}");
+
+        // Relay-only visitor never handshakes: key optional.
+        cfg.p2p.enable_udp = false;
+        cfg.p2p.visitors[0].relay_addr = "127.0.0.1:9000".into();
+        cfg.validate().unwrap();
     }
 
     // ── #7 slice 2: [p2p] section + visitors ────────────────────────────
@@ -1713,6 +1849,7 @@ peerSessionId = "abc123"
 tunnelName = "ssh"
 relayAddr = "127.0.0.1:9000"
 allowRelay = true
+secretKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 "#,
         )
         .unwrap();
@@ -1743,6 +1880,7 @@ allowRelay = true
                 tunnel_name: "ssh".into(),
                 relay_addr: String::new(),
                 allow_relay: None,
+                secret_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
             }
         }
         for mutate in [

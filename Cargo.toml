@@ -64,6 +64,9 @@ hostname = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tls-parser = "0.12"
 dirs = "6"
+# Noise NNpsk0 for the P2P direct path (#7 slice 3); only the
+# primitives the chosen pattern needs.
+snow = { version = "0.10", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-sha2", "use-getrandom"] }
 
 # Force openssl-sys to vendor+compile OpenSSL from source.
 # This avoids pkg-config cross-compilation failures on musl targets

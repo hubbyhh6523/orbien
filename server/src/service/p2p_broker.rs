@@ -24,12 +24,12 @@
 //! The broker is not the authorization point — it cannot know
 //! whether B wants A's direct connection. That decision is B's:
 //! the responder copy of `P2pInfo`/`P2pReady` carries the tunnel
-//! name and `responder=true`, and a `p2p-v1` client refuses unless
+//! name and `responder=true`, and a `p2p-v2` client refuses unless
 //! that tunnel is marked `p2p = { service = true }` in its config.
 //! What the broker does enforce, so a crafted `P2pReq` cannot be
 //! used to probe or flood other sessions:
 //!
-//! - both sessions must have advertised `p2p-v1` (an old client
+//! - both sessions must have advertised `p2p-v2` (an old client
 //!   has no opt-in check and is never paired);
 //! - no self-pairing, no duplicate broker token;
 //! - field limits: token ≤ 64 chars of `[A-Za-z0-9_-]`, tunnel
@@ -177,7 +177,7 @@ impl P2pBroker {
         // backend. Never pair one, in either role. The error does
         // not say which side lacks the capability.
         if !initiator_ctrl.supports_p2p() || !responder_ctrl.supports_p2p() {
-            return Err(anyhow!("P2pReq: peer does not support p2p-v1"));
+            return Err(anyhow!("P2pReq: peer does not support p2p-v2"));
         }
 
         let token = req.token.clone();
@@ -391,14 +391,14 @@ fn valid_candidates(candidates: &str) -> bool {
 mod tests {
     use super::*;
     use crate::control::test_control;
-    use orbien_core::msg::{self, CAPABILITY_P2P_V1};
+    use orbien_core::msg::{self, CAPABILITY_P2P_V2};
     use tokio::io::DuplexStream;
 
     fn p2p_control(session_id: &str) -> (Arc<Control>, DuplexStream) {
         let (mut control, peer) = test_control(session_id);
         Arc::get_mut(&mut control)
             .expect("fresh control is uniquely owned")
-            .set_capabilities(vec![CAPABILITY_P2P_V1.to_string()]);
+            .set_capabilities(vec![CAPABILITY_P2P_V2.to_string()]);
         (control, peer)
     }
 
@@ -509,7 +509,7 @@ mod tests {
         }
     }
 
-    /// #7: a session that never advertised p2p-v1 (old client, no
+    /// #7: a session that never advertised p2p-v2 (old client, no
     /// opt-in check) is never paired, in either role, and nothing
     /// is sent to it.
     #[tokio::test]
@@ -521,7 +521,7 @@ mod tests {
             .handle_req(req("tok-1", "web"), initiator, peer(), old_responder)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("p2p-v1"), "{err}");
+        assert!(err.to_string().contains("p2p-v2"), "{err}");
         assert_eq!(broker.pending_count().await, 0);
         // Nothing was written to the old client (a timeout, or an
         // immediate EOF from the un-run test control, both mean

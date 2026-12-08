@@ -246,6 +246,16 @@ impl TunnelManager {
             .unwrap_or(false)
     }
 
+    /// Pairing secret of a marked config tunnel (#7 slice 3).
+    /// `None` for unmarked/pushed tunnels — the responder
+    /// refuses pairing without it, so a `--watch` reload that
+    /// drops the key also drops direct access.
+    pub fn p2p_secret_key_of(&self, name: &str) -> Option<[u8; 32]> {
+        self.get(name)
+            .filter(|e| e.origin == TunnelOrigin::Config)
+            .and_then(|e| e.cfg.p2p_secret_key())
+    }
+
     /// Configured protocol of the live entry `name` (#7 responder
     /// checks the visitor protocol against it).
     pub fn protocol_of(&self, name: &str) -> Option<String> {

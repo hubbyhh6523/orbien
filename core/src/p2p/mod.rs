@@ -5,6 +5,7 @@
 //! hole-punch logic that runs after the server has exchanged
 //! addresses via `P2pReady`.
 
+pub mod crypto;
 mod hole_punch;
 pub mod stun;
 

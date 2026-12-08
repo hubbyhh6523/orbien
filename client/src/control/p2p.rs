@@ -16,23 +16,31 @@
 //! Only the initiator opens streams. A `data` frame is a chunk
 //! of a TCP stream or exactly one UDP datagram, depending on the
 //! visitor protocol — datagram boundaries are preserved by the
-//! frame length. The framing carries no plaintext assumptions:
-//! the encryption slice wraps the whole KCP byte stream, mux
-//! frames inside it unchanged.
+//! frame length.
 //!
-//! WARNING: this slice's channel is **unencrypted** and the
-//! responder's only authorization is the per-tunnel
-//! `p2p = { service = true }` marking. The hello is a sanity
-//! check, not authentication.
+//! Before any mux frame, both sides run a Noise NNpsk0
+//! handshake over the KCP stream (#7 slice 3): the shared
+//! per-tunnel `secretKey` authenticates both peers and the
+//! whole mux byte stream then travels as AEAD records
+//! (`u16 BE len | ciphertext`). The hello frame is inside the
+//! encryption — a sanity check on tunnel/protocol, not the
+//! authentication. A wrong key, a tampered message, or a
+//! plaintext slice-2 peer fails the handshake and the channel
+//! is torn down before any application byte crosses; there is
+//! no plaintext fallback.
 
 use anyhow::{anyhow, bail, Result};
 use orbien_core::config::{P2pConfig, P2pVisitorConfig};
+use orbien_core::p2p::crypto::{
+    P2pHandshake, P2pTransport, MAX_RECORD_LEN, MAX_RECORD_PLAINTEXT, RECORD_TAG_LEN,
+};
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -133,6 +141,256 @@ fn parse_hello(payload: &[u8]) -> Result<(String, String)> {
             Ok((proto.to_string(), tunnel.to_string()))
         }
         _ => bail!("P2P hello malformed"),
+    }
+}
+
+// ───────────────────────────────────────────────────────────────────
+// Noise handshake + encrypted record layer (#7 slice 3)
+// ───────────────────────────────────────────────────────────────────
+
+/// Handshake messages are tiny (ephemeral key + tag); anything
+/// larger is not a peer speaking this protocol.
+const MAX_HANDSHAKE_MSG: usize = 1024;
+/// Cap on buffered ciphertext waiting for a blocked socket, so
+/// a stalled peer applies backpressure instead of growing
+/// memory (the frame queue upstream is bounded too).
+const MAX_WRITE_BUFFER: usize = 256 * 1024;
+
+async fn write_handshake_msg<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    msg: &[u8],
+    deadline: Instant,
+) -> Result<()> {
+    let mut framed = Vec::with_capacity(2 + msg.len());
+    framed.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+    framed.extend_from_slice(msg);
+    timeout_at(deadline, stream.write_all(&framed))
+        .await
+        .map_err(|_| anyhow!("P2P handshake write timed out"))??;
+    timeout_at(deadline, stream.flush())
+        .await
+        .map_err(|_| anyhow!("P2P handshake flush timed out"))??;
+    Ok(())
+}
+
+async fn read_handshake_msg<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    let mut header = [0u8; 2];
+    timeout_at(deadline, stream.read_exact(&mut header))
+        .await
+        .map_err(|_| anyhow!("P2P handshake read timed out"))??;
+    let len = u16::from_be_bytes(header) as usize;
+    if len == 0 || len > MAX_HANDSHAKE_MSG {
+        bail!("P2P handshake message size invalid: {len}");
+    }
+    let mut msg = vec![0u8; len];
+    timeout_at(deadline, stream.read_exact(&mut msg))
+        .await
+        .map_err(|_| anyhow!("P2P handshake read timed out"))??;
+    Ok(msg)
+}
+
+/// Run the NNpsk0 handshake over the KCP stream. Fail-closed:
+/// wrong key, tampering, or a plaintext peer all error here,
+/// before the hello or any application byte is exchanged.
+async fn noise_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    mut hs: P2pHandshake,
+    initiator: bool,
+    deadline: Instant,
+) -> Result<P2pTransport> {
+    if initiator {
+        let m1 = hs.write_message()?;
+        write_handshake_msg(stream, &m1, deadline).await?;
+        let m2 = read_handshake_msg(stream, deadline).await?;
+        hs.read_message(&m2)?;
+    } else {
+        let m1 = read_handshake_msg(stream, deadline).await?;
+        hs.read_message(&m1)?;
+        let m2 = hs.write_message()?;
+        write_handshake_msg(stream, &m2, deadline).await?;
+    }
+    if !hs.is_finished() {
+        bail!("P2P handshake did not finish");
+    }
+    hs.into_transport()
+}
+
+/// AEAD record layer over the KCP stream: the mux byte stream
+/// travels as `u16 BE len | ciphertext` records, each one
+/// Noise transport message. Implements AsyncRead/AsyncWrite so
+/// `spawn_channel` runs unchanged on top.
+struct NoiseStream<S> {
+    inner: S,
+    transport: StdMutex<P2pTransport>,
+    /// Ciphertext read from the wire, awaiting a full record.
+    in_buf: Vec<u8>,
+    /// Decrypted plaintext awaiting the reader.
+    plain_buf: Vec<u8>,
+    plain_pos: usize,
+    /// Framed ciphertext awaiting the socket.
+    out_buf: Vec<u8>,
+    out_pos: usize,
+}
+
+impl<S> NoiseStream<S> {
+    fn new(inner: S, transport: P2pTransport) -> Self {
+        Self {
+            inner,
+            transport: StdMutex::new(transport),
+            in_buf: Vec::new(),
+            plain_buf: Vec::new(),
+            plain_pos: 0,
+            out_buf: Vec::new(),
+            out_pos: 0,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for NoiseStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            if self.plain_pos < self.plain_buf.len() {
+                let n = (self.plain_buf.len() - self.plain_pos).min(buf.remaining());
+                buf.put_slice(&self.plain_buf[self.plain_pos..self.plain_pos + n]);
+                self.plain_pos += n;
+                if self.plain_pos == self.plain_buf.len() {
+                    self.plain_buf.clear();
+                    self.plain_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            // A complete record buffered? Decrypt it.
+            if self.in_buf.len() >= 2 {
+                let len = u16::from_be_bytes([self.in_buf[0], self.in_buf[1]]) as usize;
+                if !(RECORD_TAG_LEN..=MAX_RECORD_LEN).contains(&len) {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("P2P record size invalid: {len}"),
+                    )));
+                }
+                if self.in_buf.len() >= 2 + len {
+                    let record: Vec<u8> = self.in_buf.drain(..2 + len).skip(2).collect();
+                    let mut plain = Vec::new();
+                    let result = self
+                        .transport
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .decrypt(&record, &mut plain);
+                    if let Err(e) = result {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.to_string(),
+                        )));
+                    }
+                    self.plain_buf = plain;
+                    self.plain_pos = 0;
+                    continue;
+                }
+            }
+            // Need more ciphertext.
+            let mut tmp = [0u8; MAX_RECORD_LEN + 2];
+            let mut read_buf = tokio::io::ReadBuf::new(&mut tmp);
+            match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => {
+                    let filled = read_buf.filled();
+                    if filled.is_empty() {
+                        // EOF: clean only at a record boundary.
+                        if self.in_buf.is_empty() {
+                            return Poll::Ready(Ok(()));
+                        }
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "P2P channel closed mid-record",
+                        )));
+                    }
+                    self.in_buf.extend_from_slice(filled);
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for NoiseStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        // Flush buffered ciphertext first; apply backpressure
+        // rather than buffering without bound.
+        match self.as_mut().poll_flush(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                if self.out_buf.len() - self.out_pos > MAX_WRITE_BUFFER {
+                    return Poll::Pending;
+                }
+            }
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let chunk = &buf[..buf.len().min(MAX_RECORD_PLAINTEXT)];
+        let mut record = Vec::new();
+        let result = self
+            .transport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .encrypt(chunk, &mut record);
+        if let Err(e) = result {
+            return Poll::Ready(Err(std::io::Error::other(e.to_string())));
+        }
+        self.out_buf
+            .extend_from_slice(&(record.len() as u16).to_be_bytes());
+        self.out_buf.extend_from_slice(&record);
+        // Best-effort flush; leftover stays buffered and the
+        // next poll_write/poll_flush retries (inner registered
+        // the waker if it pended).
+        let _ = self.as_mut().poll_flush(cx);
+        Poll::Ready(Ok(chunk.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        while this.out_pos < this.out_buf.len() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.out_buf[this.out_pos..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "P2P channel write returned zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => this.out_pos += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    if this.out_pos > 0 {
+                        let pos = this.out_pos;
+                        this.out_buf.drain(..pos);
+                        this.out_pos = 0;
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+        this.out_buf.clear();
+        this.out_pos = 0;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+            other => other,
+        }
     }
 }
 
@@ -401,15 +659,18 @@ where
     channel
 }
 
-/// Initiator: KCP-connect over the punched socket, exchange
-/// hellos, return the channel. The hello write also kicks the
-/// KCP handshake immediately (no probe byte into any backend:
-/// the responder consumes the hello frame itself).
+/// Initiator: KCP-connect over the punched socket, run the
+/// Noise handshake (PSK = the tunnel's `secretKey`), exchange
+/// hellos inside the encryption, return the channel. The
+/// handshake write also kicks the KCP handshake immediately
+/// (no probe byte into any backend: the responder consumes the
+/// handshake and hello itself).
 pub async fn connect_initiator(
     sock: UdpSocket,
     peer: SocketAddr,
     tunnel_name: &str,
     protocol: &str,
+    secret_key: &[u8; 32],
     deadline: Instant,
     cancel: CancellationToken,
 ) -> Result<P2pChannel> {
@@ -418,6 +679,14 @@ pub async fn connect_initiator(
         KcpStream::connect_with_transport(Arc::new(UdpTransport::new(sock)), peer, kcp_config())
             .await
             .map_err(|e| anyhow!("P2P KCP connect failed: {e}"))?;
+    let hs = P2pHandshake::initiator(secret_key, tunnel_name)?;
+    let transport = noise_handshake(&mut stream, hs, true, deadline)
+        .await
+        .map_err(|e| {
+            tracing::warn!(tunnel = %tunnel_name, error = %e, "P2P handshake failed (initiator)");
+            e
+        })?;
+    let mut stream = NoiseStream::new(stream, transport);
     let hello = Frame::new(0, KIND_HELLO, hello_payload(protocol, tunnel_name));
     timeout_at(deadline, stream.write_all(&hello.encode()))
         .await
@@ -445,16 +714,19 @@ pub async fn connect_initiator(
     ))
 }
 
-/// Responder: KCP-accept over the punched socket, verify the
-/// hello names this tunnel and a compatible protocol, then
-/// serve streams to the local backend until the channel dies or
-/// `cancel` fires. `protocol` is the tunnel's configured
-/// protocol; `service` its local backend `host:port`.
+/// Responder: KCP-accept over the punched socket, run the
+/// Noise handshake (a peer without the tunnel's `secretKey`
+/// never gets past this), verify the encrypted hello names
+/// this tunnel and a compatible protocol, then serve streams
+/// to the local backend until the channel dies or `cancel`
+/// fires. `protocol` is the tunnel's configured protocol;
+/// `service` its local backend `host:port`.
 pub async fn serve_responder(
     sock: UdpSocket,
     tunnel_name: &str,
     protocol: &str,
     service: &str,
+    secret_key: &[u8; 32],
     deadline: Instant,
     cancel: CancellationToken,
 ) -> Result<()> {
@@ -466,6 +738,14 @@ pub async fn serve_responder(
         .await
         .map_err(|_| anyhow!("P2P KCP accept timed out"))?
         .map_err(|e| anyhow!("P2P KCP accept failed: {e}"))?;
+    let hs = P2pHandshake::responder(secret_key, tunnel_name)?;
+    let transport = noise_handshake(&mut stream, hs, false, deadline)
+        .await
+        .map_err(|e| {
+            tracing::warn!(tunnel = %tunnel_name, error = %e, "P2P handshake failed (responder); refusing channel");
+            e
+        })?;
+    let mut stream = NoiseStream::new(stream, transport);
     let hello = timeout_at(deadline, read_frame(&mut stream))
         .await
         .map_err(|_| anyhow!("P2P hello read timed out"))??;
@@ -1119,6 +1399,75 @@ mod tests {
         assert_eq!(negotiate_backoff(3), Duration::from_secs(4));
         assert_eq!(negotiate_backoff(5), Duration::from_secs(16));
         assert_eq!(negotiate_backoff(20), Duration::from_secs(30));
+    }
+
+    /// Handshake + record layer over an in-memory duplex:
+    /// bytes roundtrip both ways, large writes chunk into
+    /// records, and the wire never carries the plaintext.
+    #[tokio::test]
+    async fn noise_stream_encrypts_and_chunks() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let key = [3u8; 32];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut a, mut b) = tokio::join!(
+            async {
+                let mut a = a;
+                let hs = P2pHandshake::initiator(&key, "svc").unwrap();
+                let t = noise_handshake(&mut a, hs, true, deadline).await.unwrap();
+                NoiseStream::new(a, t)
+            },
+            async {
+                let mut b = b;
+                let hs = P2pHandshake::responder(&key, "svc").unwrap();
+                let t = noise_handshake(&mut b, hs, false, deadline).await.unwrap();
+                NoiseStream::new(b, t)
+            },
+        );
+        // Larger than one record (16KiB) and one mux frame cap.
+        let payload = vec![0x5Au8; 100_000];
+        let writer = tokio::spawn(async move {
+            a.write_all(&payload).await.unwrap();
+            a.flush().await.unwrap();
+            a
+        });
+        let mut got = vec![0u8; 100_000];
+        b.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, vec![0x5Au8; 100_000]);
+        let mut a = writer.await.unwrap();
+        b.write_all(b"reply").await.unwrap();
+        b.flush().await.unwrap();
+        let mut reply = [0u8; 5];
+        a.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"reply");
+    }
+
+    /// A plaintext slice-2 hello fed to the responder handshake
+    /// is rejected (no downgrade), as is a wrong key.
+    #[tokio::test]
+    async fn handshake_rejects_plaintext_and_wrong_key() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Plaintext peer: length-prefixed mux hello frame.
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        let hello = Frame::new(0, KIND_HELLO, hello_payload("tcp", "svc")).encode();
+        let mut framed = (hello.len() as u16).to_be_bytes().to_vec();
+        framed.extend_from_slice(&hello);
+        a.write_all(&framed).await.unwrap();
+        let hs = P2pHandshake::responder(&[3u8; 32], "svc").unwrap();
+        assert!(noise_handshake(&mut b, hs, false, deadline).await.is_err());
+
+        // Wrong key.
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        let (ra, rb) = tokio::join!(
+            async {
+                let hs = P2pHandshake::initiator(&[1u8; 32], "svc").unwrap();
+                noise_handshake(&mut a, hs, true, deadline).await
+            },
+            async {
+                let hs = P2pHandshake::responder(&[2u8; 32], "svc").unwrap();
+                noise_handshake(&mut b, hs, false, deadline).await
+            },
+        );
+        assert!(ra.is_err() && rb.is_err());
     }
 
     /// Mux over an in-memory duplex: several streams, data

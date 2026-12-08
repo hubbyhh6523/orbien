@@ -34,6 +34,7 @@ futures-util = { workspace = true }
 kcp-tokio = { workspace = true }
 yamux = { workspace = true }
 tls-parser = { workspace = true }
+snow = { workspace = true }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["async_tokio"] }

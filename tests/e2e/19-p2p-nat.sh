@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# E2E - 19: P2P hole-punching behind NAT (#7 slice 2)
+# E2E - 19: P2P hole-punching behind NAT (#7 slices 2-3)
 #
 # Real network namespaces + iptables NAT between two clients:
 #   cone        both clients behind separate cone NATs -> Direct
@@ -8,6 +8,8 @@
 #               (local interface candidates only)
 #   symmetric   both behind symmetric NAT (--random-fully)
 #               -> punch fails, Relay fallback carries traffic
+#   wrong-key   cone NATs but visitor secretKey differs
+#               -> Noise handshake fails, no Direct, echo refused
 #
 # Direct scenarios set allowRelay=false and no relayAddr, so a
 # working echo can only have come over the direct channel; the
@@ -111,7 +113,7 @@ setup_topology() {
   A_STUN=45.0.1.1
 
   case "$mode" in
-    cone|symmetric)
+    cone|symmetric|wrong-key)
       link "$NS_SRV" srv-rb 45.0.2.1/24 "$NS_RB" rb-wan 45.0.2.2/24
       link "$NS_RB" rb-lan 192.168.2.1/24 "$NS_CB" cb0 192.168.2.2/24
       ns "$NS_CB" ip route add default via 192.168.2.1
@@ -142,8 +144,13 @@ setup_topology() {
   esac
 }
 
+# Test pairing secrets (base64 of 32 bytes; not real secrets).
+P2P_KEY="AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+P2P_WRONG_KEY="Hx4dHBsaGRgXFhUUExIREA8ODQwLCgkIBwYFBAMCAQA="
+
 run_scenario() {
   local mode="$1" expect_state="$2" allow_relay="$3" stun_list="$4"
+  local visitor_key="${5:-$P2P_KEY}" expect_echo="${6:-ok}"
   echo "=== scenario: $mode (expect $expect_state) ==="
   setup_topology "$mode"
 
@@ -175,7 +182,7 @@ name = "svc"
 protocol = "tcp"
 service = "127.0.0.1:$ECHO_PORT"
 remotePort = $REMOTE_PORT
-p2p = { service = true }
+p2p = { service = true, secretKey = "$P2P_KEY" }
 EOF
   rm -f "$dir/responder.toml.session_id"
 
@@ -224,6 +231,7 @@ bindAddr = "127.0.0.1"
 bindPort = $VISITOR_PORT
 peerSessionId = "$sid"
 tunnelName = "svc"
+secretKey = "$visitor_key"
 $relay_line
 EOF
   start_ns "$NS_CA" "$LOG_DIR/p2p-nat-$mode-visitor.log" \
@@ -232,13 +240,40 @@ EOF
   # Echo through the visitor listener; negotiation + retries get
   # a generous window (budget 8s, backoff between attempts).
   local ok=0
-  for _ in $(seq 1 40); do
+  local tries_max=40
+  [[ "$expect_echo" == "fail" ]] && tries_max=25
+  for _ in $(seq 1 $tries_max); do
     if ns "$NS_CA" python3 "$script_dir/tcp_check.py" 127.0.0.1 $VISITOR_PORT \
         >"$LOG_DIR/p2p-nat-$mode-check.log" 2>&1; then
       ok=1; break
     fi
     sleep 1
   done
+  if [[ "$expect_echo" == "fail" ]]; then
+    if [[ $ok -eq 1 ]]; then
+      echo "echo through visitor unexpectedly succeeded ($mode)" >&2
+      return 1
+    fi
+    # Handshake must have been attempted and refused, and the
+    # visitor must never have reported Direct.
+    grep -q "handshake failed" "$LOG_DIR/p2p-nat-$mode-responder.log" \
+      "$LOG_DIR/p2p-nat-$mode-visitor.log" || {
+      echo "no handshake failure logged ($mode)" >&2
+      tail -n 40 "$LOG_DIR/p2p-nat-$mode-visitor.log" >&2
+      tail -n 40 "$LOG_DIR/p2p-nat-$mode-responder.log" >&2
+      return 1
+    }
+    if grep -q "state=Direct" "$LOG_DIR/p2p-nat-$mode-visitor.log"; then
+      echo "visitor reported Direct despite wrong key ($mode)" >&2
+      return 1
+    fi
+    echo "PASS: $mode echo refused, handshake failed, never Direct"
+    cleanup
+    pids=()
+    cleanup_ns
+    sleep 0.5
+    return 0
+  fi
   if [[ $ok -ne 1 ]]; then
     echo "echo through visitor failed ($mode)" >&2
     tail -n 40 "$LOG_DIR/p2p-nat-$mode-visitor.log" >&2
@@ -265,5 +300,6 @@ run_scenario cone Direct false "$STUN_BOTH"
 run_scenario one-side Direct false "$STUN_BOTH"
 run_scenario same-lan Direct false '[]'
 run_scenario symmetric Relay true "$STUN_BOTH"
+run_scenario wrong-key Failed false "$STUN_BOTH" "$P2P_WRONG_KEY" fail
 
 echo "19-p2p-nat: all scenarios passed"
