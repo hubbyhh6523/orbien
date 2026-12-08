@@ -66,7 +66,10 @@ impl TunnelManager {
         let server_addrs = resolve_server_addrs(&cfg.server);
         let mut by_name = HashMap::new();
         for p in &cfg.tunnels {
-            by_name.insert(p.name.clone(), Self::build_entry_with_addrs(p, &server_addrs)?);
+            by_name.insert(
+                p.name.clone(),
+                Self::build_entry_with_addrs(p, &server_addrs)?,
+            );
         }
         Ok(Self {
             by_name: std::sync::Mutex::new(by_name),
@@ -243,6 +246,12 @@ impl TunnelManager {
             .unwrap_or(false)
     }
 
+    /// Configured protocol of the live entry `name` (#7 responder
+    /// checks the visitor protocol against it).
+    pub fn protocol_of(&self, name: &str) -> Option<String> {
+        self.get(name).map(|e| e.cfg.protocol.clone())
+    }
+
     pub async fn handle_data_conn(&self, start: &StartDataConn, data: DynStream) -> Result<()> {
         let entry = self
             .get(&start.tunnel_name)
@@ -402,8 +411,7 @@ async fn dial_local(entry: &TunnelEntry, local_addr: &str) -> Result<TcpStream> 
     let Some(list) = &entry.allow_list else {
         return Ok(TcpStream::connect(local_addr).await?);
     };
-    let resolved: Vec<std::net::SocketAddr> =
-        tokio::net::lookup_host(local_addr).await?.collect();
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host(local_addr).await?.collect();
     let mut last_err: Option<std::io::Error> = None;
     let mut any_allowed = false;
     for addr in resolved {

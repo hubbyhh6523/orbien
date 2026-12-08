@@ -322,6 +322,7 @@ pub fn load_merge_server_fields(
             // values are applied below.
             allow_server_tunnels: false,
             server_tunnel_allow_list: Vec::new(),
+            p2p: Default::default(),
         }
     };
 
@@ -495,6 +496,9 @@ fn build_base(
         udp_max_sessions: 0,
         allow_server_tunnels: false,
         server_tunnel_allow_list: Vec::new(),
+        // #7: no P2P section in a brand-new desktop config; an
+        // existing file's [p2p] is preserved by load-merge above.
+        p2p: Default::default(),
     };
     cfg.auth.auth_type = "token".into();
     cfg.auth.token = token.to_string();
@@ -1283,6 +1287,36 @@ mod tests {
         // Turning it back off in the form wins over the saved value.
         let cfg = merge_server_fields_push(&path, "", false, false, "").unwrap();
         assert!(!cfg.allow_server_tunnels);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #7: the desktop form has no [p2p] fields yet (slice 4);
+    /// a hand-written section must survive a desktop save.
+    #[test]
+    fn save_preserves_p2p_section() {
+        let dir = test_dir("p2p-section");
+        let path = dir.join("orbien.toml");
+        std::fs::write(
+            &path,
+            r#"
+server = "127.0.0.1:9527"
+[p2p]
+stunServers = []
+timeoutSecs = 7
+[[p2p.visitors]]
+name = "ssh-remote"
+bindPort = 2222
+peerSessionId = "abc123"
+tunnelName = "ssh"
+"#,
+        )
+        .unwrap();
+        let cfg = merge_server_fields(&path, "", false);
+        assert_eq!(cfg.p2p.timeout_secs, 7);
+        assert_eq!(cfg.p2p.visitors.len(), 1);
+        save(&path, &cfg).unwrap();
+        let (loaded, _) = load_config(&path_display(&path)).unwrap();
+        assert_eq!(loaded.p2p, cfg.p2p);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

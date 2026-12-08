@@ -1,23 +1,25 @@
 use crate::connector::{build_connector, Connector};
-use crate::control::p2p::{run_p2p_tcp_session, run_p2p_udp_session};
+use crate::control::p2p::{
+    connect_initiator, run_visitor, serve_responder, NegotiateFn, P2pChannel,
+};
 use crate::health::{self, CAPABILITY_HEALTH_REPORT_V1};
 use crate::sanitize::sanitize_for_logging;
 use crate::session_id;
 use crate::tunnel::{TunnelManager, TunnelOrigin};
 use crate::watch::{OpOutcome, WatchCtx, WatchOp};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use orbien_core::auth;
+use orbien_core::config::P2pVisitorConfig;
 use orbien_core::config::{
     allow_list_allows, AllowTarget, ClientConfig, TunnelConfig, TunnelTransportConfig,
 };
 use orbien_core::msg::{
     self, CloseTunnel, HealthReport, Login, Message, MessageReadError, NewDataConn, NewTunnel,
-    NewTunnelResp, P2pAddr, P2pInfo, P2pReady, Ping, PushAction, PushTunnel,
+    NewTunnelResp, P2pAddr, P2pInfo, P2pReady, P2pReq, Ping, PushAction, PushTunnel,
     CAPABILITY_P2P_V1, CAPABILITY_PUSH_TUNNEL_V1,
 };
 use orbien_core::p2p::{
-    parse_candidates, punch, query_public_addrs, HolePunchConfig, HolePunchResult,
-    StunQueryOptions,
+    bind_punch_sockets, filter_remote_candidates, gather_candidates, parse_candidates, punch,
 };
 use orbien_core::transport::DynStream;
 use orbien_core::VERSION;
@@ -28,8 +30,10 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio::time::{interval, sleep};
 use tokio_util::sync::CancellationToken;
 
@@ -138,7 +142,29 @@ pub struct Control {
     /// stop one when its tunnel changes. std Mutex: aborting a handle
     /// never awaits.
     health_tasks: std::sync::Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// #7: visitor negotiations in flight, by broker token. The
+    /// `P2pReady` handler completes the entry with the established
+    /// channel (or the failure).
+    p2p_pending: Mutex<HashMap<String, P2pPending>>,
+    /// #7: punch sockets created at `P2pInfo` time (candidates are
+    /// gathered on them), retrieved at `P2pReady` so STUN and
+    /// punching share one NAT mapping. Entries expire with the
+    /// negotiation budget if `P2pReady` never arrives.
+    p2p_sockets: Mutex<HashMap<String, Vec<UdpSocket>>>,
+    /// #7: live responder channels, capped so repeated pairing
+    /// cannot accumulate unbounded backend attach tasks.
+    p2p_responder_channels: AtomicUsize,
 }
+
+/// One in-flight visitor negotiation (#7).
+struct P2pPending {
+    tx: oneshot::Sender<Result<P2pChannel>>,
+    visitor: P2pVisitorConfig,
+    deadline: Instant,
+}
+
+/// Max concurrent responder direct channels per client (#7).
+const MAX_P2P_RESPONDER_CHANNELS: usize = 8;
 
 impl Control {
     // #4, slice 2: the `reconnect_attempt` parameter took this to 8
@@ -199,12 +225,7 @@ impl Control {
         let resume_proof = if previous_session_id.is_empty() || resume_secret.is_empty() {
             String::new()
         } else {
-            auth::compute_session_proof(
-                &resume_secret,
-                "resume",
-                &previous_session_id,
-                timestamp,
-            )
+            auth::compute_session_proof(&resume_secret, "resume", &previous_session_id, timestamp)
         };
         let challenge_response = auth::compute_login_response(
             &cfg.auth.token,
@@ -267,7 +288,12 @@ impl Control {
         // acts on any ReqDataConn/StartDataConn. A server that cannot
         // prove it must not be allowed to make the client open a local
         // connection.
-        if !auth::verify_server_proof(&cfg.auth.token, &resp.server_proof, &client_nonce, &resp.session_id) {
+        if !auth::verify_server_proof(
+            &cfg.auth.token,
+            &resp.server_proof,
+            &client_nonce,
+            &resp.session_id,
+        ) {
             return Err(anyhow!(
                 "server proof verification failed: the server did not prove it knows the token; refusing to proceed"
             ));
@@ -288,10 +314,7 @@ impl Control {
 
         let (reader, writer) = tokio::io::split(stream);
         let (watch_rx, on_remote_removed) = match watch {
-            Some(ctx) => (
-                Some(ctx.rx),
-                ctx.on_remote_removed,
-            ),
+            Some(ctx) => (Some(ctx.rx), ctx.on_remote_removed),
             None => (None, Arc::new(|_| {}) as Arc<dyn Fn(String) + Send + Sync>),
         };
         // #4: the server advertises the capabilities it speaks in
@@ -325,6 +348,9 @@ impl Control {
             p2p_supported,
             health_tx,
             health_tasks: std::sync::Mutex::new(HashMap::new()),
+            p2p_pending: Mutex::new(HashMap::new()),
+            p2p_sockets: Mutex::new(HashMap::new()),
+            p2p_responder_channels: AtomicUsize::new(0),
         });
 
         ctl.register_all_tunnels().await?;
@@ -332,6 +358,10 @@ impl Control {
         // #4: start probing every tunnel with a `healthCheck`, now
         // that the server knows about them.
         ctl.start_all_health_probes();
+        // #7: visitor listeners + negotiation loops, one per
+        // [[p2p.visitors]] entry. They live and die with the
+        // session; a reconnect rebinds and re-negotiates.
+        ctl.start_p2p_visitors(&session_cancel);
 
         let hb = Arc::clone(&ctl);
         let hb_cancel = session_cancel.clone();
@@ -486,9 +516,7 @@ impl Control {
             self.stop_health_probe(&new.name);
             return;
         }
-        if old.service.trim() != new.service.trim()
-            || old.health_check != new.health_check
-        {
+        if old.service.trim() != new.service.trim() || old.health_check != new.health_check {
             self.start_health_probe(new);
         }
     }
@@ -557,12 +585,7 @@ impl Control {
     /// Report one op's outcome to the watch task, with a failure line in
     /// the log. `tracing` reaches both the CLI log and the desktop log
     /// view (`ClientUiLogLayer`), so no separate status channel is needed.
-    fn finish_watch_op(
-        &self,
-        name: &str,
-        outcome: OpOutcome,
-        done: oneshot::Sender<OpOutcome>,
-    ) {
+    fn finish_watch_op(&self, name: &str, outcome: OpOutcome, done: oneshot::Sender<OpOutcome>) {
         if let OpOutcome::Failed(reason) = &outcome {
             tracing::error!(
                 tunnel = %name,
@@ -693,9 +716,9 @@ impl Control {
                 }
                 match new_tunnel_msg(old) {
                     Ok(old_msg) => {
-                        if let Err(restore_err) =
-                            self.send_new_tunnel_and_wait(&old_msg, &format!("name:{}", old.name))
-                                .await
+                        if let Err(restore_err) = self
+                            .send_new_tunnel_and_wait(&old_msg, &format!("name:{}", old.name))
+                            .await
                         {
                             tracing::error!(
                                 name = %old.name,
@@ -812,7 +835,10 @@ impl Control {
         // manager is the one that cannot be bypassed by DNS changes.
         match tokio::net::lookup_host(tunnel_cfg.service.trim()).await {
             Ok(addrs) => {
-                if !addrs.into_iter().any(|a| allow_list_allows(&self.push_allow_list, a)) {
+                if !addrs
+                    .into_iter()
+                    .any(|a| allow_list_allows(&self.push_allow_list, a))
+                {
                     self.reject_push(
                         &push,
                         format!(
@@ -977,15 +1003,9 @@ impl Control {
                     // #13: ignore requests above pool_count + burst.
                     // A visitor flood must not turn into an unbounded
                     // flood of connection attempts to the server.
-                    let cap =
-                        (self.cfg.transport.pool_count.max(1) as usize) + DATA_CONN_BURST;
-                    if self
-                        .data_conns_in_flight
-                        .fetch_add(1, Ordering::SeqCst)
-                        >= cap
-                    {
-                        self.data_conns_in_flight
-                            .fetch_sub(1, Ordering::SeqCst);
+                    let cap = (self.cfg.transport.pool_count.max(1) as usize) + DATA_CONN_BURST;
+                    if self.data_conns_in_flight.fetch_add(1, Ordering::SeqCst) >= cap {
+                        self.data_conns_in_flight.fetch_sub(1, Ordering::SeqCst);
                         tracing::debug!(
                             cap,
                             "ignoring ReqDataConn: too many data connections in flight"
@@ -1003,8 +1023,7 @@ impl Control {
                                 }
                             }
                         }
-                        ctl.data_conns_in_flight
-                            .fetch_sub(1, Ordering::SeqCst);
+                        ctl.data_conns_in_flight.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
                 Message::NewTunnelResp(resp) => {
@@ -1060,19 +1079,29 @@ impl Control {
                     });
                 }
                 Message::P2pInfo(info) => {
-                    if let Err(e) = self.handle_p2p_info(info).await {
-                        tracing::warn!(error = %e, "failed to handle P2pInfo; keep relay mode");
-                    }
+                    // Own task: candidate gathering queries STUN
+                    // (seconds), and the reader loop must keep
+                    // pumping meanwhile. Ordering is safe — the
+                    // broker sends P2pReady only after both sides'
+                    // P2pAddr, which this task sends.
+                    let ctl = Arc::clone(&self);
+                    let cancel = self.cancel.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {}
+                            r = ctl.handle_p2p_info(info) => {
+                                if let Err(e) = r {
+                                    tracing::warn!(error = %e, "failed to handle P2pInfo; keep relay mode");
+                                }
+                            }
+                        }
+                    });
                 }
                 Message::P2pReady(ready) => {
                     let ctl = Arc::clone(&self);
                     let cancel = self.cancel.clone();
                     self.data_tasks.lock().await.spawn(async move {
-                        run_p2p_task_with_cancel(
-                            cancel,
-                            ctl.handle_p2p_ready(ready),
-                        )
-                        .await;
+                        run_p2p_task_with_cancel(cancel, ctl.handle_p2p_ready(ready)).await;
                     });
                 }
                 Message::Pong(_) => {
@@ -1216,12 +1245,149 @@ impl Control {
         self.tunnels.handle_data_conn(&start, data).await
     }
 
-    async fn handle_p2p_info(&self, info: P2pInfo) -> Result<()> {
-        if !info.error.is_empty() {
-            return Err(anyhow!(
-                "broker rejected P2P request: {}",
-                sanitize_for_logging(&info.error)
+    // ── P2P (#7) ────────────────────────────────────────────────────────
+
+    /// Spawn visitor tasks for every `[[p2p.visitors]]` entry.
+    fn start_p2p_visitors(self: &Arc<Self>, session_cancel: &CancellationToken) {
+        for visitor in &self.cfg.p2p.visitors {
+            let weak = Arc::downgrade(self);
+            let negotiate: NegotiateFn = Arc::new(move |visitor: P2pVisitorConfig| {
+                let weak = weak.clone();
+                Box::pin(async move {
+                    let ctl = weak.upgrade().ok_or_else(|| anyhow!("session ended"))?;
+                    ctl.negotiate_p2p(visitor).await
+                })
+            });
+            tokio::spawn(run_visitor(
+                visitor.clone(),
+                self.cfg.p2p.clone(),
+                negotiate,
+                session_cancel.child_token(),
             ));
+        }
+    }
+
+    fn p2p_budget(&self) -> Duration {
+        Duration::from_secs(self.cfg.p2p_timeout_secs().max(1) as u64)
+    }
+
+    /// Visitor side: ask the broker to pair with the peer, then
+    /// wait for `handle_p2p_ready` to complete the channel. The
+    /// whole exchange shares one deadline (`p2p.timeoutSecs`).
+    async fn negotiate_p2p(self: Arc<Self>, visitor: P2pVisitorConfig) -> Result<P2pChannel> {
+        if !self.p2p_supported {
+            bail!("server did not advertise p2p-v1");
+        }
+        let deadline = Instant::now() + self.p2p_budget();
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.p2p_pending.lock().await.insert(
+            token.clone(),
+            P2pPending {
+                tx,
+                visitor: visitor.clone(),
+                deadline,
+            },
+        );
+        let req = Message::P2pReq(P2pReq {
+            peer_session_id: visitor.peer_session_id.clone(),
+            token: token.clone(),
+            preferred_local_port: 0,
+            tunnel_name: visitor.tunnel_name.clone(),
+        });
+        let sent = {
+            let mut writer = self.writer.lock().await;
+            msg::write_msg(&mut *writer, &req).await
+        };
+        if let Err(e) = sent {
+            self.p2p_pending.lock().await.remove(&token);
+            return Err(e.into());
+        }
+        tracing::info!(
+            visitor = %visitor.name,
+            tunnel = %visitor.tunnel_name,
+            "P2P negotiation started"
+        );
+        match tokio::time::timeout_at(deadline, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(anyhow!("P2P negotiation dropped")),
+            Err(_) => {
+                self.p2p_pending.lock().await.remove(&token);
+                self.p2p_sockets.lock().await.remove(&token);
+                Err(anyhow!(
+                    "P2P negotiation timed out after {:?}",
+                    self.p2p_budget()
+                ))
+            }
+        }
+    }
+
+    async fn complete_p2p_pending(&self, token: &str, result: Result<P2pChannel>) {
+        if let Some(pending) = self.p2p_pending.lock().await.remove(token) {
+            let _ = pending.tx.send(result);
+        }
+    }
+
+    /// Store punch sockets for `token`, expiring them if
+    /// `P2pReady` never arrives (peer refused / broker TTL).
+    async fn store_p2p_sockets(self: &Arc<Self>, token: String, sockets: Vec<UdpSocket>) {
+        self.p2p_sockets.lock().await.insert(token.clone(), sockets);
+        let ctl = Arc::clone(self);
+        let ttl = self.p2p_budget() + Duration::from_secs(5);
+        tokio::spawn(async move {
+            sleep(ttl).await;
+            ctl.p2p_sockets.lock().await.remove(&token);
+        });
+    }
+
+    /// Gather candidates on fresh punch sockets and report them
+    /// to the broker. STUN gets at most 40% of the remaining
+    /// budget so punching keeps the majority.
+    async fn report_p2p_candidates(self: &Arc<Self>, token: &str, deadline: Instant) -> Result<()> {
+        let sockets = bind_punch_sockets().await?;
+        let gather_deadline = Instant::now()
+            + deadline
+                .saturating_duration_since(Instant::now())
+                .mul_f64(0.4);
+        let candidates = gather_candidates(
+            &sockets,
+            &self.cfg.p2p_stun_servers(),
+            gather_deadline.min(deadline),
+        )
+        .await;
+        tracing::info!(
+            candidates = %join_candidates(&candidates),
+            "reporting P2P candidates"
+        );
+        self.store_p2p_sockets(token.to_string(), sockets).await;
+        let msg = Message::P2pAddr(P2pAddr {
+            token: token.to_string(),
+            candidates: join_candidates(&candidates),
+        });
+        let mut writer = self.writer.lock().await;
+        msg::write_msg(&mut *writer, &msg).await?;
+        Ok(())
+    }
+
+    async fn handle_p2p_info(self: Arc<Self>, info: P2pInfo) -> Result<()> {
+        // Broker rejection (unknown peer, rate limit, duplicate
+        // token, kill switch): fail the waiting negotiation now
+        // instead of letting it run to the budget.
+        if !info.error.is_empty() {
+            tracing::warn!(
+                error = %sanitize_for_logging(&info.error),
+                "broker rejected P2P request"
+            );
+            self.p2p_sockets.lock().await.remove(&info.token);
+            self.complete_p2p_pending(
+                &info.token,
+                Err(anyhow!(
+                    "broker rejected P2P request: {}",
+                    sanitize_for_logging(&info.error)
+                )),
+            )
+            .await;
+            return Ok(());
         }
         // #7: an old server brokers without any authorization
         // checks; never act on its P2P messages.
@@ -1229,59 +1395,52 @@ impl Control {
             tracing::warn!("ignoring P2pInfo: server did not advertise p2p-v1");
             return Ok(());
         }
-        // #7 responder default-deny: the direct tunnel would
-        // attach to this tunnel's local backend, so it proceeds
-        // only if the operator marked that tunnel as a P2P
-        // service. Refuse before reporting candidates — the
-        // initiator learns nothing, and the broker entry expires.
-        if info.responder && !self.tunnels.p2p_service_of(&info.tunnel_name) {
-            tracing::warn!(
-                tunnel = %sanitize_for_logging(&info.tunnel_name),
-                "refusing P2P pairing: tunnel is not marked p2p.service"
-            );
+        if !self.cfg.p2p_enable_udp() {
+            tracing::warn!("refusing P2P pairing: p2p.enableUdp is false");
             return Ok(());
         }
-
-        let local_candidates = self.collect_local_p2p_candidates().await;
-        let candidates = join_candidates(&local_candidates);
-
-        tracing::info!(
-            token = %sanitize_for_logging(&info.token),
-            peer_addr = %sanitize_for_logging(&info.peer_addr),
-            candidates = %candidates,
-            "received P2pInfo; reporting local candidates"
-        );
-
-        let msg = Message::P2pAddr(P2pAddr {
-            token: info.token,
-            candidates,
-        });
-        let mut writer = self.writer.lock().await;
-        msg::write_msg(&mut *writer, &msg).await?;
-        Ok(())
+        let deadline = if info.responder {
+            // #7 responder default-deny: the direct tunnel would
+            // attach to this tunnel's local backend, so it
+            // proceeds only if the operator marked that tunnel
+            // as a P2P service. Refuse before reporting
+            // candidates — the initiator learns nothing, and the
+            // broker entry expires.
+            if !self.tunnels.p2p_service_of(&info.tunnel_name) {
+                tracing::warn!(
+                    tunnel = %sanitize_for_logging(&info.tunnel_name),
+                    "refusing P2P pairing: tunnel is not marked p2p.service"
+                );
+                return Ok(());
+            }
+            Instant::now() + self.p2p_budget()
+        } else {
+            // Initiator copy: only for a negotiation we started.
+            let pending = self.p2p_pending.lock().await;
+            match pending.get(&info.token) {
+                Some(p) => p.deadline,
+                None => {
+                    tracing::warn!("ignoring unsolicited P2pInfo");
+                    return Ok(());
+                }
+            }
+        };
+        self.report_p2p_candidates(&info.token, deadline).await
     }
 
-    /// Handle a `P2pReady` message: attempt hole-punching and, on success,
-    /// wire the resulting stream to the appropriate local backend.
-    ///
-    /// # Error / fallback policy
-    ///
-    /// | Situation | Action |
-    /// |-----------|--------|
-    /// | `P2pReady.tunnel_name` is empty (old server) | `return Ok(())` with warn |
-    /// | `tunnel_name` not in client config | `return Err(...)` → warn |
-    /// | tunnel has no `service` address | `return Err(...)` → warn |
-    /// | TCP backend dial fails | `run_p2p_tcp_session` returns `Err` → warn |
-    /// | UDP KCP init / backend connect fails | `run_p2p_udp_session` returns `Err` → warn |
-    /// | hole-punch timed out / failed | `return Ok(())` with info |
+    /// Handle a `P2pReady`: filter the peer's candidates, punch,
+    /// then either complete the visitor negotiation (initiator)
+    /// or serve the marked tunnel's backend (responder).
     async fn handle_p2p_ready(self: Arc<Self>, ready: P2pReady) -> Result<()> {
-        // #7: same gate as P2pInfo — an old server's broker has
-        // no authorization checks, so its P2pReady is ignored.
         if !self.p2p_supported {
             tracing::warn!("ignoring P2pReady: server did not advertise p2p-v1");
             return Ok(());
         }
-        // #7 responder default-deny, re-checked here (the marking
+        if !self.cfg.p2p_enable_udp() {
+            tracing::warn!("refusing P2P punch: p2p.enableUdp is false");
+            return Ok(());
+        }
+        // Responder default-deny, re-checked here (the marking
         // may have been removed by a --watch reload since
         // P2pInfo): no punch, no backend dial, for a tunnel the
         // operator did not mark as a P2P service.
@@ -1293,160 +1452,151 @@ impl Control {
             return Ok(());
         }
 
-        let local_candidates = self.collect_local_p2p_candidates().await;
-        let remote_candidates = self.select_remote_candidates(&ready);
+        let Some(sockets) = self.p2p_sockets.lock().await.remove(&ready.token) else {
+            tracing::warn!("P2P ready for unknown or expired pairing; ignoring");
+            if !ready.responder {
+                self.complete_p2p_pending(
+                    &ready.token,
+                    Err(anyhow!("P2P pairing expired before punch")),
+                )
+                .await;
+            }
+            return Ok(());
+        };
 
-        if remote_candidates.is_empty() {
-            tracing::warn!(
-                token = %sanitize_for_logging(&ready.token),
-                "P2P ready received but remote candidate set is empty; keep relay mode"
-            );
+        let remote = filter_remote_candidates(&select_remote_candidates(&ready), same_lan(&ready));
+        let deadline = if ready.responder {
+            Instant::now() + self.p2p_budget()
+        } else {
+            let pending = self.p2p_pending.lock().await;
+            match pending.get(&ready.token) {
+                Some(p) => p.deadline,
+                None => return Ok(()), // negotiation already timed out
+            }
+        };
+        if remote.is_empty() {
+            let msg = "peer reported no usable candidates";
+            tracing::warn!(tunnel = %sanitize_for_logging(&ready.tunnel_name), "{msg}");
+            if !ready.responder {
+                self.complete_p2p_pending(&ready.token, Err(anyhow!(msg)))
+                    .await;
+            }
             return Ok(());
         }
 
-        let timeout_secs = self.effective_p2p_timeout_secs();
-        let cfg = HolePunchConfig {
-            token: ready.token.clone(),
-            local_candidates,
-            remote_candidates: remote_candidates.clone(),
-            timeout: Duration::from_secs(timeout_secs),
-            enable_udp: self.cfg.p2p_enable_udp(),
-            ..Default::default()
-        };
-
         tracing::info!(
-            token = %sanitize_for_logging(&ready.token),
             tunnel = %sanitize_for_logging(&ready.tunnel_name),
-            remote_candidates = ?remote_candidates,
-            timeout_secs,
-            "received P2pReady; start hole punching"
+            responder = ready.responder,
+            remote_candidates = ?remote,
+            "P2P punching"
         );
+        let punched = punch(sockets, &remote, &ready.token, deadline).await;
 
-        match punch(cfg).await {
-            // ── TCP: production data-plane ────────────────────────────────────
-            HolePunchResult::Tcp(stream) => {
-                let tunnel_name = ready.tunnel_name.clone();
-
-                if tunnel_name.is_empty() {
-                    tracing::warn!(
-                        token = %sanitize_for_logging(&ready.token),
-                        "P2P TCP punch succeeded but P2pReady.tunnel_name is empty \
-                         (old server?); keeping relay mode"
-                    );
-                    return Ok(());
-                }
-
-                let local_addr = self
-                    .tunnels
-                    .service_of(&tunnel_name)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "P2P TCP: tunnel '{}' not found in client config \
-                             or has no service address; keeping relay mode",
-                            tunnel_name
-                        )
-                    })?;
-
+        if ready.responder {
+            let Some((sock, peer)) = punched else {
                 tracing::info!(
-                    token = %sanitize_for_logging(&ready.token),
-                    tunnel = %sanitize_for_logging(&tunnel_name),
-                    %local_addr,
-                    "P2P TCP hole punch succeeded; attaching to local backend"
+                    tunnel = %sanitize_for_logging(&ready.tunnel_name),
+                    "P2P punch failed; visitor will fall back or retry"
                 );
-
-                run_p2p_tcp_session(stream, &local_addr, &tunnel_name).await
+                return Ok(());
+            };
+            if self.p2p_responder_channels.load(Ordering::SeqCst) >= MAX_P2P_RESPONDER_CHANNELS {
+                tracing::warn!("refusing P2P channel: responder channel cap reached");
+                return Ok(());
             }
-
-            // ── UDP: production data-plane (KCP reliable layer) ───────────────
-            HolePunchResult::Udp(sock) => {
-                let tunnel_name = ready.tunnel_name.clone();
-
-                // ① Empty tunnel_name — old server did not propagate it.
-                if tunnel_name.is_empty() {
-                    tracing::warn!(
-                        token = %sanitize_for_logging(&ready.token),
-                        "P2P UDP punch succeeded but P2pReady.tunnel_name is empty \
-                         (old server?); keeping relay mode"
-                    );
-                    return Ok(());
-                }
-
-                // ② Look up local UDP backend address from config.
-                let local_addr: SocketAddr = self
-                    .tunnels
-                    .service_of(&tunnel_name)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "P2P UDP: tunnel '{}' not found in client config \
-                             or has no service address; keeping relay mode",
-                            tunnel_name
-                        )
-                    })
-                    .and_then(|s| {
-                        s.parse().map_err(|e| {
-                            anyhow!(
-                                "P2P UDP: invalid service address '{}' for tunnel '{}': {}",
-                                s, tunnel_name, e
-                            )
-                        })
-                    })?;
-
-                tracing::info!(
-                    token = %sanitize_for_logging(&ready.token),
-                    tunnel = %sanitize_for_logging(&tunnel_name),
-                    %local_addr,
-                    "P2P UDP hole punch succeeded; attaching to local backend via KCP"
-                );
-
-                // ③ Establish KCP session and splice streams.
-                run_p2p_udp_session(sock, local_addr, &tunnel_name).await
-            }
-
-            // ── Hole-punch timed out / all candidates failed ──────────────────
-            HolePunchResult::Failed => {
-                tracing::info!(
-                    token        = %sanitize_for_logging(&ready.token),
-                    tunnel       = %sanitize_for_logging(&ready.tunnel_name),
-                    timeout_secs,
-                    "P2P hole punch timed out or all candidates failed; keeping relay mode"
-                );
-                Ok(())
-            }
-        }
-    }
-
-    // ── P2P helpers ───────────────────────────────────────────────────────────
-
-    async fn collect_local_p2p_candidates(&self) -> Vec<SocketAddr> {
-        let stun_servers = self.cfg.p2p_stun_servers();
-        if stun_servers.is_empty() {
-            tracing::debug!("no STUN servers configured; using local-only P2P candidates");
-        }
-        let opts = StunQueryOptions {
-            servers: stun_servers,
-            timeout: Duration::from_secs(self.effective_p2p_timeout_secs()),
-        };
-        query_public_addrs(opts).await
-    }
-
-    fn select_remote_candidates(&self, ready: &P2pReady) -> Vec<SocketAddr> {
-        let raw = if self.is_p2p_initiator(ready) {
-            &ready.responder_candidates
+            let protocol = self
+                .tunnels
+                .protocol_of(&ready.tunnel_name)
+                .unwrap_or_default();
+            let service = self
+                .tunnels
+                .service_of(&ready.tunnel_name)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "P2P tunnel '{}' has no local service address",
+                        ready.tunnel_name
+                    )
+                })?;
+            tracing::info!(
+                tunnel = %sanitize_for_logging(&ready.tunnel_name),
+                %peer,
+                "P2P punch succeeded; serving direct channel"
+            );
+            self.p2p_responder_channels.fetch_add(1, Ordering::SeqCst);
+            let result = serve_responder(
+                sock,
+                &ready.tunnel_name,
+                &protocol,
+                &service,
+                Instant::now() + self.p2p_budget(),
+                self.cancel.clone(),
+            )
+            .await;
+            self.p2p_responder_channels.fetch_sub(1, Ordering::SeqCst);
+            result
         } else {
-            &ready.initiator_candidates
-        };
-        parse_candidates(raw)
+            let result = match punched {
+                Some((sock, peer)) => {
+                    let visitor = {
+                        let pending = self.p2p_pending.lock().await;
+                        pending.get(&ready.token).map(|p| p.visitor.clone())
+                    };
+                    match visitor {
+                        Some(visitor) => {
+                            tracing::info!(
+                                visitor = %visitor.name,
+                                %peer,
+                                "P2P punch succeeded; opening direct channel"
+                            );
+                            connect_initiator(
+                                sock,
+                                peer,
+                                &visitor.tunnel_name,
+                                visitor.protocol.trim(),
+                                deadline,
+                                self.cancel.clone(),
+                            )
+                            .await
+                        }
+                        None => Err(anyhow!("P2P negotiation already ended")),
+                    }
+                }
+                None => Err(anyhow!(
+                    "P2P hole punch failed within {:?} (NAT may be symmetric)",
+                    self.p2p_budget()
+                )),
+            };
+            self.complete_p2p_pending(&ready.token, result).await;
+            Ok(())
+        }
     }
+}
 
-    fn is_p2p_initiator(&self, ready: &P2pReady) -> bool {
-        self.session_id < ready.initiator_observed_addr
-    }
+/// The peer's candidate list for our role. Role comes from the
+/// broker's `responder` flag on our copy of `P2pReady` — never
+/// derived from session ids or addresses (the old comparison
+/// could make both sides punch toward their own candidates).
+fn select_remote_candidates(ready: &P2pReady) -> Vec<SocketAddr> {
+    let raw = if ready.responder {
+        &ready.initiator_candidates
+    } else {
+        &ready.responder_candidates
+    };
+    parse_candidates(raw)
+}
 
-    fn effective_p2p_timeout_secs(&self) -> u64 {
-        let t = self.cfg.p2p_timeout_secs();
-        if t > 0 { t as u64 } else { 10 }
+/// Both peers behind the same NAT/LAN iff the server observed
+/// them from the same public IP. Only then may private
+/// candidates be punched toward.
+fn same_lan(ready: &P2pReady) -> bool {
+    let ip = |s: &str| s.parse::<SocketAddr>().ok().map(|a| a.ip());
+    match (
+        ip(&ready.initiator_observed_addr),
+        ip(&ready.responder_observed_addr),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -1533,7 +1683,11 @@ fn hostname() -> String {
 
 fn normalize_remote_addr(server: &str, remote_addr: &str) -> String {
     if remote_addr.starts_with(':') {
-        format!("{}{}", server.split(':').next().unwrap_or(server), remote_addr)
+        format!(
+            "{}{}",
+            server.split(':').next().unwrap_or(server),
+            remote_addr
+        )
     } else {
         remote_addr.to_owned()
     }
@@ -1553,9 +1707,7 @@ fn validate_push(
     existing: Option<TunnelOrigin>,
 ) -> Result<TunnelConfig, String> {
     if !allow_server_tunnels {
-        return Err(
-            "not_allowed: this client has not enabled allowServerTunnels".into(),
-        );
+        return Err("not_allowed: this client has not enabled allowServerTunnels".into());
     }
     match existing {
         Some(TunnelOrigin::Config) => {
@@ -1570,7 +1722,10 @@ fn validate_push(
         _ => {}
     }
     let protocol = np.protocol.trim().to_ascii_lowercase();
-    if !matches!(protocol.as_str(), "tcp" | "udp" | "http" | "https" | "tcpmux") {
+    if !matches!(
+        protocol.as_str(),
+        "tcp" | "udp" | "http" | "https" | "tcpmux"
+    ) {
         return Err(format!(
             "not_allowed: unsupported tunnel protocol {:?}",
             np.protocol
@@ -1584,9 +1739,7 @@ fn validate_push(
         ));
     }
     if matches!(protocol.as_str(), "http" | "https") && np.domains.is_empty() {
-        return Err(format!(
-            "not_allowed: domains is required for {protocol}"
-        ));
+        return Err(format!("not_allowed: domains is required for {protocol}"));
     }
     if !(1..=65535).contains(&np.local_port) {
         return Err("not_allowed: localPort is required".into());
@@ -1596,17 +1749,13 @@ fn validate_push(
     }
     if protocol == "udp" {
         if np.health_check.is_some() {
-            return Err(
-                "not_allowed: healthCheck is not supported for udp tunnels".into(),
-            );
+            return Err("not_allowed: healthCheck is not supported for udp tunnels".into());
         }
         // The UDP forwarder dials a literal socket address; a
         // hostname target could never be dialled (same rule as a
         // config UDP tunnel's service).
         if np.local_ip.trim().parse::<std::net::IpAddr>().is_err() {
-            return Err(
-                "not_allowed: udp target must be an IP address, not a hostname".into(),
-            );
+            return Err("not_allowed: udp target must be an IP address, not a hostname".into());
         }
     }
     let host = if np.local_ip.trim().is_empty() {
@@ -1674,23 +1823,46 @@ fn new_tunnel_msg(p: &orbien_core::config::TunnelConfig) -> Result<Message> {
     }
     let mut msg = match p.protocol.as_str() {
         "tcp" => Message::NewTunnel(new_tunnel_base(
-            &p.name, "tcp", p.remote_port as i32,
-            &local_ip, local_port, &p.transport, p.max_connections, |_| {},
+            &p.name,
+            "tcp",
+            p.remote_port as i32,
+            &local_ip,
+            local_port,
+            &p.transport,
+            p.max_connections,
+            |_| {},
         )),
         "udp" => Message::NewTunnel(new_tunnel_base(
-            &p.name, "udp", p.remote_port as i32,
-            &local_ip, local_port, &p.transport, p.max_connections, |_| {},
+            &p.name,
+            "udp",
+            p.remote_port as i32,
+            &local_ip,
+            local_port,
+            &p.transport,
+            p.max_connections,
+            |_| {},
         )),
         // #6 slice 2: a tcpmux tunnel registers like a TCP tunnel on
         // the shared port; the server routes visitors by the prefix
         // line instead of binding a dedicated listener.
         "tcpmux" => Message::NewTunnel(new_tunnel_base(
-            &p.name, "tcpmux", p.remote_port as i32,
-            &local_ip, local_port, &p.transport, p.max_connections, |_| {},
+            &p.name,
+            "tcpmux",
+            p.remote_port as i32,
+            &local_ip,
+            local_port,
+            &p.transport,
+            p.max_connections,
+            |_| {},
         )),
         "http" => Message::NewTunnel(new_tunnel_base(
-            &p.name, "http", 0, &local_ip, local_port,
-            &p.transport, p.max_connections,
+            &p.name,
+            "http",
+            0,
+            &local_ip,
+            local_port,
+            &p.transport,
+            p.max_connections,
             |np| {
                 np.domains = p.domains.clone();
                 np.locations = p.locations.clone();
@@ -1701,9 +1873,16 @@ fn new_tunnel_msg(p: &orbien_core::config::TunnelConfig) -> Result<Message> {
             },
         )),
         "https" => Message::NewTunnel(new_tunnel_base(
-            &p.name, "https", 0, &local_ip, local_port,
-            &p.transport, p.max_connections,
-            |np| { np.domains = p.domains.clone(); },
+            &p.name,
+            "https",
+            0,
+            &local_ip,
+            local_port,
+            &p.transport,
+            p.max_connections,
+            |np| {
+                np.domains = p.domains.clone();
+            },
         )),
         other => {
             return Err(anyhow!(
@@ -1823,14 +2002,11 @@ mod tests {
             // cancel token that is never triggered — the P2P future runs to
             // completion (immediately returning Err) and the fallback branch fires.
             let cancel = CancellationToken::new();
-            run_p2p_task_with_cancel(
-                cancel,
-                async {
-                    Err(anyhow!(
-                        "P2P UDP: KCP connect failed for tunnel 'demo': connect timeout"
-                    ))
-                },
-            )
+            run_p2p_task_with_cancel(cancel, async {
+                Err(anyhow!(
+                    "P2P UDP: KCP connect failed for tunnel 'demo': connect timeout"
+                ))
+            })
             .await;
             let _ = continued_tx.send(());
         });
@@ -1951,7 +2127,7 @@ mod tests {
     /// # Core invariant
     ///
     /// When a TCP P2P session is in flight (simulated here as a permanently
-    /// pending future that models an active `run_p2p_tcp_session` call) and
+    /// pending future that models an active `the P2P channel task` call) and
     /// `CancellationToken::cancel()` is triggered, `run_p2p_task_with_cancel`
     /// MUST:
     ///   1. Exit promptly — the cancel branch in `select!` fires before the
@@ -1970,7 +2146,7 @@ mod tests {
     ///
     /// # Why `pending()` is correct here
     ///
-    /// A live `run_p2p_tcp_session` call requires a real TCP stream and a real
+    /// A live `the P2P channel task` call requires a real TCP stream and a real
     /// backend — introducing those would make this a data-plane integration
     /// test, not a control-flow test.  `pending::<Result<()>>()` faithfully
     /// models "the TCP session is running and has not yet returned" without
@@ -2005,7 +2181,7 @@ mod tests {
         //
         // `std::future::pending::<Result<()>>()` models an active TCP P2P
         // session that has not yet returned — equivalent to what
-        // `run_p2p_tcp_session(stream, backend_addr, tunnel_name)` looks like
+        // `the P2P channel task(stream, backend_addr, tunnel_name)` looks like
         // from `run_p2p_task_with_cancel`'s perspective while the session is
         // relaying data.  The cancel branch is the only exit path.
         let task = tokio::spawn(async move {
@@ -2073,16 +2249,26 @@ mod tests {
         assert!(err.contains("allowServerTunnels"), "{err}");
         // A config-owned name can neither be created nor replaced.
         for action in [PushAction::Create, PushAction::Replace] {
-            let err = validate_push(true, action, &np("web"), Some(TunnelOrigin::Config))
-                .unwrap_err();
+            let err =
+                validate_push(true, action, &np("web"), Some(TunnelOrigin::Config)).unwrap_err();
             assert!(err.starts_with("not_allowed:"), "{err}");
         }
         // Create over a pushed name conflicts; replace is fine.
-        let err = validate_push(true, PushAction::Create, &np("web"), Some(TunnelOrigin::Pushed))
-            .unwrap_err();
+        let err = validate_push(
+            true,
+            PushAction::Create,
+            &np("web"),
+            Some(TunnelOrigin::Pushed),
+        )
+        .unwrap_err();
         assert!(err.starts_with("already_exists:"), "{err}");
-        let cfg = validate_push(true, PushAction::Replace, &np("web"), Some(TunnelOrigin::Pushed))
-            .unwrap();
+        let cfg = validate_push(
+            true,
+            PushAction::Replace,
+            &np("web"),
+            Some(TunnelOrigin::Pushed),
+        )
+        .unwrap();
         assert_eq!(cfg.service, "127.0.0.1:8080");
         assert!(cfg.plugin.is_none(), "a push must never carry a plugin");
         // Fresh create accepted; empty local ip means loopback.
@@ -2111,5 +2297,40 @@ mod tests {
         bad.protocol = "udp".into();
         bad.health_check = Some(Default::default());
         assert!(validate_push(true, PushAction::Create, &bad, None).is_err());
+    }
+
+    /// #7: role comes from the broker's responder flag, so the
+    /// two copies of one P2pReady select opposite candidate
+    /// lists regardless of session ids / addresses.
+    #[test]
+    fn p2p_roles_select_opposite_candidates() {
+        let base = P2pReady {
+            token: "tok".into(),
+            initiator_candidates: "8.8.8.8:1000".into(),
+            responder_candidates: "8.8.4.4:2000".into(),
+            initiator_observed_addr: "203.0.113.1:5000".into(),
+            responder_observed_addr: "203.0.113.2:6000".into(),
+            tunnel_name: "ssh".into(),
+            responder: false,
+        };
+        let mut responder_copy = base.clone();
+        responder_copy.responder = true;
+        assert_eq!(
+            select_remote_candidates(&base),
+            vec!["8.8.4.4:2000".parse::<SocketAddr>().unwrap()],
+            "initiator punches toward responder candidates"
+        );
+        assert_eq!(
+            select_remote_candidates(&responder_copy),
+            vec!["8.8.8.8:1000".parse::<SocketAddr>().unwrap()],
+            "responder punches toward initiator candidates"
+        );
+        assert!(!same_lan(&base));
+        let mut lan = base.clone();
+        lan.responder_observed_addr = "203.0.113.1:6000".into();
+        assert!(same_lan(&lan), "same observed IP = same NAT/LAN");
+        let mut unknown = base;
+        unknown.initiator_observed_addr = String::new();
+        assert!(!same_lan(&unknown), "unknown observed addr is not same-LAN");
     }
 }
