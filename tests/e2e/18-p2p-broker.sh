@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # E2E - 18: P2P broker authorization (#7 slice 1)
-# A crafted client (p2p_attack.py — no stock client sends P2pReq
-# yet) must not be able to pair into a stock client's tunnel
+# A crafted client (p2p_attack.py) must not be able to pair
+# into a stock client's tunnel
 # backend unless that tunnel is marked `p2p = { service = true }`.
 # Also: duplicate token / self-pairing / malformed token /
 # unknown peer rejected, old clients (no p2p-v1) never paired,

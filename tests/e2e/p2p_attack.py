@@ -11,9 +11,10 @@ tcpMux=false, plain) and asserts:
      `p2p.service` never completes: the initiator gets its
      P2pInfo, reports candidates, and no P2pReady ever arrives
      (the responder refused before reporting candidates).
-  2. A duplicate broker token is rejected (no second P2pInfo).
+  2. A duplicate broker token is rejected (P2pInfo with error,
+     no second pairing).
   3. Self-pairing, a malformed token, and an unknown peer session
-     are rejected (no P2pInfo).
+     are rejected the same way.
   4. A peer that never advertised `p2p-v1` (old client) is never
      paired and receives nothing.
   5. Pairing with a stock client whose tunnel IS marked
@@ -146,6 +147,13 @@ def p2p_req(sock, peer_sid, token, tunnel_name):
     )
 
 
+def rejected(sock, timeout=2):
+    """Broker rejection arrives as P2pInfo with a non-empty
+    error (slice 2: visitors fail fast instead of timing out)."""
+    info = wait_for(sock, TYPE_P2P_INFO, timeout)
+    return info is not None and bool(info.get("error"))
+
+
 def check(label, cond):
     if not cond:
         print(f"FAIL: {label}", file=sys.stderr)
@@ -161,7 +169,10 @@ check("server advertises p2p-v1", "p2p-v1" in server_caps)
 # 1. Unmarked tunnel on a stock client: handshake never completes.
 p2p_req(attacker, VICTIM_SID, "atk-1", "cfg")
 info = wait_for(attacker, TYPE_P2P_INFO, 5)
-check("initiator receives P2pInfo for unmarked tunnel", info is not None)
+check(
+    "initiator receives P2pInfo for unmarked tunnel",
+    info is not None and not info.get("error"),
+)
 send_msg(
     attacker,
     TYPE_P2P_ADDR,
@@ -172,33 +183,20 @@ check("unmarked tunnel: responder refuses, no P2pReady", ready is None)
 
 # 2. Duplicate token while the first pairing is still pending.
 p2p_req(attacker, VICTIM_SID, "atk-1", "cfg")
-info = wait_for(attacker, TYPE_P2P_INFO, 2)
-check("duplicate broker token rejected", info is None)
+check("duplicate broker token rejected", rejected(attacker))
 
 # 3. Self-pairing, malformed token, unknown peer.
 p2p_req(attacker, attacker_sid, "atk-self", "cfg")
-check(
-    "self-pairing rejected",
-    wait_for(attacker, TYPE_P2P_INFO, 2) is None,
-)
+check("self-pairing rejected", rejected(attacker))
 p2p_req(attacker, VICTIM_SID, "bad token!", "cfg")
-check(
-    "malformed token rejected",
-    wait_for(attacker, TYPE_P2P_INFO, 2) is None,
-)
+check("malformed token rejected", rejected(attacker))
 p2p_req(attacker, "0123456789abcdef", "atk-unknown", "cfg")
-check(
-    "unknown peer rejected",
-    wait_for(attacker, TYPE_P2P_INFO, 2) is None,
-)
+check("unknown peer rejected", rejected(attacker))
 
 # 4. Old client (no p2p-v1) is never paired and receives nothing.
 old, old_sid, _ = login("p2p-old", ["challenge-auth-v1"])
 p2p_req(attacker, old_sid, "atk-old", "cfg")
-check(
-    "old client never paired",
-    wait_for(attacker, TYPE_P2P_INFO, 2) is None,
-)
+check("old client never paired", rejected(attacker))
 check(
     "old client receives no P2pInfo",
     wait_for(old, TYPE_P2P_INFO, 1) is None,
@@ -207,7 +205,10 @@ check(
 # 5. Marked service tunnel: broker handshake completes.
 p2p_req(attacker, MARKED_SID, "atk-marked", "svc")
 info = wait_for(attacker, TYPE_P2P_INFO, 5)
-check("marked tunnel: initiator receives P2pInfo", info is not None)
+check(
+    "marked tunnel: initiator receives P2pInfo",
+    info is not None and not info.get("error"),
+)
 send_msg(
     attacker,
     TYPE_P2P_ADDR,
