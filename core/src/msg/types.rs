@@ -39,6 +39,10 @@ pub const TYPE_HEALTH_REPORT: u8 = b'Y';
 /// type byte as a read error and it reconnects in a loop, so the
 /// capability gate is a hard requirement, not a courtesy.
 pub const TYPE_PUSH_TUNNEL: u8 = b'U';
+/// Client → Server: P2P visitor status report (#7 slice 4). Sent
+/// only when the server advertised `p2p-status-v1` in `LoginResp`,
+/// so a new client never sends an unknown message to an old server.
+pub const TYPE_P2P_STATUS_REPORT: u8 = b'Z';
 
 /// Capability a client advertises in `Login` when it understands
 /// [`PushTunnel`] (#10). Advertisement means protocol support only;
@@ -63,6 +67,13 @@ pub const CAPABILITY_PUSH_TUNNEL_V1: &str = "push-tunnel-v1";
 /// P2P messages from a server that did not advertise it (an old
 /// server brokers without any of these checks).
 pub const CAPABILITY_P2P_V2: &str = "p2p-v2";
+
+/// Capability for P2P visitor status reporting (#7 slice 4): the
+/// client advertises it in `Login` (it can send
+/// [`P2pStatusReport`]) and the server advertises it in
+/// `LoginResp` (it accepts them). Each side gates on the other's
+/// advertisement, exactly like `health-report-v1`.
+pub const CAPABILITY_P2P_STATUS_V1: &str = "p2p-status-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Login {
@@ -368,6 +379,55 @@ pub struct HealthReport {
     pub state: HealthState,
 }
 
+/// P2P visitor negotiation state (#7), as reported by the client
+/// and exposed by the dashboard API. Mirrors the client's visitor
+/// state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum P2pVisitorState {
+    #[default]
+    Negotiating,
+    Direct,
+    Relay,
+    Failed,
+}
+
+impl P2pVisitorState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Negotiating => "negotiating",
+            Self::Direct => "direct",
+            Self::Relay => "relay",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Client → Server: one P2P visitor's current state (#7 slice 4).
+/// Sent on every state change, and periodically while `direct`
+/// so `rtt_ms` stays fresh and the server can age the entry out.
+/// Informational only — the server stores and displays it, it
+/// never gates traffic on it. Names are the client's own config
+/// names; the server validates their shape and caps how many
+/// visitors one session may report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct P2pStatusReport {
+    /// `[[p2p.visitors]]` entry name on the reporting client.
+    pub visitor_name: String,
+    /// Tunnel the visitor reaches on the peer.
+    #[serde(default)]
+    pub tunnel_name: String,
+    /// Session id of the peer client the visitor targets.
+    #[serde(default)]
+    pub peer_session_id: String,
+    pub state: P2pVisitorState,
+    /// Direct-channel round-trip time in milliseconds, measured
+    /// from the channel ping/pong. `None` unless `direct` and at
+    /// least one pong has come back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct UdpSocketAddr {
     pub ip: String,
@@ -539,6 +599,7 @@ pub enum Message {
     KickOut(KickOut),
     HealthReport(HealthReport),
     PushTunnel(PushTunnel),
+    P2pStatusReport(P2pStatusReport),
     // P2P
     P2pReq(P2pReq),
     P2pInfo(P2pInfo),
@@ -565,6 +626,7 @@ impl Message {
             Self::KickOut(_) => TYPE_KICK_OUT,
             Self::HealthReport(_) => TYPE_HEALTH_REPORT,
             Self::PushTunnel(_) => TYPE_PUSH_TUNNEL,
+            Self::P2pStatusReport(_) => TYPE_P2P_STATUS_REPORT,
             Self::P2pReq(_) => TYPE_P2P_REQ,
             Self::P2pInfo(_) => TYPE_P2P_INFO,
             Self::P2pAddr(_) => TYPE_P2P_ADDR,

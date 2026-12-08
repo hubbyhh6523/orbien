@@ -64,6 +64,7 @@ pub async fn write_msg<W: AsyncWrite + Unpin>(
         Message::KickOut(m) => serde_json::to_vec(m)?,
         Message::HealthReport(m) => serde_json::to_vec(m)?,
         Message::PushTunnel(m) => serde_json::to_vec(m)?,
+        Message::P2pStatusReport(m) => serde_json::to_vec(m)?,
         Message::P2pReq(m) => serde_json::to_vec(m)?,
         Message::P2pInfo(m) => serde_json::to_vec(m)?,
         Message::P2pAddr(m) => serde_json::to_vec(m)?,
@@ -134,6 +135,7 @@ pub async fn read_msg_with_limits<R: AsyncRead + Unpin, F: Fn(u8) -> u32>(
         TYPE_KICK_OUT => Message::KickOut(serde_json::from_slice(&buf)?),
         TYPE_HEALTH_REPORT => Message::HealthReport(serde_json::from_slice(&buf)?),
         TYPE_PUSH_TUNNEL => Message::PushTunnel(serde_json::from_slice(&buf)?),
+        TYPE_P2P_STATUS_REPORT => Message::P2pStatusReport(serde_json::from_slice(&buf)?),
         TYPE_P2P_REQ => Message::P2pReq(serde_json::from_slice(&buf)?),
         TYPE_P2P_INFO => Message::P2pInfo(serde_json::from_slice(&buf)?),
         TYPE_P2P_ADDR => Message::P2pAddr(serde_json::from_slice(&buf)?),
@@ -176,6 +178,7 @@ mod tests {
             Message::KickOut(m) => serde_json::to_vec(m).unwrap(),
             Message::HealthReport(m) => serde_json::to_vec(m).unwrap(),
             Message::PushTunnel(m) => serde_json::to_vec(m).unwrap(),
+            Message::P2pStatusReport(m) => serde_json::to_vec(m).unwrap(),
             Message::P2pReq(m) => serde_json::to_vec(m).unwrap(),
             Message::P2pInfo(m) => serde_json::to_vec(m).unwrap(),
             Message::P2pAddr(m) => serde_json::to_vec(m).unwrap(),
@@ -314,6 +317,25 @@ mod tests {
         assert_eq!(r.state, HealthState::Healthy);
         let bad = r#"{"tunnel_name":"web"}"#;
         assert!(serde_json::from_str::<HealthReport>(bad).is_err());
+    }
+
+    /// #7 slice 4: a status report roundtrips; a missing state is
+    /// rejected rather than defaulted.
+    #[tokio::test]
+    async fn p2p_status_report_roundtrip() {
+        roundtrip(Message::P2pStatusReport(P2pStatusReport {
+            visitor_name: "nas".into(),
+            tunnel_name: "web".into(),
+            peer_session_id: "peer-1".into(),
+            state: P2pVisitorState::Direct,
+            rtt_ms: Some(12.5),
+        }))
+        .await;
+        let r: P2pStatusReport =
+            serde_json::from_str(r#"{"visitor_name":"nas","state":"relay"}"#).unwrap();
+        assert_eq!(r.state, P2pVisitorState::Relay);
+        assert!(r.rtt_ms.is_none());
+        assert!(serde_json::from_str::<P2pStatusReport>(r#"{"visitor_name":"nas"}"#).is_err());
     }
 
     #[tokio::test]
@@ -470,6 +492,7 @@ mod tests {
             TYPE_P2P_INFO,
             TYPE_P2P_ADDR,
             TYPE_P2P_READY,
+            TYPE_P2P_STATUS_REPORT,
         ] {
             assert_eq!(max_bytes_for_type(t), 1024, "type {t}");
         }

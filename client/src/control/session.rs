@@ -1,7 +1,8 @@
 use crate::connector::{build_connector, Connector};
 use crate::control::p2p::{
-    connect_initiator, run_visitor, serve_responder, NegotiateFn, P2pChannel,
+    connect_initiator, run_visitor, serve_responder, NegotiateFn, OnP2pStatus, P2pChannel,
 };
+use crate::handle::OnP2pStatus as HandleP2pStatus;
 use crate::health::{self, CAPABILITY_HEALTH_REPORT_V1};
 use crate::sanitize::sanitize_for_logging;
 use crate::session_id;
@@ -15,8 +16,8 @@ use orbien_core::config::{
 };
 use orbien_core::msg::{
     self, CloseTunnel, HealthReport, Login, Message, MessageReadError, NewDataConn, NewTunnel,
-    NewTunnelResp, P2pAddr, P2pInfo, P2pReady, P2pReq, Ping, PushAction, PushTunnel,
-    CAPABILITY_P2P_V2, CAPABILITY_PUSH_TUNNEL_V1,
+    NewTunnelResp, P2pAddr, P2pInfo, P2pReady, P2pReq, P2pStatusReport, Ping, PushAction,
+    PushTunnel, CAPABILITY_P2P_STATUS_V1, CAPABILITY_P2P_V2, CAPABILITY_PUSH_TUNNEL_V1,
 };
 use orbien_core::p2p::{
     bind_punch_sockets, filter_remote_candidates, gather_candidates, parse_candidates, punch,
@@ -135,6 +136,13 @@ pub struct Control {
     /// marking, so acting on its `P2pInfo`/`P2pReady` would reopen
     /// the unauthenticated-attach hole this capability closes.
     p2p_supported: bool,
+    /// #7 slice 4: visitor status sink for the desktop listing,
+    /// plus the channel to the server-report forwarder. Reports
+    /// go to the server only when it advertised
+    /// `p2p-status-v1`; the desktop sink always gets them.
+    on_p2p_status: HandleP2pStatus,
+    p2p_status_tx: mpsc::Sender<P2pStatusReport>,
+    p2p_status_supported: bool,
     /// #4: probe tasks send state changes here; one forwarder task
     /// drains the channel onto the control stream.
     health_tx: mpsc::Sender<HealthReport>,
@@ -178,6 +186,7 @@ impl Control {
         parent_cancel: CancellationToken,
         on_connected: impl FnOnce(),
         on_tunnel_remote: OnTunnelRemote,
+        on_p2p_status: HandleP2pStatus,
         watch: Option<WatchCtx>,
     ) -> Result<SessionEnd> {
         let session_cancel = parent_cancel.child_token();
@@ -217,6 +226,9 @@ impl Control {
             CAPABILITY_HEALTH_REPORT_V1.to_string(),
             CAPABILITY_PUSH_TUNNEL_V1.to_string(),
             CAPABILITY_P2P_V2.to_string(),
+            // #7 slice 4: can send P2pStatusReport; only sent
+            // when the server advertises the same capability.
+            CAPABILITY_P2P_STATUS_V1.to_string(),
         ];
         // #11: prove possession of the previous session's secret when
         // resuming its id. Without a stored secret (or with a wrong one)
@@ -325,7 +337,12 @@ impl Control {
             .iter()
             .any(|c| c == CAPABILITY_HEALTH_REPORT_V1);
         let p2p_supported = resp.capabilities.iter().any(|c| c == CAPABILITY_P2P_V2);
+        let p2p_status_supported = resp
+            .capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_P2P_STATUS_V1);
         let (health_tx, health_rx) = mpsc::channel::<HealthReport>(32);
+        let (p2p_status_tx, p2p_status_rx) = mpsc::channel::<P2pStatusReport>(32);
         let ctl = Arc::new(Control {
             cfg: cfg.clone(),
             session_id: resp.session_id.clone(),
@@ -346,6 +363,9 @@ impl Control {
             on_remote_removed,
             health_supported,
             p2p_supported,
+            on_p2p_status,
+            p2p_status_tx,
+            p2p_status_supported,
             health_tx,
             health_tasks: std::sync::Mutex::new(HashMap::new()),
             p2p_pending: Mutex::new(HashMap::new()),
@@ -408,14 +428,45 @@ impl Control {
             }
         });
 
+        // #7 slice 4: same forwarder shape for visitor status.
+        let fwd = Arc::clone(&ctl);
+        let fwd_cancel = session_cancel.clone();
+        let p2p_status_fwd = tokio::spawn(async move {
+            let mut rx = p2p_status_rx;
+            loop {
+                tokio::select! {
+                    _ = fwd_cancel.cancelled() => break,
+                    msg = rx.recv() => {
+                        match msg {
+                            Some(report) => {
+                                let mut writer = fwd.writer.lock().await;
+                                if msg::write_msg(
+                                    &mut *writer,
+                                    &Message::P2pStatusReport(report),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+        });
+
         let result = ctl.clone().reader_loop().await;
         ctl.shutdown().await;
         heartbeat.abort();
         timeout_watch.abort();
         health_fwd.abort();
+        p2p_status_fwd.abort();
         let _ = heartbeat.await;
         let _ = timeout_watch.await;
         let _ = health_fwd.await;
+        let _ = p2p_status_fwd.await;
 
         match result {
             Ok(ReaderEnd::Kicked(reason)) => Ok(SessionEnd::Kicked {
@@ -1258,10 +1309,25 @@ impl Control {
                     ctl.negotiate_p2p(visitor).await
                 })
             });
+            let on_status: OnP2pStatus = {
+                let handle_sink = Arc::clone(&self.on_p2p_status);
+                let tx = self.p2p_status_tx.clone();
+                let to_server = self.p2p_status_supported;
+                Arc::new(move |report: P2pStatusReport| {
+                    handle_sink(report.clone());
+                    if to_server {
+                        // Droppable: a full queue means the
+                        // forwarder is stuck; the next periodic
+                        // report carries the same state.
+                        let _ = tx.try_send(report);
+                    }
+                })
+            };
             tokio::spawn(run_visitor(
                 visitor.clone(),
                 self.cfg.p2p.clone(),
                 negotiate,
+                on_status,
                 session_cancel.child_token(),
             ));
         }

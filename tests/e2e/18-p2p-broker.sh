@@ -6,6 +6,9 @@
 # Also: duplicate token / self-pairing / malformed token /
 # unknown peer rejected, old clients (no p2p-v2) never paired,
 # and a marked tunnel completes the broker handshake.
+# Slice 4: a real visitor then pairs with the marked tunnel and
+# its Direct state (+ RTT field shape) must show up in the
+# dashboard API as p2pVisitors on the visitor's client entry.
 set -Eeuo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$script_dir/common.sh"
@@ -15,6 +18,7 @@ DASHBOARD_PORT=49931
 ECHO_PORT=49932
 CFG_REMOTE=49933
 SVC_REMOTE=49934
+VISITOR_PORT=49935
 RW_KEY="e2e-read-write-key-0123456789abcdef0123"
 
 cat >"$RUN_DIR/server-p2p.toml" <<EOF
@@ -130,5 +134,60 @@ python3 "$script_dir/p2p_attack.py" \
 # The victim must have logged the refusal (and never punched).
 wait_log "$LOG_DIR/client-p2p-victim.log" "refusing P2P pairing" 10
 echo "PASS: victim logged the refusal"
+
+# Slice 4 status reporting: real visitor -> marked tunnel.
+# allowRelay=false + no relayAddr, so Direct is the only way the
+# state can read "direct"; stunServers=[] keeps it on local
+# interface candidates (same host).
+cat >"$RUN_DIR/client-p2p-visitor.toml" <<EOF
+server = "127.0.0.1:$SERVER_PORT"
+user = "p2p-visitor"
+
+[auth]
+type  = "token"
+token = "$E2E_TOKEN"
+
+[transport]
+tcpMux = false
+
+[transport.tls]
+insecureSkipVerify = true
+
+[p2p]
+stunServers = []
+timeoutSecs = 5
+allowRelay = false
+
+[[p2p.visitors]]
+name = "svc-remote"
+bindAddr = "127.0.0.1"
+bindPort = $VISITOR_PORT
+peerSessionId = "$sid_marked"
+tunnelName = "svc"
+secretKey = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+EOF
+start_bg "$LOG_DIR/client-p2p-visitor.log" \
+  "$BIN_DIR/orbien" -c "$RUN_DIR/client-p2p-visitor.toml"
+
+state=""
+for _ in $(seq 1 120); do
+  curl -sS -o "$body_file" \
+    -H "Authorization: Bearer $RW_KEY" \
+    "$base/api/v1/clients?pageSize=50"
+  state="$(jq -r '
+    .data.items[] | select(.user == "p2p-visitor")
+    | .p2pVisitors[]? | select(.name == "svc-remote")
+    | "\(.state) \(.tunnelName) \(.reportedSecsAgo | type)"' \
+    "$body_file" | head -1)"
+  [[ "$state" == "direct svc number" ]] && break
+  sleep 0.5
+done
+if [[ "$state" != "direct svc number" ]]; then
+  echo "p2pVisitors never reported direct (got: $state)" >&2
+  cat "$body_file" >&2
+  tail -n 40 "$LOG_DIR/client-p2p-visitor.log" >&2
+  exit 1
+fi
+echo "PASS: API p2pVisitors reports svc-remote direct"
 
 echo "18-p2p-broker: all checks passed"

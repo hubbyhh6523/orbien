@@ -196,6 +196,37 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # ── P2P direct-vs-relay benchmark (#7 slice 4, report only) ─────────────
+  # Non-blocking by design: loopback numbers are not representative
+  # of LAN/WAN (the relay hop is nearly free), so this only reports
+  # magnitudes as a smoke signal. Nothing needs this job, and the
+  # step itself is continue-on-error.
+  p2p-benchmark:
+    name: P2P benchmark (report only)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: orbien-bins
+          path: target/release
+
+      - name: Make binaries executable
+        run: chmod +x target/release/orbien target/release/orbien-server
+
+      - name: Run P2P benchmark (direct vs relay, loopback)
+        continue-on-error: true
+        env:
+          BIN_DIR: ${{ github.workspace }}/target/release
+        run: |
+          bash scripts/p2p-benchmark.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
   # ── Fuzz the ClientHello parser (#9, nightly libFuzzer, 60 s) ─────────────
   fuzz:
     name: Fuzz SNI parser

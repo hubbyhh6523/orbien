@@ -1,5 +1,5 @@
 use crate::control::{Control, SessionEnd};
-use crate::handle::{ClientStatus, OnTunnelRemote};
+use crate::handle::{ClientStatus, OnP2pStatus, OnTunnelRemote};
 use crate::sanitize::sanitize_for_logging;
 use crate::session_id;
 use crate::watch::{run_watch_loop, WatchCtx, WatchShared};
@@ -57,6 +57,7 @@ impl Service {
         mut on_log: impl FnMut(String),
         on_tunnel_remote: OnTunnelRemote,
         on_remotes_clear: Arc<dyn Fn() + Send + Sync>,
+        on_p2p_status: OnP2pStatus,
     ) -> Result<()> {
         let mut session_id = session_id::load(&self.config_path);
         if !session_id.is_empty() {
@@ -132,6 +133,7 @@ impl Service {
                     }
                 },
                 Arc::clone(&on_tunnel_remote),
+                Arc::clone(&on_p2p_status),
                 watch_rx.map(|rx| WatchCtx {
                     rx,
                     on_remote_removed: Arc::clone(&self.on_remote_removed),

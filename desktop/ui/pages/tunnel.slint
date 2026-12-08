@@ -2,14 +2,15 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { IconCloud, IconPlus } from "../icons.slint";
 import { Tr } from "../i18n.slint";
-import { TunnelRow, PushedTunnelRow } from "tunnel_parts/types.slint";
+import { TunnelRow, PushedTunnelRow, P2pVisitorRow } from "tunnel_parts/types.slint";
 import { TunnelCardGrid } from "tunnel_parts/card.slint";
 import { TunnelEditor } from "tunnel_parts/editor.slint";
 
-export { TunnelRow, PushedTunnelRow }
+export { TunnelRow, PushedTunnelRow, P2pVisitorRow }
 export component TunnelPage inherits Rectangle {
     in property <[TunnelRow]> tunnels;
     in property <[PushedTunnelRow]> pushed-tunnels;
+    in property <[P2pVisitorRow]> p2p-visitors;
     in property <int> editing-index: -1;
     in-out property <bool> editor-open: false;
     in-out property <string> edit-name: "";
@@ -33,6 +34,8 @@ export component TunnelPage inherits Rectangle {
     in-out property <string> edit-plugin-username: "";
     in-out property <string> edit-plugin-password: "";
     in-out property <int> edit-type-index: 0;
+    in-out property <bool> edit-p2p-service: false;
+    in-out property <string> edit-p2p-secret-key: "";
     in-out property <bool> show-advanced: false;
 
     callback add-clicked;
@@ -203,6 +206,70 @@ export component TunnelPage inherits Rectangle {
                         }
                     }
                 }
+
+                if root.p2p-visitors.length > 0: VerticalLayout {
+                    spacing: 8px;
+                    vertical-stretch: 0;
+                    alignment: stretch;
+
+                    Text {
+                        text: Tr.tunnel-p2p-visitors-title;
+                        color: Theme.text;
+                        font-size: 15px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: Tr.tunnel-p2p-visitors-hint;
+                        color: Theme.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    for item in root.p2p-visitors: Rectangle {
+                        background: Theme.panel;
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        vertical-stretch: 0;
+                        HorizontalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+                            alignment: stretch;
+                            Text {
+                                text: item.name;
+                                color: Theme.text;
+                                font-size: 15px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                border-radius: 3px;
+                                background: Theme.accent-soft;
+                                horizontal-stretch: 0;
+                                vertical-stretch: 0;
+                                height: 22px;
+                                y: (parent.height - self.height) / 2;
+                                HorizontalLayout {
+                                    padding-left: 7px;
+                                    padding-right: 7px;
+                                    Text {
+                                        text: item.rtt == "" ? item.state-label : item.state-label + " · " + item.rtt;
+                                        color: Theme.accent-strong;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            Text {
+                                text: item.tunnel-name + " @ " + item.peer-session-id;
+                                color: Theme.muted;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -243,6 +310,8 @@ export component TunnelPage inherits Rectangle {
                     edit-plugin-username <=> root.edit-plugin-username;
                     edit-plugin-password <=> root.edit-plugin-password;
                     edit-type-index <=> root.edit-type-index;
+                    edit-p2p-service <=> root.edit-p2p-service;
+                    edit-p2p-secret-key <=> root.edit-p2p-secret-key;
                     show-advanced <=> root.show-advanced;
                     save-clicked => { root.save-clicked(); }
                     cancel-clicked => { root.cancel-clicked(); }

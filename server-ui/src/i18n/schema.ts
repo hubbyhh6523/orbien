@@ -246,6 +246,14 @@ export interface MessageSchema {
         unknown: string
         offline: string
     }
+    p2p: {
+        title: string
+        negotiating: string
+        direct: string
+        relay: string
+        failed: string
+        reportedAgo: string
+    }
     errors: {
         unauthorized: string
         http: string

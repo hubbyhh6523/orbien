@@ -85,3 +85,63 @@ visitor 启动后主动协商，状态机 `Negotiating → Direct / Relay`：
 - **流量不经服务端**：直连流量不计入服务端的流量统计与限流（`maxBandwidthMbps` 等运营商上限对直连无效），服务端审计也看不到直连连接。
 - **加密与认证**：直连通道经 Noise NNpsk0 握手加密（ChaChaPoly）并双向认证，临时密钥提供前向保密，之后 `secretKey` 泄露也解不开录下的旧会话。`secretKey` 保护的是直连路径：服务端仍能看到配对元数据（session id、隧道名、候选地址），也仍能拒绝或拖延配对；它不能证明对端客户端的身份超出「持有这把钥匙」——钥匙泄露等于任何人可直达后端，请按密码保管并定期轮换（两端同时改）。
 - **版本要求**：直连要求两端客户端与服务端都支持 `p2p-v2` 能力。旧版客户端（明文直连）不会被 broker 配对，不存在降级到明文的路径。
+
+## 状态上报与界面
+
+visitor 客户端会把每个 visitor 的状态上报给服务端（能力协商
+`p2p-status-v1`，两端都支持才上报；旧服务端/旧客户端不受影响，
+只是没有状态显示）：
+
+- **协商中（Negotiating）**：正在打洞/重试，应用连接会等待至多
+  `timeoutSecs` 预算。
+- **直连（Direct）**：打洞成功，流量走加密的点对点通道，不经
+  服务端。徽章旁的毫秒数是直连通道的往返时延（visitor 每 5 秒
+  ping 一次测得；刚连上、还没测到时不显示）。
+- **中继（Relay）**：打洞失败，已按 `allowRelay` 回退到经服务端
+  `remotePort` 中继，功能正常、只是慢一跳。
+- **失败（Failed）**：打洞失败且中继关闭或不可用，应用连接被
+  断开；60 秒后自动重试直连。
+
+状态在 dashboard 客户端详情页的「P2P visitor」区显示（带上报
+时间，`reportedSecsAgo`），API 是客户端列表/详情的
+`p2pVisitors` 字段（`read` key 即可读）。客户端断线后状态随
+会话清除，不会留下过期的「直连」。桌面端隧道页底部有同样的
+只读实时列表；配置页可改 STUN 服务器、`allowRelay`、
+`enableUdp` 并只读查看已配置的 visitor（visitor 本身仍在配置
+文件里定义，桌面保存不会删除它们）；隧道编辑的高级区可开关
+P2P service 标记并填写 `secretKey`（遮罩显示）。
+
+## STUN 隐私
+
+配置了 visitor 或标记了 service 的客户端会向 `stunServers`
+（默认 Cloudflare 与 Google 的公共 STUN）发送 STUN 查询，对方
+能看到你的公网 IP 与查询时间。不想用公共 STUN 就换成自建的，
+或写 `stunServers = []` 完全禁用（只用本地接口候选，同一
+局域网内足够，跨 NAT 则打不通）。没有 visitor、没标记隧道的
+客户端不发任何 P2P/STUN 包。
+
+## 密钥轮换
+
+`secretKey` 泄露或定期轮换时：生成新钥匙
+（`openssl rand -base64 32`），service 侧与所有 visitor 侧
+同时改成新钥匙并重启/重连。没有双钥匙过渡期：改了一端没改
+另一端，握手失败、直连拆除，按 `allowRelay` 回退中继或断开，
+不会降级到明文。旧钥匙录下的会话因前向保密仍解不开。
+
+## Benchmark
+
+`scripts/p2p-benchmark.sh` 在本机起一套临时的服务端 + service
+客户端 + visitor + echo 后端，对比 relay 与 direct 两条路径的
+往返时延与吞吐：
+
+```shell
+cargo build --release --locked
+bash scripts/p2p-benchmark.sh
+```
+
+注意回环（loopback）上 relay 那一跳几乎免费，数字不代表真实
+局域网/广域网——direct 甚至可能看起来不更快（KCP + 加密
+开销）。CI 里有一个非阻塞的 benchmark job 只报告回环数字作
+冒烟信号。真实对比要在局域网跑：服务端放远端
+（`SERVER_ADDR=<服务端>:9527 BENCH_EXTERNAL_SERVER=1`），此时
+relay 真的跨广域网、direct 留在本地，差距才有意义。

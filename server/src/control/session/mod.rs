@@ -15,7 +15,8 @@ use anyhow::{anyhow, Result};
 use orbien_core::config::ServerConfig;
 use orbien_core::msg::{
     self, CloseTunnel, HealthReport, HealthState, KickOut, Message, NewTunnel, NewTunnelResp,
-    Ping, Pong, PushAction, PushTunnel, CAPABILITY_PUSH_TUNNEL_V1,
+    P2pStatusReport, Ping, Pong, PushAction, PushTunnel, CAPABILITY_P2P_STATUS_V1,
+    CAPABILITY_PUSH_TUNNEL_V1,
 };
 use orbien_core::transport::DynStream;
 use std::collections::HashMap;
@@ -213,6 +214,13 @@ pub struct Control {
     /// #4: capabilities the client advertised in `Login`. Reports are
     /// accepted only when it listed `health-report-v1`.
     capabilities: Vec<String>,
+    /// #7 slice 4: latest P2P visitor status by visitor name,
+    /// with receive time for the dashboard age. Dies with the
+    /// session (the whole Control is dropped), so no stale
+    /// Direct outlives a disconnect.
+    p2p_visitors: std::sync::Mutex<HashMap<String, (P2pStatusReport, Instant)>>,
+    /// #7 slice 4: status-report rate-limit window.
+    p2p_report_window: std::sync::Mutex<(Instant, u32)>,
     /// #4, slice 2: why this session ended, as observed by the server.
     /// Noted by the heartbeat watchdog, `kick()`, or a replacing login;
     /// unset means the client closed the connection. First note wins.
@@ -310,6 +318,8 @@ impl Control {
             p2p_handler: None,
             health: Mutex::new(HealthStore::new()),
             capabilities: Vec::new(),
+            p2p_visitors: std::sync::Mutex::new(HashMap::new()),
+            p2p_report_window: std::sync::Mutex::new((Instant::now(), 0)),
             disconnect_reason: std::sync::Mutex::new(None),
             reconnect_attempt: AtomicU32::new(0),
             pre_shutdown_summaries: std::sync::Mutex::new(None),
@@ -588,6 +598,86 @@ impl Control {
         }
     }
 
+    /// #7 slice 4: whether this client negotiated visitor
+    /// status reporting.
+    pub fn supports_p2p_status(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_P2P_STATUS_V1)
+    }
+
+    /// #7 slice 4: apply a visitor status report. Informational
+    /// only — never gates traffic. Ignored unless the client
+    /// negotiated `p2p-status-v1`; names are shape-checked, the
+    /// visitor count and report rate are capped, and a bad
+    /// report is logged and dropped, never a disconnect.
+    pub fn handle_p2p_status_report(&self, report: P2pStatusReport) {
+        if !self.supports_p2p_status() {
+            if self.log_throttle.should_log() {
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    "P2P status report from a client that did not negotiate p2p-status-v1; ignoring"
+                );
+            }
+            return;
+        }
+        let name_ok = |s: &str| {
+            !s.is_empty() && s.len() <= 128 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+        };
+        if !name_ok(&report.visitor_name)
+            || (!report.tunnel_name.is_empty() && !name_ok(&report.tunnel_name))
+            || (!report.peer_session_id.is_empty() && !name_ok(&report.peer_session_id))
+            || report.rtt_ms.is_some_and(|r| !r.is_finite() || !(0.0..=600_000.0).contains(&r))
+        {
+            if self.log_throttle.should_log() {
+                tracing::warn!(session_id = %self.session_id, "ignoring malformed P2P status report");
+            }
+            return;
+        }
+        {
+            // A Direct visitor re-reports every ~10s; 240/min
+            // leaves room for many visitors plus state flaps.
+            let mut window = self
+                .p2p_report_window
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if window.0.elapsed() >= Duration::from_secs(60) {
+                *window = (Instant::now(), 0);
+            }
+            if window.1 >= 240 {
+                return;
+            }
+            window.1 += 1;
+        }
+        let mut visitors = self.p2p_visitors.lock().unwrap_or_else(|e| e.into_inner());
+        if !visitors.contains_key(&report.visitor_name) && visitors.len() >= 32 {
+            if self.log_throttle.should_log() {
+                tracing::warn!(session_id = %self.session_id, "P2P visitor status cap reached; ignoring new visitor");
+            }
+            return;
+        }
+        visitors.insert(report.visitor_name.clone(), (report, Instant::now()));
+    }
+
+    /// #7 slice 4: visitor status snapshot for the dashboard,
+    /// sorted by visitor name, with report age.
+    pub fn p2p_visitor_snapshot(&self) -> Vec<crate::dashboard::model::P2pVisitorInfo> {
+        let visitors = self.p2p_visitors.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<_> = visitors
+            .values()
+            .map(|(r, at)| crate::dashboard::model::P2pVisitorInfo {
+                name: r.visitor_name.clone(),
+                tunnel_name: r.tunnel_name.clone(),
+                peer_session_id: r.peer_session_id.clone(),
+                state: r.state.as_str().to_string(),
+                rtt_ms: r.rtt_ms,
+                reported_secs_ago: at.elapsed().as_secs(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
     /// Write a P2P broker message directly onto this client's control stream.
     /// All writes go through `self.writer` so ordering with Pong/KickOut is
     /// guaranteed without a separate channel.
@@ -841,6 +931,10 @@ impl Control {
                     .send(TunnelOp::Health(r))
                     .await
                     .map_err(|_| anyhow!("tunnel operation queue closed"))?,
+
+                // #7 slice 4: visitor status is a state update,
+                // not an error; handled inline (map insert).
+                Message::P2pStatusReport(r) => self.handle_p2p_status_report(r),
 
                 p2p_msg @ Message::P2pReq(_) | p2p_msg @ Message::P2pAddr(_) => {
                     if let Some(ref handler) = self.p2p_handler {
@@ -1200,6 +1294,38 @@ mod tests {
 
         control.shutdown().await;
         let _ = run.await;
+    }
+
+    /// #7 slice 4: status reports need the negotiated
+    /// capability, malformed names/RTT are dropped, and the
+    /// snapshot carries state + RTT + age.
+    #[tokio::test]
+    async fn p2p_status_report_gated_and_validated() {
+        use orbien_core::msg::{P2pStatusReport, P2pVisitorState, CAPABILITY_P2P_STATUS_V1};
+        let report = |name: &str, rtt: Option<f64>| P2pStatusReport {
+            visitor_name: name.into(),
+            tunnel_name: "web".into(),
+            peer_session_id: "peer".into(),
+            state: P2pVisitorState::Direct,
+            rtt_ms: rtt,
+        };
+        let (mut control, _peer) = test_control("sess-p2p-status");
+        // No capability negotiated: ignored.
+        control.handle_p2p_status_report(report("nas", Some(1.0)));
+        assert!(control.p2p_visitor_snapshot().is_empty());
+
+        Arc::get_mut(&mut control)
+            .expect("fresh control is uniquely owned")
+            .set_capabilities(vec![CAPABILITY_P2P_STATUS_V1.to_string()]);
+        control.handle_p2p_status_report(report("nas", Some(12.5)));
+        control.handle_p2p_status_report(report("bad name", Some(1.0)));
+        control.handle_p2p_status_report(report("nan", Some(f64::NAN)));
+        let snap = control.p2p_visitor_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].name, "nas");
+        assert_eq!(snap[0].state, "direct");
+        assert_eq!(snap[0].rtt_ms, Some(12.5));
+        assert_eq!(snap[0].reported_secs_ago, 0);
     }
 
     // ── #10: server push ────────────────────────────────────────────────

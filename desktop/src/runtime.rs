@@ -30,11 +30,7 @@ pub fn drain_logs() -> Vec<String> {
 
 pub fn tunnel_remotes_if_changed(
     since_gen: u64,
-) -> Option<(
-    u64,
-    std::collections::HashMap<String, String>,
-    Vec<orbien_client::PushedTunnelInfo>,
-)> {
+) -> Option<orbien_client::TunnelRemotesSnapshot> {
     handle().tunnel_remotes_if_changed(since_gen)
 }
 

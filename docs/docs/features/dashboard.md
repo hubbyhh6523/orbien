@@ -416,3 +416,12 @@ scrape_configs:
 
 > 注意：`/metrics` 与 dashboard 共用同一 Web 服务端口，且需要鉴权。抓取时需提供凭据（可通过 `basic_auth` 字段或反向代理注入）。
 
+## P2P visitor 状态
+
+配了 P2P visitor 的客户端会把每个 visitor 的状态上报服务端：
+客户端详情页的「P2P visitor」区显示协商中/直连（带往返时延）/
+中继/失败徽章与上报时间；API 客户端对象的 `p2pVisitors`
+字段是同一份数据（`read` key 可读）。客户端断线后状态清除，
+不会显示过期的直连。状态含义与直连的隐私/计量边界见 P2P
+直连隧道文档。
+

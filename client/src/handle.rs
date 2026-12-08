@@ -13,6 +13,23 @@ use tokio_util::sync::CancellationToken;
 pub(crate) type OnTunnelRemote =
     Arc<dyn Fn(String, String, Option<(String, String)>) + Send + Sync>;
 
+/// Visitor status sink (#7 slice 4): the session layer reports
+/// every P2P visitor state change (and periodic Direct RTT)
+/// here; the handle keeps the latest per visitor for the
+/// desktop's read-only listing.
+pub(crate) type OnP2pStatus =
+    Arc<dyn Fn(orbien_core::msg::P2pStatusReport) + Send + Sync>;
+
+/// Snapshot returned by [`ClientHandle::tunnel_remotes_if_changed`]:
+/// generation, remote addresses by tunnel name, live pushed
+/// tunnels, and latest P2P visitor status (#7 slice 4).
+pub type TunnelRemotesSnapshot = (
+    u64,
+    HashMap<String, String>,
+    Vec<PushedTunnelInfo>,
+    Vec<orbien_core::msg::P2pStatusReport>,
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientStatus {
     Stopped,
@@ -38,6 +55,10 @@ struct TunnelRemoteState {
     /// Live server-pushed tunnels by name (#10), for the desktop's
     /// read-only listing. Cleared with the remotes on disconnect.
     pushed: HashMap<String, PushedTunnelInfo>,
+    /// Latest P2P visitor status by visitor name (#7 slice 4),
+    /// for the desktop's read-only listing. Cleared with the
+    /// remotes on disconnect.
+    p2p_visitors: HashMap<String, orbien_core::msg::P2pStatusReport>,
 }
 
 struct Inner {
@@ -105,7 +126,7 @@ impl ClientHandle {
     pub fn tunnel_remotes_if_changed(
         &self,
         since_gen: u64,
-    ) -> Option<(u64, HashMap<String, String>, Vec<PushedTunnelInfo>)> {
+    ) -> Option<TunnelRemotesSnapshot> {
         let g = self
             .inner
             .tunnel_remotes
@@ -116,7 +137,10 @@ impl ClientHandle {
         }
         let mut pushed: Vec<PushedTunnelInfo> = g.pushed.values().cloned().collect();
         pushed.sort_by(|a, b| a.name.cmp(&b.name));
-        Some((g.gen, g.by_name.clone(), pushed))
+        let mut visitors: Vec<orbien_core::msg::P2pStatusReport> =
+            g.p2p_visitors.values().cloned().collect();
+        visitors.sort_by(|a, b| a.visitor_name.cmp(&b.visitor_name));
+        Some((g.gen, g.by_name.clone(), pushed, visitors))
     }
 
     pub fn clear_tunnel_remotes(&self) {
@@ -127,6 +151,7 @@ impl ClientHandle {
             .unwrap_or_else(|e| e.into_inner());
         g.by_name.clear();
         g.pushed.clear();
+        g.p2p_visitors.clear();
         g.gen = g.gen.wrapping_add(1);
     }
 
@@ -141,6 +166,31 @@ impl ClientHandle {
         let removed_remote = g.by_name.remove(name).is_some();
         let removed_pushed = g.pushed.remove(name).is_some();
         if removed_remote || removed_pushed {
+            g.gen = g.gen.wrapping_add(1);
+        }
+    }
+
+    fn set_p2p_status(&self, report: orbien_core::msg::P2pStatusReport) {
+        if report.visitor_name.is_empty() {
+            return;
+        }
+        let mut g = self
+            .inner
+            .tunnel_remotes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let changed = match g.p2p_visitors.get(&report.visitor_name) {
+            Some(old) => {
+                old.state != report.state
+                    || old.tunnel_name != report.tunnel_name
+                    || old.peer_session_id != report.peer_session_id
+                    || old.rtt_ms.map(|r| (r * 10.0) as i64)
+                        != report.rtt_ms.map(|r| (r * 10.0) as i64)
+            }
+            None => true,
+        };
+        g.p2p_visitors.insert(report.visitor_name.clone(), report);
+        if changed {
             g.gen = g.gen.wrapping_add(1);
         }
     }
@@ -251,6 +301,10 @@ impl ClientHandle {
                     let h = self.clone();
                     Arc::new(move || h.clear_tunnel_remotes())
                 },
+                {
+                    let h = self.clone();
+                    Arc::new(move |report| h.set_p2p_status(report))
+                },
             )
             .await;
         self.clear_tunnel_remotes();
@@ -306,6 +360,10 @@ impl ClientHandle {
                     on_log,
                     on_tunnel_remote,
                     on_remotes_clear,
+                    {
+                        let h = handle.clone();
+                        Arc::new(move |report| h.set_p2p_status(report))
+                    },
                 )
                 .await;
             if let Err(e) = result {
@@ -375,7 +433,7 @@ mod tests {
             Some(("tcp".into(), "127.0.0.1:8080".into())),
         );
         h.set_tunnel_remote("cfg".into(), "h:9000".into(), None);
-        let (gen, remotes, pushed) = h.tunnel_remotes_if_changed(0).unwrap();
+        let (gen, remotes, pushed, _) = h.tunnel_remotes_if_changed(0).unwrap();
         assert_eq!(remotes.len(), 2);
         assert_eq!(pushed.len(), 1);
         assert_eq!(pushed[0].name, "web");
@@ -384,7 +442,7 @@ mod tests {
 
         // Config wins over the pushed name: no longer listed as pushed.
         h.set_tunnel_remote("web".into(), "h:18080".into(), None);
-        let (_, _, pushed) = h.tunnel_remotes_if_changed(gen).unwrap();
+        let (_, _, pushed, _) = h.tunnel_remotes_if_changed(gen).unwrap();
         assert!(pushed.is_empty());
 
         // Push again, then remove (DELETE / session end clears both).
@@ -394,8 +452,29 @@ mod tests {
             Some(("tcp".into(), "127.0.0.1:8081".into())),
         );
         h.remove_tunnel_remote("web");
-        let (_, remotes, pushed) = h.tunnel_remotes_if_changed(0).unwrap();
+        let (_, remotes, pushed, _) = h.tunnel_remotes_if_changed(0).unwrap();
         assert!(!remotes.contains_key("web"));
         assert!(pushed.is_empty());
+    }
+    #[test]
+    fn p2p_visitor_status_tracked_and_cleared() {
+        use orbien_core::msg::{P2pStatusReport, P2pVisitorState};
+        let h = ClientHandle::new();
+        h.set_p2p_status(P2pStatusReport {
+            visitor_name: "nas".into(),
+            tunnel_name: "web".into(),
+            peer_session_id: "peer".into(),
+            state: P2pVisitorState::Direct,
+            rtt_ms: Some(3.2),
+        });
+        let (gen, _, _, visitors) = h.tunnel_remotes_if_changed(0).unwrap();
+        assert_eq!(visitors.len(), 1);
+        assert_eq!(visitors[0].state, P2pVisitorState::Direct);
+        // Identical re-report does not bump the generation.
+        h.set_p2p_status(visitors[0].clone());
+        assert!(h.tunnel_remotes_if_changed(gen).is_none());
+        h.clear_tunnel_remotes();
+        let (_, _, _, visitors) = h.tunnel_remotes_if_changed(gen).unwrap();
+        assert!(visitors.is_empty());
     }
 }

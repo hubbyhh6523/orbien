@@ -88,6 +88,8 @@ fn row_to_tunnel(row: &TunnelRow) -> anyhow::Result<orbien_core::config::TunnelC
         row.plugin_password.as_str(),
         row.plugin_allow_private_targets,
         row.plugin_allowed_targets.as_str(),
+        row.p2p_service,
+        row.p2p_secret_key.as_str(),
     )
 }
 
@@ -118,6 +120,8 @@ fn tunnel_to_row(p: &orbien_core::config::TunnelConfig) -> TunnelRow {
         plugin_password: parts.plugin_password.into(),
         plugin_allow_private_targets: parts.plugin_allow_private_targets,
         plugin_allowed_targets: parts.plugin_allowed_targets.into(),
+        p2p_service: parts.p2p_service,
+        p2p_secret_key: parts.p2p_secret_key.into(),
     }
 }
 
@@ -161,6 +165,27 @@ fn apply_config_to_ui(ui: &AppWindow, cfg: &orbien_client::ClientConfig) {
     ui.set_config_quic_streams(cfg.transport.quic.max_incoming_streams.to_string().into());
     ui.set_config_allow_server_tunnels(cfg.allow_server_tunnels);
     ui.set_config_server_tunnel_allow_list(cfg.server_tunnel_allow_list.join(", ").into());
+    // #7 slice 4: [p2p] basics. Show the effective STUN list so a
+    // save writes back what is in use; clearing the field disables
+    // STUN explicitly. Visitors are read-only text (never dropped
+    // on save — see config_bridge::apply_p2p_basics).
+    ui.set_config_p2p_stun_servers(cfg.p2p.effective_stun_servers().join(", ").into());
+    ui.set_config_p2p_allow_relay(cfg.p2p.allow_relay);
+    ui.set_config_p2p_enable_udp(cfg.p2p.enable_udp);
+    ui.set_config_p2p_visitors_text(
+        cfg.p2p
+            .visitors
+            .iter()
+            .map(|v| {
+                format!(
+                    "{} → {} @ {} ({} {}:{})",
+                    v.name, v.tunnel_name, v.peer_session_id, v.protocol, v.bind_addr, v.bind_port
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into(),
+    );
     let rows: Vec<TunnelRow> = cfg.tunnels.iter().map(tunnel_to_row).collect();
     ui.set_tunnels(slint::ModelRc::new(slint::VecModel::from(rows)));
 }
@@ -183,6 +208,9 @@ fn persist_tunnels(
         ui.get_tls_enable(),
         ui.get_config_allow_server_tunnels(),
         &ui.get_config_server_tunnel_allow_list(),
+        &ui.get_config_p2p_stun_servers(),
+        ui.get_config_p2p_allow_relay(),
+        ui.get_config_p2p_enable_udp(),
         tunnels,
     )
     .map_err(|e| e.to_string())?;
@@ -225,6 +253,9 @@ fn persist_server_config(
         &ui.get_config_quic_streams(),
         ui.get_config_allow_server_tunnels(),
         &ui.get_config_server_tunnel_allow_list(),
+        &ui.get_config_p2p_stun_servers(),
+        ui.get_config_p2p_allow_relay(),
+        ui.get_config_p2p_enable_udp(),
         tunnels,
     )
     .map_err(|e| e.to_string())?;
@@ -336,6 +367,8 @@ fn reset_tunnel_form(ui: &AppWindow) {
     ui.set_tunnel_edit_plugin_username("".into());
     ui.set_tunnel_edit_plugin_password("".into());
     ui.set_tunnel_edit_type_index(0);
+    ui.set_tunnel_edit_p2p_service(false);
+    ui.set_tunnel_edit_p2p_secret_key("".into());
     ui.set_tunnel_show_advanced(false);
 }
 
@@ -365,6 +398,8 @@ fn fill_tunnel_form(ui: &AppWindow, row: &TunnelRow) {
     ui.set_tunnel_edit_plugin_host_rewrite(row.plugin_host_rewrite.clone());
     ui.set_tunnel_edit_plugin_username(row.plugin_username.clone());
     ui.set_tunnel_edit_plugin_password(row.plugin_password.clone());
+    ui.set_tunnel_edit_p2p_service(row.p2p_service);
+    ui.set_tunnel_edit_p2p_secret_key(row.p2p_secret_key.clone());
     ui.set_tunnel_show_advanced(false);
 }
 
@@ -465,6 +500,12 @@ fn collect_tunnel_form(ui: &AppWindow) -> TunnelRow {
         // from the row being edited.
         plugin_allow_private_targets: false,
         plugin_allowed_targets: "".into(),
+        p2p_service: !plugin && !is_socks5 && ui.get_tunnel_edit_p2p_service(),
+        p2p_secret_key: if plugin || is_socks5 {
+            "".into()
+        } else {
+            ui.get_tunnel_edit_p2p_secret_key()
+        },
     }
 }
 
@@ -770,6 +811,9 @@ fn main() -> Result<(), slint::PlatformError> {
                             &ui.get_config_quic_streams(),
                             ui.get_config_allow_server_tunnels(),
                             &ui.get_config_server_tunnel_allow_list(),
+                            &ui.get_config_p2p_stun_servers(),
+                            ui.get_config_p2p_allow_relay(),
+                            ui.get_config_p2p_enable_udp(),
                             tunnels,
                         )
                         .map_err(|e| e.to_string())
@@ -828,7 +872,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
             {
                 let mut gen = remotes_gen.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((next_gen, map, pushed)) = runtime::tunnel_remotes_if_changed(*gen) {
+                if let Some((next_gen, map, pushed, visitors)) =
+                    runtime::tunnel_remotes_if_changed(*gen)
+                {
                     *gen = next_gen;
                     apply_tunnel_remotes(&ui, &map);
                     let rows: Vec<PushedTunnelRow> = pushed
@@ -841,6 +887,23 @@ fn main() -> Result<(), slint::PlatformError> {
                         })
                         .collect();
                     ui.set_pushed_tunnels(slint::ModelRc::new(slint::VecModel::from(rows)));
+                    // #7 slice 4: live P2P visitor status (read-only).
+                    let loc = locale_of(&ui);
+                    let rows: Vec<P2pVisitorRow> = visitors
+                        .iter()
+                        .map(|v| P2pVisitorRow {
+                            name: v.visitor_name.clone().into(),
+                            tunnel_name: v.tunnel_name.clone().into(),
+                            peer_session_id: v.peer_session_id.clone().into(),
+                            state_label: i18n::p2p_state_label(loc, v.state.as_str()).into(),
+                            rtt: v
+                                .rtt_ms
+                                .map(|r| format!("{r:.1} ms"))
+                                .unwrap_or_default()
+                                .into(),
+                        })
+                        .collect();
+                    ui.set_p2p_visitors(slint::ModelRc::new(slint::VecModel::from(rows)));
                 }
             }
 
@@ -1327,6 +1390,12 @@ fn wire_tunnel_and_config(
             ui.set_config_quic_streams("100000".into());
             ui.set_config_allow_server_tunnels(false);
             ui.set_config_server_tunnel_allow_list("".into());
+            ui.set_config_p2p_stun_servers(
+                orbien_core::config::DEFAULT_STUN_SERVERS.join(", ").into(),
+            );
+            ui.set_config_p2p_allow_relay(true);
+            ui.set_config_p2p_enable_udp(true);
+            ui.set_config_p2p_visitors_text("".into());
             ui.set_config_show_advanced(false);
             match config_bridge::default_config_path() {
                 Ok(p) => {

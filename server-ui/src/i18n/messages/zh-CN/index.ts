@@ -248,6 +248,14 @@ const zhCN: MessageSchema = {
         unknown: '未知',
         offline: '离线',
     },
+    p2p: {
+        title: 'P2P visitor',
+        negotiating: '协商中',
+        direct: '直连',
+        relay: '中继',
+        failed: '失败',
+        reportedAgo: '{n} 秒前上报',
+    },
     errors: {
         unauthorized: '未授权，请检查 dashboard.user / password',
         http: '{status} {statusText}',

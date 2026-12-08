@@ -130,6 +130,23 @@ components:
         connectedSecs: { type: integer, description: Seconds since the client connected. }
         status: { type: string, description: '"online", or "offline" for retained records.' }
         reconnectCount: { type: integer, description: Total reconnects ever recorded for this client (uncapped; the history list keeps the last 100). }
+        p2pVisitors:
+          type: array
+          description: "P2P visitors this client last reported (#7); empty when offline or no visitors configured. Status dies with the session."
+          items: { $ref: '#/components/schemas/P2pVisitorInfo' }
+    P2pVisitorInfo:
+      type: object
+      required: [name, tunnelName, peerSessionId, state, reportedSecsAgo]
+      properties:
+        name: { type: string, description: Visitor entry name on the reporting client. }
+        tunnelName: { type: string, description: Tunnel the visitor reaches on the peer. }
+        peerSessionId: { type: string, description: Session id of the peer client. }
+        state:
+          type: string
+          enum: [negotiating, direct, relay, failed]
+          description: "Visitor negotiation state as last reported by the client."
+        rttMs: { type: number, description: "Direct-channel round-trip time in milliseconds; absent unless direct and measured." }
+        reportedSecsAgo: { type: integer, description: Seconds since the server received this report. }
     TunnelInfo:
       type: object
       required: [name, type, remoteAddr, localAddr, sessionId, status, origin, health, todayTrafficIn, todayTrafficOut, totalTrafficIn, totalTrafficOut, connectionsTotal, activeConnections]
@@ -882,6 +899,7 @@ paths:
                       connectedSecs: 3600
                       status: online
                       reconnectCount: 2
+                      p2pVisitors: []
         '401': { $ref: '#/components/responses/Unauthorized' }
   /api/v1/clients/{session_id}:
     get:

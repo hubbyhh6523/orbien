@@ -54,6 +54,11 @@ fn msg_fmt(locale: Locale, key: &str, replacements: &[(&str, &str)]) -> String {
     s
 }
 
+/// #7 slice 4: localized P2P visitor state for the live status rows.
+pub fn p2p_state_label(locale: Locale, state: &str) -> String {
+    msg(locale, &format!("p2p-state-{state}"))
+}
+
 pub fn running_label_zero(locale: Locale) -> String {
     msg(locale, "msg.running-label-zero")
 }
