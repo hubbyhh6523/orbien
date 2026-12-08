@@ -150,7 +150,9 @@ start_bg "$WORK/visitor.log" "$BIN_DIR/orbien" -c "$WORK/visitor.toml"
 # above, so echo via the visitor can only be the direct channel).
 direct_ok=0
 for _ in $(seq 1 60); do
-  if grep -q "state=Direct" "$WORK/visitor.log" 2>/dev/null; then
+  # Log lines carry ANSI color codes around the field names,
+  # so match loosely.
+  if grep -Eq "state[^A-Za-z]*Direct" "$WORK/visitor.log" 2>/dev/null; then
     direct_ok=1; break
   fi
   sleep 0.5
