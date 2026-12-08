@@ -71,21 +71,21 @@ const KIND_PING: u8 = 5;
 const KIND_PONG: u8 = 6;
 
 fn kcp_config() -> kcp_tokio::KcpConfig {
-    // The kcp-tokio defaults (snd_wnd 32, 40ms update interval)
-    // cap a channel at well under 1 MB/s — measured 0.28 MB/s on
-    // loopback by scripts/p2p-benchmark.sh (#7 slice 4), which
-    // would make "direct" slower than relay on any real network.
-    // A 1024-segment window (~1.2 MB at this MTU) with fast
-    // nodelay removes that ceiling; memory stays bounded by the
-    // window, and responder channels are capped at 8 per client.
-    kcp_tokio::KcpConfig {
-        mtu: KCP_MTU,
-        snd_wnd: 1024,
-        rcv_wnd: 1024,
-        nodelay: kcp_tokio::config::NodeDelayConfig::fast(),
-        keep_alive: Some(Duration::from_secs(5)),
-        ..kcp_tokio::KcpConfig::default()
-    }
+    // The kcp-tokio defaults cap a channel at well under 1 MB/s
+    // — measured 0.28 MB/s on loopback by
+    // scripts/p2p-benchmark.sh (#7 slice 4), which would make
+    // "direct" slower than relay on any real network. Raising
+    // the window + fast nodelay alone did not move it; the
+    // proven settings are the ones core's KCP transport already
+    // uses (stream mode, congestion control off, 2048-segment
+    // windows, 4 MiB socket buffers), so reuse them and only
+    // keep the smaller MTU (NAT/PPPoE headroom) and a keep-alive
+    // inside the channel silence limit. Memory stays bounded by
+    // the window; responder channels are capped at 8 per client.
+    let mut config = orbien_core::transport::default_kcp_config();
+    config.mtu = KCP_MTU;
+    config.keep_alive = Some(Duration::from_secs(5));
+    config
 }
 
 // ───────────────────────────────────────────────────────────────────
