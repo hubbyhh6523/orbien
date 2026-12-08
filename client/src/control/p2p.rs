@@ -718,6 +718,7 @@ pub async fn connect_initiator(
     cancel: CancellationToken,
 ) -> Result<P2pChannel> {
     use kcp_tokio::{KcpStream, UdpTransport};
+    orbien_core::transport::tune_udp_socket_buffers(&sock);
     let mut stream =
         KcpStream::connect_with_transport(Arc::new(UdpTransport::new(sock)), peer, kcp_config())
             .await
@@ -774,6 +775,7 @@ pub async fn serve_responder(
     cancel: CancellationToken,
 ) -> Result<()> {
     use kcp_tokio::{KcpListener, UdpTransport};
+    orbien_core::transport::tune_udp_socket_buffers(&sock);
     let mut listener = KcpListener::with_transport(Arc::new(UdpTransport::new(sock)), kcp_config())
         .await
         .map_err(|e| anyhow!("P2P KCP listener failed: {e}"))?;

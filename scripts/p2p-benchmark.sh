@@ -192,11 +192,18 @@ def measure(port):
         payload = b"y" * 65536
         received = [0]
         def reader():
+            next_mark = total // 4
             while received[0] < total:
                 chunk = s.recv(262144)
                 if not chunk:
                     break
                 received[0] += len(chunk)
+                if received[0] >= next_mark:
+                    # Progress marks: a stall shows up as one long
+                    # gap instead of a uniformly slow transfer.
+                    print(f"  ... {received[0]}/{total} bytes "
+                          f"at {time.perf_counter() - t0:.2f}s", flush=True)
+                    next_mark += total // 4
         th = threading.Thread(target=reader)
         t0 = time.perf_counter()
         th.start()
