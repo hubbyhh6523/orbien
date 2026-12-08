@@ -26,6 +26,9 @@ export struct TunnelRow {
     // settings made in the config file.
     plugin-allow-private-targets: bool,
     plugin-allowed-targets: string,
+    // #7 slice 4: P2P service marking + secretKey (masked in editor).
+    p2p-service: bool,
+    p2p-secret-key: string,
 }
 
 // #10: a live server-pushed tunnel, shown read-only. It is not part
@@ -35,4 +38,13 @@ export struct PushedTunnelRow {
     tunnel-type: string,
     local-addr: string,
     remote-addr: string,
+}
+
+// #7 slice 4: live P2P visitor state, shown read-only while connected.
+export struct P2pVisitorRow {
+    name: string,
+    tunnel-name: string,
+    peer-session-id: string,
+    state-label: string,
+    rtt: string,
 }

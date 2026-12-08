@@ -15,7 +15,9 @@ pub fn check_quic_client_crypto(cfg: rustls::ClientConfig) -> anyhow::Result<()>
 mod yamux_mux_test;
 mod tofu_test;
 
-pub use kcp::{accept_kcp, bind_kcp_listener, default_kcp_config, dial_kcp};
+pub use kcp::{
+    accept_kcp, bind_kcp_listener, default_kcp_config, dial_kcp, tune_udp_socket_buffers,
+};
 pub use quic::{build_client_endpoint, build_server_endpoint, quic_bi, QuicBiStream, QuicSession};
 pub use stream::{boxed_stream, AsyncStream, DynStream};
 pub use tls::{

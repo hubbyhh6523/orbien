@@ -4,6 +4,7 @@ import {useRoute, useRouter} from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
 import OsBadge from '@/components/OsBadge.vue'
 import PaginationBar from '@/components/PaginationBar.vue'
+import P2pBadge from '@/components/P2pBadge.vue'
 import PushTunnelForm from '@/components/PushTunnelForm.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import TrafficIO from '@/components/TrafficIO.vue'
@@ -405,6 +406,23 @@ onUnmounted(() => {
             v-model:page-size="pageSize"
             :total="total"
         />
+      </section>
+
+      <section v-if="client.p2pVisitors?.length" class="tunnels-panel card">
+        <div class="tunnels-header">
+          <div class="tunnels-title">
+            <h3>{{ t('p2p.title') }}</h3>
+            <span class="count">{{ client.p2pVisitors.length }}</span>
+          </div>
+        </div>
+        <ul class="reconnect-list">
+          <li v-for="v in client.p2pVisitors" :key="v.name" class="reconnect-row">
+            <span class="reconnect-time">{{ v.name }}</span>
+            <P2pBadge :state="v.state" :rtt-ms="v.rttMs"/>
+            <span class="reconnect-meta mono">{{ v.tunnelName }} @ {{ v.peerSessionId }}</span>
+            <span class="reconnect-meta">{{ t('p2p.reportedAgo', {n: v.reportedSecsAgo}) }}</span>
+          </li>
+        </ul>
       </section>
 
       <PushTunnelForm

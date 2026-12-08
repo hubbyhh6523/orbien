@@ -156,6 +156,9 @@ impl Service {
                     // not opt in. A client that does not see this
                     // ignores P2P messages entirely.
                     orbien_core::msg::CAPABILITY_P2P_V2.to_string(),
+                    // #7 slice 4: this server accepts visitor
+                    // status reports for the dashboard.
+                    orbien_core::msg::CAPABILITY_P2P_STATUS_V1.to_string(),
                 ],
             }),
         )

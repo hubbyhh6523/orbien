@@ -20,6 +20,20 @@ pub fn default_kcp_config() -> KcpConfig {
         .socket_buffer_size(4 * 1024 * 1024)
 }
 
+/// Best-effort 4 MiB UDP socket buffers. KCP emits a whole
+/// window as one burst; with default OS buffers (~200 KiB) most
+/// of a burst is dropped at the receiver and throughput
+/// collapses into retransmission pacing. `socket_buffer_size`
+/// in `KcpConfig` is not applied by kcp-tokio to a
+/// caller-provided transport, so callers that bring their own
+/// socket (P2P hole-punch) tune it here. Capped by the OS
+/// (rmem_max/wmem_max) — still strictly better than default.
+pub fn tune_udp_socket_buffers(socket: &tokio::net::UdpSocket) {
+    let sock = socket2::SockRef::from(socket);
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+}
+
 pub async fn dial_kcp(addr: SocketAddr) -> Result<DynStream> {
     let stream = KcpStream::connect(addr, default_kcp_config())
         .await

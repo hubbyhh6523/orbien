@@ -119,6 +119,31 @@ pub struct ClientInfo {
     /// (uncapped; the history list itself keeps the last 100).
     #[serde(rename = "reconnectCount")]
     pub reconnect_count: u64,
+    /// #7 slice 4: P2P visitors this client last reported
+    /// (empty for offline clients and clients without visitors).
+    #[serde(rename = "p2pVisitors")]
+    pub p2p_visitors: Vec<P2pVisitorInfo>,
+}
+
+/// One P2P visitor's last reported state (#7 slice 4), as
+/// exposed on `ClientInfo`. Informational only.
+#[derive(Serialize)]
+pub struct P2pVisitorInfo {
+    pub name: String,
+    #[serde(rename = "tunnelName")]
+    pub tunnel_name: String,
+    #[serde(rename = "peerSessionId")]
+    pub peer_session_id: String,
+    /// `negotiating` / `direct` / `relay` / `failed`.
+    pub state: String,
+    /// Direct-channel RTT in milliseconds; absent unless the
+    /// visitor is `direct` and a pong has been measured.
+    #[serde(rename = "rttMs", skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f64>,
+    /// Seconds since the server received this report, so a
+    /// stale `direct` is visible as stale.
+    #[serde(rename = "reportedSecsAgo")]
+    pub reported_secs_ago: u64,
 }
 
 #[derive(Serialize)]

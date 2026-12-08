@@ -58,6 +58,9 @@ export interface ClientInfo {
     /** #4, slice 2: total reconnects ever recorded for this client.
         Absent from an old server; treat as 0. */
     reconnectCount?: number
+    /** #7 slice 4: P2P visitors this client last reported.
+        Absent from an old server; treat as []. */
+    p2pVisitors?: P2pVisitorInfo[]
     totalTrafficIn?: number
     totalTrafficOut?: number
 }
@@ -77,6 +80,20 @@ export interface ReconnectEvent {
 }
 
 export type HealthState = 'healthy' | 'unhealthy' | 'unknown' | 'offline'
+
+/** #7 slice 4: P2P visitor negotiation state. */
+export type P2pVisitorState = 'negotiating' | 'direct' | 'relay' | 'failed'
+
+export interface P2pVisitorInfo {
+    name: string
+    tunnelName: string
+    peerSessionId: string
+    state: P2pVisitorState | (string & {})
+    /** Direct-channel RTT in ms; absent unless direct + measured. */
+    rttMs?: number
+    /** Seconds since the server received this report. */
+    reportedSecsAgo: number
+}
 
 export interface TunnelInfo {
     name: string

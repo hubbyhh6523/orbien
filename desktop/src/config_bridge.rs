@@ -244,6 +244,9 @@ pub fn load_merge_tunnels(
     tls_enable: bool,
     allow_server_tunnels: bool,
     server_tunnel_allow_list: &str,
+    p2p_stun_servers: &str,
+    p2p_allow_relay: bool,
+    p2p_enable_udp: bool,
     tunnels: Vec<TunnelConfig>,
 ) -> Result<(ClientConfig, PathBuf)> {
     let path = resolve_path(config_path)?;
@@ -271,10 +274,61 @@ pub fn load_merge_tunnels(
     // silently revert a toggle the user just flipped there (#10).
     cfg.allow_server_tunnels = allow_server_tunnels;
     cfg.server_tunnel_allow_list = parse_allow_list(server_tunnel_allow_list)?;
+    // Same for the [p2p] basics on the Config page (#7 slice 4):
+    // apply the form values, keep hand-written visitors/timeout.
+    apply_p2p_basics(&mut cfg, p2p_stun_servers, p2p_allow_relay, p2p_enable_udp)?;
     let merged = merge_tunnels(&cfg.tunnels, tunnels);
+    validate_p2p_markings(&merged)?;
     cfg.tunnels = merged;
     cfg.complete();
     Ok((cfg, path))
+}
+
+/// Apply the Config page's [p2p] basics (#7 slice 4) over the loaded
+/// config: STUN server list (comma separated; empty disables STUN),
+/// allowRelay and enableUdp. Visitors and timeoutSecs have no form
+/// fields and are preserved exactly as saved (#16 merge rules).
+/// A marked tunnel with a missing/invalid secretKey is a config-load
+/// error (#7 slice 3); surface it at desktop save time instead of
+/// writing a file the client then refuses to start with. The key
+/// itself is never included in the error.
+fn validate_p2p_markings(tunnels: &[TunnelConfig]) -> Result<()> {
+    for t in tunnels {
+        if t.p2p_service() && t.p2p_secret_key().is_none() {
+            return Err(anyhow!(
+                "tunnel {:?}: P2P service needs a secretKey (base64-encoded 32 random bytes, e.g. `openssl rand -base64 32`)",
+                t.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn apply_p2p_basics(
+    cfg: &mut ClientConfig,
+    stun_servers: &str,
+    allow_relay: bool,
+    enable_udp: bool,
+) -> Result<()> {
+    let entries = split_csv(stun_servers);
+    for entry in &entries {
+        let valid = entry
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| {
+                !host.trim().is_empty()
+                    && !host.chars().any(char::is_whitespace)
+                    && port.parse::<u16>().is_ok_and(|p| p != 0)
+            });
+        if !valid {
+            return Err(anyhow!(
+                "invalid p2p.stunServers entry {entry:?}: expected host:port"
+            ));
+        }
+    }
+    cfg.p2p.stun_servers = Some(entries);
+    cfg.p2p.allow_relay = allow_relay;
+    cfg.p2p.enable_udp = enable_udp;
+    Ok(())
 }
 
 pub fn load_merge_server_fields(
@@ -302,6 +356,9 @@ pub fn load_merge_server_fields(
     quic_streams: &str,
     allow_server_tunnels: bool,
     server_tunnel_allow_list: &str,
+    p2p_stun_servers: &str,
+    p2p_allow_relay: bool,
+    p2p_enable_udp: bool,
     tunnels: Vec<TunnelConfig>,
 ) -> Result<(ClientConfig, PathBuf)> {
     let path = resolve_path(config_path)?;
@@ -366,7 +423,9 @@ pub fn load_merge_server_fields(
     cfg.transport.quic.max_incoming_streams = quic_streams.trim().parse().unwrap_or(100_000);
     cfg.allow_server_tunnels = allow_server_tunnels;
     cfg.server_tunnel_allow_list = parse_allow_list(server_tunnel_allow_list)?;
+    apply_p2p_basics(&mut cfg, p2p_stun_servers, p2p_allow_relay, p2p_enable_udp)?;
     let merged = merge_tunnels(&cfg.tunnels, tunnels);
+    validate_p2p_markings(&merged)?;
     cfg.tunnels = merged;
     cfg.complete();
 
@@ -426,14 +485,11 @@ fn merge_tunnels(old: &[TunnelConfig], form: Vec<TunnelConfig>) -> Vec<TunnelCon
             {
                 t.health_check = prev.health_check.clone();
             }
-            // #7: the P2P service marking has no form field yet;
-            // carry it over so a desktop save cannot silently
-            // un-mark (or, via a stale form value, mark) a tunnel.
-            // A plugin tunnel cannot be marked (config validation
-            // rejects it), so only carry when still plugin-free.
-            if !t.has_plugin() {
-                t.p2p = prev.p2p.clone();
-            }
+            // #7 slice 4: the P2P service marking + secretKey are
+            // form fields now, so the form value wins — including
+            // an explicit un-mark. tunnel_from_parts already drops
+            // the marking for plugin tunnels (config validation
+            // rejects a marked plugin tunnel).
             if let (Some(new_pl), Some(old_pl)) = (&mut t.plugin, &prev.plugin) {
                 if new_pl.plugin_type.eq_ignore_ascii_case(&old_pl.plugin_type) {
                     new_pl.request_headers = old_pl.request_headers.clone();
@@ -604,6 +660,8 @@ pub fn tunnel_from_parts(
     plugin_password: &str,
     plugin_allow_private_targets: bool,
     plugin_allowed_targets: &str,
+    p2p_service: bool,
+    p2p_secret_key: &str,
 ) -> Result<TunnelConfig> {
     let ty = tunnel_type.trim().to_ascii_lowercase();
     let plugin = if ty == "socks5" {
@@ -645,6 +703,14 @@ pub fn tunnel_from_parts(
         assemble_service(local_ip, local_port)?
     };
 
+    let p2p = if p2p_service && plugin.is_none() {
+        Some(orbien_core::config::TunnelP2pConfig {
+            service: true,
+            secret_key: p2p_secret_key.trim().to_string(),
+        })
+    } else {
+        None
+    };
     Ok(TunnelConfig {
         name: name.trim().into(),
         protocol,
@@ -668,10 +734,12 @@ pub fn tunnel_from_parts(
         plugin,
         // No form fields for these; merge_tunnels carries the saved
         // values over on save (#16). New tunnels start unlimited and
-        // unprobed (`unknown` health, #4), and unmarked for P2P (#7).
+        // unprobed (`unknown` health, #4).
         max_connections: 0,
         health_check: None,
-        p2p: None,
+        // #7 slice 4: service marking + secretKey are form fields
+        // (computed above; dropped for plugin tunnels).
+        p2p,
     })
 }
 
@@ -734,6 +802,12 @@ pub fn tunnel_to_parts(p: &TunnelConfig) -> TunnelParts {
         plugin_allowed_targets: socks5
             .map(|pl| pl.allowed_targets.join(", "))
             .unwrap_or_default(),
+        p2p_service: p.p2p_service(),
+        p2p_secret_key: p
+            .p2p
+            .as_ref()
+            .map(|c| c.secret_key.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -762,6 +836,8 @@ pub struct TunnelParts {
     pub plugin_password: String,
     pub plugin_allow_private_targets: bool,
     pub plugin_allowed_targets: String,
+    pub p2p_service: bool,
+    pub p2p_secret_key: String,
 }
 
 pub fn protocol_index(protocol: &str) -> i32 {
@@ -818,6 +894,8 @@ mod tests {
                     &p.plugin_password,
                     p.plugin_allow_private_targets,
                     &p.plugin_allowed_targets,
+                    p.p2p_service,
+                    &p.p2p_secret_key,
                 )
                 .unwrap()
             })
@@ -949,8 +1027,7 @@ mod tests {
             "",
             "",
             false,
-            "",
-        )
+            "", false, "")
         .unwrap()];
         let merged = merge_tunnels(&old, form);
         assert_eq!(merged[0], old[0]);
@@ -960,8 +1037,7 @@ mod tests {
     fn new_socks5_tunnel_gets_lockout_defaults() {
         let form = vec![tunnel_from_parts(
             "proxy", "socks5", "", "", "1080", "", "", "", "", "", "", "", "client", "", false, "",
-            "", "", "", "u", "p", false, "",
-        )
+            "", "", "", "u", "p", false, "", false, "")
         .unwrap()];
         let merged = merge_tunnels(&[], form);
         let pl = merged[0].plugin.as_ref().unwrap();
@@ -1013,8 +1089,7 @@ mod tests {
             "",
             "",
             false,
-            "",
-        )
+            "", false, "")
         .unwrap()];
         let merged = merge_tunnels(&old, form);
         assert_eq!(merged.len(), 1);
@@ -1056,8 +1131,7 @@ mod tests {
             "",
             "",
             false,
-            "",
-        )
+            "", false, "")
         .unwrap()];
         let merged = merge_tunnels(&old, form);
         assert_eq!(merged[0].max_connections, 0);
@@ -1197,6 +1271,9 @@ mod tests {
             "100000",
             allow_server_tunnels,
             server_tunnel_allow_list,
+            "stun.cloudflare.com:3478, stun.l.google.com:19302",
+            true,
+            true,
             Vec::new(),
         )
         .map(|(cfg, _)| cfg)
@@ -1254,8 +1331,7 @@ mod tests {
             true,
             false,
             "",
-            Vec::new(),
-        )
+            "stun.cloudflare.com:3478", true, true, Vec::new(),)
         .unwrap();
         assert_eq!(
             Path::new(&cfg.transport.tls.tofu_store_file),
@@ -1298,8 +1374,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #7: the desktop form has no [p2p] fields yet (slice 4);
-    /// a hand-written section must survive a desktop save.
+    /// #7 slice 4: the form edits [p2p] basics, but hand-written
+    /// visitors/timeoutSecs must survive a desktop save.
     #[test]
     fn save_preserves_p2p_section() {
         let dir = test_dir("p2p-section");
@@ -1327,6 +1403,89 @@ secretKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         let (loaded, _) = load_config(&path_display(&path)).unwrap();
         assert_eq!(loaded.p2p, cfg.p2p);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2p_basics_edit_preserves_visitors_and_timeout() {
+        let dir = test_dir("p2p-basics");
+        let path = dir.join("orbien.toml");
+        std::fs::write(
+            &path,
+            r#"
+server = "127.0.0.1:9527"
+[p2p]
+timeoutSecs = 7
+[[p2p.visitors]]
+name = "ssh-remote"
+bindPort = 2222
+peerSessionId = "abc123"
+tunnelName = "ssh"
+secretKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+"#,
+        )
+        .unwrap();
+        let (cfg, _) = load_merge_server_fields(
+            &path_display(&path),
+            "127.0.0.1", "9527", "token", "", 0, "1", true, true,
+            "30", "", "", "1500", "", "", "", "", "", false,
+            "10", "30", "100000", false, "",
+            "stun.example.com:3478", false, false,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(cfg.p2p.stun_servers.as_deref(), Some(&["stun.example.com:3478".to_string()][..]));
+        assert!(!cfg.p2p.allow_relay);
+        assert!(!cfg.p2p.enable_udp);
+        assert_eq!(cfg.p2p.timeout_secs, 7, "hand-written timeout survives");
+        assert_eq!(cfg.p2p.visitors.len(), 1, "hand-written visitor survives");
+        // Empty STUN field disables STUN explicitly; a malformed
+        // entry is rejected, not silently dropped.
+        let (cfg, _) = load_merge_server_fields(
+            &path_display(&path),
+            "127.0.0.1", "9527", "token", "", 0, "1", true, true,
+            "30", "", "", "1500", "", "", "", "", "", false,
+            "10", "30", "100000", false, "",
+            "", true, true,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(cfg.p2p.stun_servers, Some(Vec::new()));
+        assert!(load_merge_server_fields(
+            &path_display(&path),
+            "127.0.0.1", "9527", "token", "", 0, "1", true, true,
+            "30", "", "", "1500", "", "", "", "", "", false,
+            "10", "30", "100000", false, "",
+            "no-port-here", true, true,
+            Vec::new(),
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2p_unmark_in_form_wins_over_saved_marking() {
+        // Slice 4: marking is a form field now, so unchecking it
+        // must actually un-mark (no stale carry-over).
+        let old = vec![TunnelConfig {
+            name: "web".into(),
+            protocol: "tcp".into(),
+            service: "127.0.0.1:8080".into(),
+            remote_port: 9000,
+            p2p: Some(orbien_core::config::TunnelP2pConfig {
+                service: true,
+                secret_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            }),
+            ..Default::default()
+        }];
+        let form = vec![tunnel_from_parts(
+            "web", "tcp", "127.0.0.1", "8080", "9000", "", "", "", "", "", "",
+            "", "client", "", false, "", "", "", "", "", "", false, "",
+            false, "",
+        )
+        .unwrap()];
+        let merged = merge_tunnels(&old, form);
+        assert!(!merged[0].p2p_service(), "explicit un-mark wins");
+        assert!(merged[0].p2p.is_none());
     }
 
     #[test]
@@ -1362,8 +1521,7 @@ secretKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
             true,
             true,
             "127.0.0.1:8080",
-            Vec::new(),
-        )
+            "stun.cloudflare.com:3478", true, true, Vec::new(),)
         .unwrap();
         assert!(cfg.allow_server_tunnels);
         assert_eq!(cfg.server_tunnel_allow_list, vec!["127.0.0.1:8080"]);

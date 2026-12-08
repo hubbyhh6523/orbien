@@ -248,6 +248,14 @@ const enUS: MessageSchema = {
         unknown: 'Unknown',
         offline: 'Offline',
     },
+    p2p: {
+        title: 'P2P visitors',
+        negotiating: 'Negotiating',
+        direct: 'Direct',
+        relay: 'Relay',
+        failed: 'Failed',
+        reportedAgo: 'reported {n}s ago',
+    },
     errors: {
         unauthorized: 'Unauthorized — check dashboard.user / password',
         http: '{status} {statusText}',

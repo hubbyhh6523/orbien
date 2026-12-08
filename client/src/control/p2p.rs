@@ -31,6 +31,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use orbien_core::config::{P2pConfig, P2pVisitorConfig};
+use orbien_core::msg::{P2pStatusReport, P2pVisitorState};
 use orbien_core::p2p::crypto::{
     P2pHandshake, P2pTransport, MAX_RECORD_LEN, MAX_RECORD_PLAINTEXT, RECORD_TAG_LEN,
 };
@@ -38,7 +39,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -70,11 +71,27 @@ const KIND_PING: u8 = 5;
 const KIND_PONG: u8 = 6;
 
 fn kcp_config() -> kcp_tokio::KcpConfig {
-    kcp_tokio::KcpConfig {
-        mtu: KCP_MTU,
-        keep_alive: Some(Duration::from_secs(5)),
-        ..kcp_tokio::KcpConfig::default()
-    }
+    // The kcp-tokio defaults cap a channel at well under 1 MB/s
+    // — measured 0.28 MB/s on loopback by
+    // scripts/p2p-benchmark.sh (#7 slice 4), which would make
+    // "direct" slower than relay on any real network. Raising
+    // the window + fast nodelay alone did not move it; the
+    // proven settings are the ones core's KCP transport already
+    // uses (stream mode, congestion control off), so reuse them
+    // and only keep the smaller MTU (NAT/PPPoE headroom), a
+    // keep-alive inside the channel silence limit, and a much
+    // smaller window than core's 2048 segments: with 2048 the
+    // benchmark moved 12.6 MB in 0.37s then stalled ~64s on the
+    // tail (burst overrun -> loss recovery at max RTO). A
+    // 256-segment window (~300 KiB) still saturates a LAN RTT
+    // and keeps bursts inside socket buffers. Memory stays
+    // bounded by the window; responder channels cap at 8/client.
+    let mut config = orbien_core::transport::default_kcp_config();
+    config.mtu = KCP_MTU;
+    config.snd_wnd = 256;
+    config.rcv_wnd = 256;
+    config.keep_alive = Some(Duration::from_secs(5));
+    config
 }
 
 // ───────────────────────────────────────────────────────────────────
@@ -409,11 +426,24 @@ pub struct P2pChannel {
     next_id: Arc<AtomicU32>,
     alive: Arc<AtomicBool>,
     last_seen: Arc<Mutex<Instant>>,
+    /// #7 slice 4: when the last ping was sent (for RTT), and the
+    /// last measured round-trip in microseconds (0 = none yet).
+    last_ping: Arc<StdMutex<Option<Instant>>>,
+    rtt_micros: Arc<AtomicU64>,
 }
 
 impl P2pChannel {
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    /// Last ping/pong round-trip in milliseconds (#7 slice 4),
+    /// `None` until the first pong comes back.
+    pub fn rtt_ms(&self) -> Option<f64> {
+        match self.rtt_micros.load(Ordering::SeqCst) {
+            0 => None,
+            us => Some(us as f64 / 1000.0),
+        }
     }
 
     async fn silence(&self) -> Duration {
@@ -544,6 +574,8 @@ where
         next_id: Arc::new(AtomicU32::new(1)),
         alive: Arc::clone(&alive),
         last_seen: Arc::clone(&last_seen),
+        last_ping: Arc::new(StdMutex::new(None)),
+        rtt_micros: Arc::new(AtomicU64::new(0)),
     };
 
     // Writer: frames -> wire. Any write error kills the channel.
@@ -586,7 +618,20 @@ where
                     KIND_PING => {
                         let _ = channel.send(Frame::new(0, KIND_PONG, Vec::new())).await;
                     }
-                    KIND_PONG | KIND_HELLO => {}
+                    KIND_PONG => {
+                        if let Some(sent) = channel
+                            .last_ping
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            channel.rtt_micros.store(
+                                sent.elapsed().as_micros().max(1) as u64,
+                                Ordering::SeqCst,
+                            );
+                        }
+                    }
+                    KIND_HELLO => {}
                     KIND_OPEN => {
                         let (tx, rx) = mpsc::channel(STREAM_QUEUE);
                         let accepted = {
@@ -649,6 +694,10 @@ where
                     channel.streams.lock().await.clear();
                     break;
                 }
+                *channel
+                    .last_ping
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 if !channel.send(Frame::new(0, KIND_PING, Vec::new())).await {
                     break;
                 }
@@ -675,6 +724,7 @@ pub async fn connect_initiator(
     cancel: CancellationToken,
 ) -> Result<P2pChannel> {
     use kcp_tokio::{KcpStream, UdpTransport};
+    orbien_core::transport::tune_udp_socket_buffers(&sock);
     let mut stream =
         KcpStream::connect_with_transport(Arc::new(UdpTransport::new(sock)), peer, kcp_config())
             .await
@@ -731,6 +781,7 @@ pub async fn serve_responder(
     cancel: CancellationToken,
 ) -> Result<()> {
     use kcp_tokio::{KcpListener, UdpTransport};
+    orbien_core::transport::tune_udp_socket_buffers(&sock);
     let mut listener = KcpListener::with_transport(Arc::new(UdpTransport::new(sock)), kcp_config())
         .await
         .map_err(|e| anyhow!("P2P KCP listener failed: {e}"))?;
@@ -916,8 +967,8 @@ async fn serve_udp_stream(
 // Visitor
 // ───────────────────────────────────────────────────────────────────
 
-/// Visitor negotiation state (#7). Reported in logs now;
-/// dashboard reporting is a later slice.
+/// Visitor negotiation state (#7). Logged on change and
+/// reported to the server / desktop (#7 slice 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum P2pState {
     Negotiating,
@@ -925,6 +976,27 @@ pub enum P2pState {
     Relay,
     Failed,
 }
+
+impl P2pState {
+    fn wire(self) -> P2pVisitorState {
+        match self {
+            Self::Negotiating => P2pVisitorState::Negotiating,
+            Self::Direct => P2pVisitorState::Direct,
+            Self::Relay => P2pVisitorState::Relay,
+            Self::Failed => P2pVisitorState::Failed,
+        }
+    }
+}
+
+/// Sink for visitor status reports (#7 slice 4): the session
+/// layer forwards them to the server (when it advertised
+/// `p2p-status-v1`) and to the desktop's read-only listing.
+/// Must not block — reports are droppable.
+pub type OnP2pStatus = Arc<dyn Fn(P2pStatusReport) + Send + Sync>;
+
+/// How often a Direct visitor re-reports, so the server-side
+/// entry's age stays meaningful and RTT stays fresh.
+const STATUS_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Consecutive negotiation attempts before the visitor settles
 /// into Relay/Failed for a cooldown, then tries again.
@@ -950,6 +1022,12 @@ struct VisitorShared {
     state: Mutex<P2pState>,
     channel: Mutex<Option<P2pChannel>>,
     changed: Notify,
+    visitor: P2pVisitorConfig,
+    on_status: OnP2pStatus,
+    /// Last report sent (state + RTT bucket + when), for dedupe:
+    /// state changes always report; an unchanged state re-reports
+    /// only every [`STATUS_REPORT_INTERVAL`].
+    last_report: StdMutex<Option<(P2pState, Option<i64>, Instant)>>,
     /// A negotiation has failed at least once: app connections
     /// stop waiting for direct and use relay immediately while
     /// retries continue in the background.
@@ -965,6 +1043,29 @@ impl VisitorShared {
         }
         drop(cur);
         self.changed.notify_waiters();
+        self.report(state, None);
+    }
+
+    /// Report the current state (+ RTT while Direct) unless an
+    /// identical report went out within the report interval.
+    fn report(&self, state: P2pState, rtt_ms: Option<f64>) {
+        let bucket = rtt_ms.map(|r| (r * 10.0) as i64);
+        {
+            let mut last = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((s, b, at)) = *last {
+                if s == state && b == bucket && at.elapsed() < STATUS_REPORT_INTERVAL {
+                    return;
+                }
+            }
+            *last = Some((state, bucket, Instant::now()));
+        }
+        (self.on_status)(P2pStatusReport {
+            visitor_name: self.visitor.name.clone(),
+            tunnel_name: self.visitor.tunnel_name.clone(),
+            peer_session_id: self.visitor.peer_session_id.clone(),
+            state: state.wire(),
+            rtt_ms: if state == P2pState::Direct { rtt_ms } else { None },
+        });
     }
     async fn live_channel(&self) -> Option<P2pChannel> {
         self.channel.lock().await.clone().filter(|c| c.is_alive())
@@ -977,14 +1078,21 @@ pub async fn run_visitor(
     visitor: P2pVisitorConfig,
     global: P2pConfig,
     negotiate: NegotiateFn,
+    on_status: OnP2pStatus,
     cancel: CancellationToken,
 ) {
     let shared = Arc::new(VisitorShared {
         state: Mutex::new(P2pState::Negotiating),
         channel: Mutex::new(None),
         changed: Notify::new(),
+        visitor: visitor.clone(),
+        on_status,
+        last_report: StdMutex::new(None),
         ever_failed: AtomicBool::new(false),
     });
+    // Initial report, so the dashboard shows the visitor from
+    // the start instead of only after the first state change.
+    shared.report(P2pState::Negotiating, None);
     let relay_allowed =
         visitor.relay_allowed(global.allow_relay) && !visitor.relay_addr.trim().is_empty();
 
@@ -1026,6 +1134,7 @@ pub async fn run_visitor(
                                     if !channel.is_alive() {
                                         break;
                                     }
+                                    shared.report(P2pState::Direct, channel.rtt_ms());
                                 }
                             }
                         }

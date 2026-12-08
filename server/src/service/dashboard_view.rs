@@ -84,6 +84,7 @@ impl Service {
                     .get(&ctrl.session_id)
                     .copied()
                     .unwrap_or(0),
+                p2p_visitors: ctrl.p2p_visitor_snapshot(),
             });
             tunnels.extend(client_tunnels);
         }
@@ -108,6 +109,9 @@ impl Service {
                     .get(&rec.session_id)
                     .copied()
                     .unwrap_or(0),
+                // #7 slice 4: status dies with the session; an
+                // offline client shows no zombie Direct.
+                p2p_visitors: Vec::new(),
             });
             // #4: the tunnels this client had when it disconnected,
             // still listed but `offline` — same shape as online

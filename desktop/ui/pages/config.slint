@@ -120,6 +120,10 @@ export component ConfigPage inherits Rectangle {
     in-out property <string> config-file-path: "";
     in-out property <bool> allow-server-tunnels: false;
     in-out property <string> server-tunnel-allow-list: "";
+    in-out property <string> p2p-stun-servers: "";
+    in-out property <bool> p2p-allow-relay: true;
+    in-out property <bool> p2p-enable-udp: true;
+    in-out property <string> p2p-visitors-text: "";
     callback save-clicked;
     callback reset-clicked;
     callback reset-pin-clicked;
@@ -295,6 +299,45 @@ export component ConfigPage inherits Rectangle {
                         label: Tr.config-push-allow-list;
                         value <=> root.server-tunnel-allow-list;
                         placeholder: Tr.config-push-allow-list-hint;
+                    }
+                }
+
+                Panel {
+                    SectionTitle { text: Tr.config-p2p-title; }
+                    FormField {
+                        label: Tr.config-p2p-stun;
+                        value <=> root.p2p-stun-servers;
+                        placeholder: Tr.config-p2p-stun-hint;
+                    }
+                    SwitchRow {
+                        label: Tr.config-p2p-allow-relay;
+                        checked <=> root.p2p-allow-relay;
+                    }
+                    SwitchRow {
+                        label: Tr.config-p2p-enable-udp;
+                        checked <=> root.p2p-enable-udp;
+                    }
+                    if root.p2p-visitors-text != "": VerticalLayout {
+                        spacing: 4px;
+                        vertical-stretch: 0;
+                        Text {
+                            text: Tr.config-p2p-visitors;
+                            color: Theme.text;
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: root.p2p-visitors-text;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: Tr.config-p2p-visitors-hint;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
                     }
                 }
 

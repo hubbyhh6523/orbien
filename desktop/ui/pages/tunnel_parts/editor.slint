@@ -26,6 +26,8 @@ export component TunnelEditor inherits Rectangle {
     in-out property <string> edit-plugin-username: "";
     in-out property <string> edit-plugin-password: "";
     in-out property <int> edit-type-index: 0;
+    in-out property <bool> edit-p2p-service: false;
+    in-out property <string> edit-p2p-secret-key: "";
     in-out property <bool> show-advanced: false;
 
     private property <bool> is-tcp-udp: root.edit-type-index <= 1;
@@ -341,6 +343,42 @@ export component TunnelEditor inherits Rectangle {
                 label: Tr.proxy-protocol;
                 model: [Tr.proxy-protocol-off, "v1", "v2"];
                 current-index <=> root.edit-proxy-protocol-index;
+            }
+
+            // #7 slice 4: P2P service marking. Plugin tunnels
+            // (SOCKS5 / tls-term) cannot be marked.
+            if !root.is-socks5 && !root.use-plugin: VerticalLayout {
+                spacing: 12px;
+                vertical-stretch: 0;
+                alignment: stretch;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: Tr.tunnel-p2p-service;
+                        color: Theme.text;
+                        font-size: 13px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Switch {
+                        checked <=> root.edit-p2p-service;
+                        vertical-stretch: 0;
+                        horizontal-stretch: 0;
+                    }
+                }
+                if root.edit-p2p-service: FormField {
+                    label: Tr.tunnel-p2p-secret-key;
+                    value <=> root.edit-p2p-secret-key;
+                    placeholder: Tr.tunnel-p2p-secret-key-hint;
+                    password: true;
+                }
+                if root.edit-p2p-service: Text {
+                    text: Tr.tunnel-p2p-warn;
+                    color: Theme.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
             }
         }
     }
