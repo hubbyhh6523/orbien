@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { fetchAuthStatus, type AuthStatus } from '@/api/client'
 
 export const useAuthStore = defineStore('auth', () => {
@@ -7,6 +7,11 @@ export const useAuthStore = defineStore('auth', () => {
   // The server uses an HTTP-only session cookie as the real auth gate.
   const authenticated = ref(false)
   const username = ref('')
+  // #8: effective dashboard role from system/info. null = unknown or
+  // disableAuth; only an explicit 'viewer' hides write actions (the
+  // server 403s viewer writes regardless — this is UX, not security).
+  const role = ref<'admin' | 'viewer' | null>(null)
+  const isViewer = computed(() => role.value === 'viewer')
 
   // Server-reported capabilities — loaded once on app start / login page mount.
   const capabilities = ref<AuthStatus>({ webauthn: false, password: true, oidc: false })
@@ -24,6 +29,15 @@ export const useAuthStore = defineStore('auth', () => {
     try {
       const res = await fetch('/api/v1/system/info', { credentials: 'include' })
       authenticated.value = res.ok
+      if (res.ok) {
+        try {
+          const body = await res.json()
+          const r = body?.data?.auth?.role
+          role.value = r === 'viewer' || r === 'admin' ? r : null
+        } catch {
+          role.value = null
+        }
+      }
       return res.ok
     } catch {
       authenticated.value = false
@@ -47,12 +61,14 @@ export const useAuthStore = defineStore('auth', () => {
     if (!res.ok) throw new Error(`HTTP_${res.status}`)
     authenticated.value = true
     username.value = user
+    role.value = 'admin'
   }
 
   async function logout(): Promise<void> {
     await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {})
     authenticated.value = false
     username.value = ''
+    role.value = null
     // Reset so the next login page load re-fetches capabilities.
     capabilitiesLoaded.value = false
   }
@@ -60,6 +76,8 @@ export const useAuthStore = defineStore('auth', () => {
   return {
     authenticated,
     username,
+    role,
+    isViewer,
     capabilities,
     capabilitiesLoaded,
     loadCapabilities,

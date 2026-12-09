@@ -31,6 +31,33 @@ pub struct SystemInfo {
     pub version: String,
     pub config: SystemConfig,
     pub status: SystemStatus,
+    /// #8 slice 3: read-only auth summary for the Settings page plus
+    /// the caller's effective role (viewer UX gating). Never carries
+    /// secrets: no clientSecret, no allowedSubjects values (count
+    /// only). Viewer-safe — issuer/domains/group names are not
+    /// credentials, and the endpoint already requires authentication.
+    pub auth: AuthSummary,
+}
+
+#[derive(Serialize)]
+pub struct AuthSummary {
+    /// Enabled login methods (`dashboard.auth.methods`, resolved).
+    pub methods: Vec<String>,
+    /// Caller's role: `admin` / `viewer`; `null` under disableAuth
+    /// (loopback dev, no identity — UI treats it as admin).
+    pub role: Option<String>,
+    #[serde(rename = "oidcIssuer")]
+    pub oidc_issuer: Option<String>,
+    #[serde(rename = "oidcAllowedDomains")]
+    pub oidc_allowed_domains: Vec<String>,
+    #[serde(rename = "oidcRoleMap")]
+    pub oidc_role_map: std::collections::BTreeMap<String, String>,
+    #[serde(rename = "oidcDefaultRole")]
+    pub oidc_default_role: Option<String>,
+    #[serde(rename = "oidcAllowedSubjectCount")]
+    pub oidc_allowed_subject_count: usize,
+    #[serde(rename = "oidcSessionTtlSecs")]
+    pub oidc_session_ttl_secs: Option<u64>,
 }
 
 #[derive(Serialize)]

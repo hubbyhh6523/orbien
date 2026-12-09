@@ -1811,7 +1811,8 @@ mod tests {
         assert_eq!(json["data"]["password"], true);
 
         // Enabled: status advertises oidc (and no password form);
-        // callback without code/state is a 400, not a 404. (Start
+        // callback without code/state redirects to the login page
+        // with a coarse error code (303), not a 404. (Start
         // would fetch discovery from the fake issuer, so it is covered
         // by the mock-IdP E2E instead.)
         let state = state_with_oidc(true);
@@ -1832,6 +1833,6 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::SEE_OTHER);
     }
 }

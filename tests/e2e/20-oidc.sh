@@ -100,8 +100,10 @@ oidc_login() {
   echo "$callback_url" >"$RUN_DIR/oidc-callback-url.txt"
   cp "$jar" "$RUN_DIR/oidc-jar-pre-callback.txt"
   status="$(curl -sS -b "$jar" -c "$jar" -o "$RUN_DIR/oidc-callback-body.txt" \
-    -w '%{http_code}' "$callback_url")"
-  echo "$status"
+    -w '%{http_code} %{redirect_url}' "$callback_url")"
+  echo "${status%% *}" >"$RUN_DIR/oidc-callback-status.txt"
+  echo "${status#* }" >"$RUN_DIR/oidc-callback-location.txt"
+  echo "${status%% *}"
 }
 
 # --- Case 1: auth status advertises oidc only ---
@@ -125,6 +127,8 @@ echo "Case 2 PASS: password login 403, Basic Auth 401 under methods=[oidc]"
 jar="$RUN_DIR/oidc-admin-cookies.txt"
 code="$(oidc_login "$jar" admin)"
 [[ "$code" == "303" ]] || fail "admin callback returned $code: $(cat "$RUN_DIR/oidc-callback-body.txt")"
+loc="$(cat "$RUN_DIR/oidc-callback-location.txt")"
+[[ "$loc" == "$base/" ]] || fail "admin callback location $loc, expected $base/"
 code="$(curl -sS -b "$jar" -o /dev/null -w '%{http_code}' "$base/api/v1/system/info")"
 [[ "$code" == "200" ]] || fail "admin system/info returned $code"
 code="$(curl -sS -b "$jar" -o /dev/null -w '%{http_code}' -X DELETE \
@@ -134,10 +138,11 @@ echo "Case 3 PASS: admin group login, read 200, write 200"
 
 # --- Case 4: state replay is rejected ---
 callback_url="$(cat "$RUN_DIR/oidc-callback-url.txt")"
-code="$(curl -sS -b "$RUN_DIR/oidc-jar-pre-callback.txt" -o /dev/null \
-  -w '%{http_code}' "$callback_url")"
-[[ "$code" == "400" ]] || fail "state replay returned $code, expected 400"
-echo "Case 4 PASS: state replay rejected (400)"
+loc="$(curl -sS -b "$RUN_DIR/oidc-jar-pre-callback.txt" -o /dev/null \
+  -w '%{http_code} %{redirect_url}' "$callback_url")"
+[[ "$loc" == "303 $base/login?error=oidc_state" ]] \
+  || fail "state replay returned $loc, expected 303 to /login?error=oidc_state"
+echo "Case 4 PASS: state replay rejected (303 /login?error=oidc_state)"
 
 # --- Case 5: viewer group -> viewer session, writes 403 ---
 jar="$RUN_DIR/oidc-viewer-cookies.txt"
@@ -148,24 +153,35 @@ code="$(curl -sS -b "$jar" -o /dev/null -w '%{http_code}' "$base/api/v1/system/i
 code="$(curl -sS -b "$jar" -o /dev/null -w '%{http_code}' -X DELETE \
   "$base/api/v1/auth/sessions/nobody")"
 [[ "$code" == "403" ]] || fail "viewer write probe returned $code, expected 403"
-echo "Case 5 PASS: viewer group login, read 200, write 403"
+info_json="$(curl -fsS -b "$jar" "$base/api/v1/system/info")"
+[[ "$(jq -r .data.auth.role <<<"$info_json")" == "viewer" ]] \
+  || fail "viewer system/info auth.role != viewer: $info_json"
+[[ "$(jq -r .data.auth.oidcIssuer <<<"$info_json")" == "$issuer" ]] \
+  || fail "system/info auth.oidcIssuer != $issuer: $info_json"
+echo "Case 5 PASS: viewer group login, read 200, write 403, auth summary viewer"
 
-# --- Case 6: policy rejections (403) ---
+# --- Case 6: policy rejections (303 to login, oidc_not_allowed) ---
 for user in outsider subdomain unverified unmapped; do
   jar="$RUN_DIR/oidc-$user-cookies.txt"
   code="$(oidc_login "$jar" "$user")"
-  [[ "$code" == "403" ]] || fail "$user callback returned $code, expected 403"
+  [[ "$code" == "303" ]] || fail "$user callback returned $code, expected 303"
+  loc="$(cat "$RUN_DIR/oidc-callback-location.txt")"
+  [[ "$loc" == "$base/login?error=oidc_not_allowed" ]] \
+    || fail "$user callback location $loc, expected /login?error=oidc_not_allowed"
   code="$(curl -sS -b "$jar" -o /dev/null -w '%{http_code}' "$base/api/v1/system/info")"
   [[ "$code" == "401" ]] || fail "$user got a session (info $code)"
-  echo "Case 6 PASS: $user rejected (403, no session)"
+  echo "Case 6 PASS: $user rejected (oidc_not_allowed, no session)"
 done
 
-# --- Case 7: corrupted ID tokens (401) ---
+# --- Case 7: corrupted ID tokens (303 to login, oidc_failed) ---
 for scenario in wrong_nonce wrong_aud expired bad_sig; do
   jar="$RUN_DIR/oidc-$scenario-cookies.txt"
   code="$(oidc_login "$jar" admin "$scenario")"
-  [[ "$code" == "401" ]] || fail "$scenario callback returned $code, expected 401"
-  echo "Case 7 PASS: $scenario rejected (401)"
+  [[ "$code" == "303" ]] || fail "$scenario callback returned $code, expected 303"
+  loc="$(cat "$RUN_DIR/oidc-callback-location.txt")"
+  [[ "$loc" == "$base/login?error=oidc_failed" ]] \
+    || fail "$scenario callback location $loc, expected /login?error=oidc_failed"
+  echo "Case 7 PASS: $scenario rejected (oidc_failed)"
 done
 
 # --- Case 8: JWKS rotation — unknown kid triggers refetch ---

@@ -3,8 +3,10 @@ import { ref, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { fetchSystemHealth, fetchSystemInfo, reloadConfig } from '@/api'
 import type { HealthInfo, SystemInfo } from '@/types/api'
+import { useAuthStore } from '@/stores/auth'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 
 // ── state ──────────────────────────────────────────────────────────────
 
@@ -134,6 +136,34 @@ function formatUptime(secs: number): string {
             </div>
         </section>
 
+        <!-- ── Authentication (read-only, #8) ─────────────────────── -->
+        <section v-if="sysInfo?.auth" class="card">
+            <div class="card-header">
+                <h2>{{ t('settings.authTitle') }}</h2>
+            </div>
+            <div class="config-grid">
+                <span class="label">{{ t('settings.authMethods') }}</span>
+                <span class="value mono">{{ sysInfo.auth.methods.join(', ') || '—' }}</span>
+                <span class="label">{{ t('settings.authRole') }}</span>
+                <span class="value mono">{{ sysInfo.auth.role ?? '—' }}</span>
+                <template v-if="sysInfo.auth.oidcIssuer">
+                    <span class="label">{{ t('settings.authOidcIssuer') }}</span>
+                    <span class="value mono">{{ sysInfo.auth.oidcIssuer }}</span>
+                    <span class="label">{{ t('settings.authAllowedDomains') }}</span>
+                    <span class="value mono">{{ sysInfo.auth.oidcAllowedDomains.join(', ') || '—' }}</span>
+                    <span class="label">{{ t('settings.authRoleMap') }}</span>
+                    <span class="value mono">{{ Object.entries(sysInfo.auth.oidcRoleMap).map(([g, r]) => `${g} → ${r}`).join(', ') || '—' }}</span>
+                    <span class="label">{{ t('settings.authDefaultRole') }}</span>
+                    <span class="value mono">{{ sysInfo.auth.oidcDefaultRole ?? t('settings.authFailClosed') }}</span>
+                    <span class="label">{{ t('settings.authAllowedSubjects') }}</span>
+                    <span class="value mono">{{ sysInfo.auth.oidcAllowedSubjectCount }}</span>
+                    <span class="label">{{ t('settings.authSessionTtl') }}</span>
+                    <span class="value mono">{{ sysInfo.auth.oidcSessionTtlSecs != null ? formatUptime(sysInfo.auth.oidcSessionTtlSecs) : '—' }}</span>
+                </template>
+            </div>
+            <p v-if="auth.isViewer" class="muted-text">{{ t('settings.viewerReadOnly') }}</p>
+        </section>
+
         <!-- ── Reload config ──────────────────────────────────────── -->
         <section class="card">
             <div class="card-header">
@@ -141,7 +171,7 @@ function formatUptime(secs: number): string {
             </div>
             <p class="muted-text">{{ t('settings.reloadDesc') }}</p>
 
-            <button class="btn-primary" :disabled="reloading" @click="doReload">
+            <button v-if="!auth.isViewer" class="btn-primary" :disabled="reloading" @click="doReload">
                 <svg v-if="reloading" class="icon spinning" viewBox="0 0 24 24" fill="none"
                      stroke="currentColor" stroke-width="2">
                     <path d="M21 12a9 9 0 1 1-6.219-8.56"/>

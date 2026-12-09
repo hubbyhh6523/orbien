@@ -99,9 +99,9 @@ describe('router – route definitions', () => {
     expect(route?.redirect).toBeUndefined()
   })
 
-  it('total number of registered routes is 7', async () => {
+  it('total number of registered routes is 8', async () => {
     const router = await makeRouter()
-    expect(router.getRoutes().length).toBe(7)
+    expect(router.getRoutes().length).toBe(8)
   })
 
   it('only /login has meta.public=true', async () => {

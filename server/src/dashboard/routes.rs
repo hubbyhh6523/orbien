@@ -1,11 +1,12 @@
 use super::audit::{self, AuditActor};
-use super::{auth_routes, oidc};
+use super::auth::{AuthInfo, Role};
 use super::model::{
-    ApiResponse, ClientInfo, ConfigReloadResp, ConnectionInfo, Page, PushTunnelResp,
+    ApiResponse, AuthSummary, ClientInfo, ConfigReloadResp, ConnectionInfo, Page, PushTunnelResp,
     SystemConfig, SystemInfo, SystemStats, SystemStatus, TunnelInfo, TunnelTrafficPoint,
     TunnelTrafficResp,
 };
 use super::DashState;
+use super::{auth_routes, oidc};
 use crate::metrics::{
     ConnRecord, ServerSnapshot, TrafficWindow, TunnelSnapshot, TunnelTrafficHistory,
 };
@@ -377,8 +378,71 @@ fn reload_error_msg(e: &anyhow::Error) -> String {
     orbien_core::config::sanitize_config_load_error(e)
 }
 
-async fn system_info(State(state): State<Arc<DashState>>) -> Json<ApiResponse<SystemInfo>> {
+async fn system_info(
+    State(state): State<Arc<DashState>>,
+    req: Request<Body>,
+) -> Json<ApiResponse<SystemInfo>> {
     let snap = state.svc.dashboard_snapshot().await;
+    // #8 slice 3: auth summary + caller role for Settings/viewer UX.
+    let oidc = &state.cfg.auth.oidc;
+    let oidc_on = state.cfg.oidc_enabled();
+    let auth = AuthSummary {
+        methods: state
+            .cfg
+            .auth_methods()
+            .iter()
+            .map(|m| {
+                serde_json::to_value(m)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default()
+            })
+            .collect(),
+        role: req.extensions().get::<AuthInfo>().map(|info| {
+            match info.role {
+                Role::Admin => "admin",
+                Role::Viewer => "viewer",
+            }
+            .to_string()
+        }),
+        oidc_issuer: oidc_on.then(|| oidc.issuer.clone()),
+        oidc_allowed_domains: if oidc_on {
+            oidc.allowed_domains.clone()
+        } else {
+            Vec::new()
+        },
+        oidc_role_map: if oidc_on {
+            oidc.role_map
+                .iter()
+                .map(|(g, r)| {
+                    (
+                        g.clone(),
+                        serde_json::to_value(r)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect()
+        } else {
+            Default::default()
+        },
+        oidc_default_role: oidc_on
+            .then(|| {
+                oidc.default_role.and_then(|r| {
+                    serde_json::to_value(r)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                })
+            })
+            .flatten(),
+        oidc_allowed_subject_count: if oidc_on {
+            oidc.allowed_subjects.len()
+        } else {
+            0
+        },
+        oidc_session_ttl_secs: oidc_on.then_some(oidc.session_ttl_secs),
+    };
     Json(ApiResponse::ok(SystemInfo {
         version: VERSION.to_string(),
         config: SystemConfig {
@@ -402,6 +466,7 @@ async fn system_info(State(state): State<Arc<DashState>>) -> Json<ApiResponse<Sy
             total_traffic_in: snap.total_traffic_in,
             total_traffic_out: snap.total_traffic_out,
         },
+        auth,
     }))
 }
 

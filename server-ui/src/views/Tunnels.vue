@@ -8,6 +8,7 @@ import EmptyState from '@/components/EmptyState.vue'
 import HealthDot from '@/components/HealthDot.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import {useDashboardStore} from '@/stores/dashboard'
+import {useAuthStore} from '@/stores/auth'
 import {useLocale} from '@/composables/useLocale'
 import {usePresence} from '@/composables/usePresence'
 import {useToast} from '@/composables/useToast'
@@ -19,6 +20,7 @@ type ProtocolFilter = 'all' | 'tcp' | 'udp' | 'http' | 'https' | 'socks5' | 'tcp
 const PROTOCOLS: ProtocolFilter[] = ['all', 'tcp', 'udp', 'http', 'https', 'socks5', 'tcpmux']
 
 const store = useDashboardStore()
+const auth = useAuthStore()
 const {t} = useLocale()
 const {isOnline, statusLabel} = usePresence()
 const router = useRouter()
@@ -229,6 +231,7 @@ async function onDelete(name: string, evt: Event) {
             :label="statusLabel(tunnel.status)"
         />
         <button
+            v-if="!auth.isViewer"
             type="button"
             class="delete-btn"
             :disabled="deleting === tunnel.name"

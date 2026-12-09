@@ -282,11 +282,40 @@ components:
         totalTrafficOut: { type: integer, description: "Cumulative bytes sent since process start." }
     SystemInfo:
       type: object
-      required: [version, config, status]
+      required: [version, config, status, auth]
       properties:
         version: { type: string }
         config: { $ref: '#/components/schemas/SystemConfig' }
         status: { $ref: '#/components/schemas/SystemStatus' }
+        auth: { $ref: '#/components/schemas/AuthSummary' }
+    AuthSummary:
+      type: object
+      required: [methods, role, oidcIssuer, oidcAllowedDomains, oidcRoleMap, oidcDefaultRole, oidcAllowedSubjectCount, oidcSessionTtlSecs]
+      description: |
+        Read-only auth configuration summary for the Settings page.
+        Never carries secrets (no clientSecret; allowedSubjects are
+        reported as a count only). OIDC fields are null/empty when
+        OIDC login is not enabled.
+      properties:
+        methods:
+          type: array
+          items: { type: string, enum: [password, webauthn, oidc] }
+          description: Enabled login methods (dashboard.auth.methods, resolved).
+        role:
+          type: string
+          nullable: true
+          enum: [admin, viewer]
+          description: Caller's effective role; null under disableAuth (no identity).
+        oidcIssuer: { type: string, nullable: true }
+        oidcAllowedDomains:
+          type: array
+          items: { type: string }
+        oidcRoleMap:
+          type: object
+          additionalProperties: { type: string, enum: [admin, viewer] }
+        oidcDefaultRole: { type: string, nullable: true, enum: [admin, viewer] }
+        oidcAllowedSubjectCount: { type: integer }
+        oidcSessionTtlSecs: { type: integer, nullable: true }
     SystemStats:
       type: object
       required: [clientsOnline, clientsTotal, tunnelsTotal, activeConnections, connectionsTotal, totalTrafficIn, totalTrafficOut]
@@ -593,8 +622,13 @@ paths:
           headers:
             Location: { schema: { type: string } }
             Set-Cookie: { schema: { type: string } }
-        '502':
-          description: Identity provider discovery failed or is unreachable.
+        '303':
+          description: |
+            Discovery or client setup failed; redirect to
+            `/login?error=oidc_unreachable` (or `oidc_failed`). The
+            error code is coarse by design — no provider detail.
+          headers:
+            Location: { schema: { type: string } }
   /api/v1/auth/oidc/callback:
     get:
       tags: [auth]
@@ -617,18 +651,19 @@ paths:
           schema: { type: string }
       responses:
         '303':
-          description: Login succeeded; redirect to `/` with the session cookie set.
+          description: |
+            Login succeeded: redirect to `/` with the session cookie
+            set. Login failed: redirect to `/login?error=<code>`
+            where code is one of `oidc_denied` (provider refused),
+            `oidc_state` (missing/invalid/replayed state),
+            `oidc_unreachable` (discovery failed), `oidc_not_allowed`
+            (authenticated identity not admitted), or `oidc_failed`
+            (token exchange/verification or misconfiguration). Codes
+            are coarse by design — no provider or claim detail in the
+            URL; the audit log keeps the precise category.
           headers:
             Location: { schema: { type: string } }
             Set-Cookie: { schema: { type: string } }
-        '400':
-          description: Provider error, or missing/invalid/replayed state.
-        '401':
-          description: ID token missing or verification failed.
-        '403':
-          description: Authenticated identity is not admitted (domain, unverified email, subject allowlist, or no role mapping).
-        '502':
-          description: Identity provider unreachable or token exchange failed.
   /api/v1/auth/sessions/{user}:
     delete:
       tags: [auth]
@@ -807,6 +842,15 @@ paths:
                     connectionsTotal: 0
                     totalTrafficIn: 0
                     totalTrafficOut: 0
+                  auth:
+                    methods: [oidc, webauthn]
+                    role: admin
+                    oidcIssuer: "https://accounts.google.com"
+                    oidcAllowedDomains: [example.com]
+                    oidcRoleMap: { admins: admin, viewers: viewer }
+                    oidcDefaultRole: viewer
+                    oidcAllowedSubjectCount: 0
+                    oidcSessionTtlSecs: 14400
         '401': { $ref: '#/components/responses/Unauthorized' }
   /api/v1/system/health:
     get:

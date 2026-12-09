@@ -12,6 +12,7 @@ import type {TrafficRange} from '@/api'
 import {fetchConnections, kickProxy} from '@/api'
 import type {ConnectionInfo} from '@/types/api'
 import {useDashboardStore} from '@/stores/dashboard'
+import {useAuthStore} from '@/stores/auth'
 import {useLocale} from '@/composables/useLocale'
 import {usePresence} from '@/composables/usePresence'
 import {useToast} from '@/composables/useToast'
@@ -20,6 +21,7 @@ import {formatTunnelEndpoint, isHttpTunnelType, isSharedPortTunnelType, computeL
 const route = useRoute()
 const router = useRouter()
 const store = useDashboardStore()
+const auth = useAuthStore()
 const {t} = useLocale()
 const {isOnline, statusLabel} = usePresence()
 const {show: showToast} = useToast()
@@ -260,7 +262,7 @@ async function confirmAndDelete() {
             </div>
           </Transition>
           <button
-              v-if="!confirmDelete"
+              v-if="!confirmDelete && !auth.isViewer"
               type="button"
               class="delete-btn"
               :title="t('tunnels.delete')"

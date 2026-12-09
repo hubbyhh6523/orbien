@@ -15,6 +15,20 @@ export interface SystemInfo {
     version: string
     config: SystemConfig
     status: SystemStatus
+    /** #8: read-only auth summary + caller role; never carries secrets. */
+    auth: AuthSummary
+}
+
+export interface AuthSummary {
+    methods: string[]
+    /** Caller's role; null under disableAuth (treated as admin). */
+    role: 'admin' | 'viewer' | null
+    oidcIssuer: string | null
+    oidcAllowedDomains: string[]
+    oidcRoleMap: Record<string, string>
+    oidcDefaultRole: string | null
+    oidcAllowedSubjectCount: number
+    oidcSessionTtlSecs: number | null
 }
 
 export interface SystemConfig {
