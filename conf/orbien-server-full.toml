@@ -131,6 +131,19 @@ staticDir = ""
 # X-Forwarded-Proto trusted (rate-limit keys, Secure cookie flag).
 # Empty (default) = direct mode, forwarding headers are never trusted.
 #trustedProxies = ["10.0.0.5", "fd00::/64"]
+# Optional (#8): public base URL as browsers reach the dashboard, e.g.
+# "https://orbien.example.com". Single source for the session-cookie Secure
+# flag and the WebAuthn origin (when webauthnOrigin is unset). Empty = use
+# webauthnOrigin.
+#externalUrl = "https://orbien.example.com"
+# Optional (#8): enabled login methods. Unset = ["password", "webauthn"]
+# (historical behavior). Removing "password" disables password login and
+# Basic Auth; set ORBIEN_BREAK_GLASS=1 in the server environment to
+# temporarily re-enable the password path (every use is audit-logged).
+# Empty lists and lists with no usable method refuse startup. "oidc" is
+# rejected until OIDC support lands. Changes need a restart.
+#[dashboard.auth]
+#methods = ["password", "webauthn"]
 # Optional: API keys for programmatic dashboard access (#3, slice 2).
 # Each key: unique name, key of at least 32 characters (generate with
 # `openssl rand -hex 32`), scope "read" (default, GET only) or "read-write".

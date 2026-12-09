@@ -27,7 +27,7 @@ use axum::{
 };
 use dashmap::DashMap;
 use orbien_core::auth::constant_time_eq;
-use orbien_core::config::ApiKeyScope;
+use orbien_core::config::{ApiKeyScope, AuthMethod};
 use orbien_core::net::Cidr;
 use rand::RngExt;
 use std::{
@@ -44,10 +44,33 @@ use webauthn_rs::{
 
 // ── session record ────────────────────────────────────────────────────────────
 
+/// Dashboard role (#8). Local password/WebAuthn/Basic logins are always
+/// `Admin`; `Viewer` arrives with OIDC group mapping (slice 2) and may
+/// not perform writes. API keys keep their own scope check and report
+/// `Admin` here so the viewer gate never double-applies to them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Admin,
+    Viewer,
+}
+
 #[derive(Clone)]
 struct Session {
+    /// Namespaced identity key: `local:<name>` today,
+    /// `oidc:<issuer>:<sub>` from slice 2. Revocation targets this.
+    identity: String,
     username: String,
+    role: Role,
     created: Instant,
+    ttl: Duration,
+}
+
+/// What `validate_session` hands back to the middleware/handlers.
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub identity: String,
+    pub username: String,
+    pub role: Role,
 }
 
 const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
@@ -80,6 +103,12 @@ pub struct AuthInfo {
     /// Username for session/Basic Auth, short key id for API keys.
     pub id: String,
     pub scope: Option<ApiKeyScope>,
+    /// #8: dashboard role. `Viewer` sessions are read-only (middleware
+    /// 403s writes); everyone else is `Admin`.
+    pub role: Role,
+    /// #8: namespaced identity (`local:<name>`, later `oidc:<iss>:<sub>`);
+    /// for API keys this is the key id.
+    pub identity: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +131,9 @@ pub struct AuthState {
     /// #3, slice 2: write counts per API key id (short hash prefix).
     api_key_writes: DashMap<String, (u32, Instant)>,
     pub webauthn: Option<Webauthn>,
+    /// #8: `ORBIEN_BREAK_GLASS=1` in the server environment re-enables
+    /// the password path regardless of `dashboard.auth.methods`.
+    break_glass: bool,
     /// M3: when set, passkeys are persisted to this JSON file (0600) on every
     /// mutation and reloaded on startup, so registrations survive restarts.
     passkey_store: Option<PathBuf>,
@@ -117,6 +149,7 @@ impl AuthState {
             login_attempts: DashMap::new(),
             api_key_writes: DashMap::new(),
             webauthn: None,
+            break_glass: false,
             passkey_store: None,
         }
     }
@@ -183,42 +216,89 @@ impl AuthState {
         }
     }
 
+    /// #8: attach the break-glass switch (read from the environment by
+    /// `dashboard::run`; tests set it directly).
+    pub fn with_break_glass(mut self, on: bool) -> Self {
+        self.break_glass = on;
+        self
+    }
+
+    pub fn break_glass(&self) -> bool {
+        self.break_glass
+    }
+
     pub fn webauthn_enabled(&self) -> bool {
         self.webauthn.is_some()
     }
 
     // ── session helpers ───────────────────────────────────────────────────────
 
+    /// Local login session: `local:<username>`, admin, default TTL.
     pub fn create_session(&self, username: &str) -> String {
+        self.create_session_with(
+            username,
+            &format!("local:{username}"),
+            Role::Admin,
+            SESSION_TTL,
+        )
+    }
+
+    /// #8: full session constructor — OIDC logins (slice 2) pass their
+    /// namespaced identity, mapped role and configured TTL here.
+    pub fn create_session_with(
+        &self,
+        username: &str,
+        identity: &str,
+        role: Role,
+        ttl: Duration,
+    ) -> String {
         let token = random_token();
         self.sessions.insert(
             token.clone(),
             Session {
+                identity: identity.to_string(),
                 username: username.to_string(),
+                role,
                 created: Instant::now(),
+                ttl,
             },
         );
         self.evict_expired();
         token
     }
 
-    pub fn validate_session(&self, token: &str) -> Option<String> {
+    pub fn validate_session(&self, token: &str) -> Option<SessionInfo> {
         let entry = self.sessions.get(token)?;
-        if entry.created.elapsed() > SESSION_TTL {
+        if entry.created.elapsed() > entry.ttl {
             drop(entry);
             self.sessions.remove(token);
             return None;
         }
-        Some(entry.username.clone())
+        Some(SessionInfo {
+            identity: entry.identity.clone(),
+            username: entry.username.clone(),
+            role: entry.role,
+        })
     }
 
     pub fn remove_session(&self, token: &str) {
         self.sessions.remove(token);
     }
 
-    fn evict_expired(&self) {
+    /// #8: revoke every session belonging to one identity. `target` is
+    /// the namespaced identity (`local:admin`, later `oidc:<iss>:<sub>`)
+    /// or a bare username. Session counts are small, so a retain-scan is
+    /// the whole index — no secondary map to keep consistent.
+    /// Returns how many sessions were removed.
+    pub fn revoke_sessions_for(&self, target: &str) -> usize {
+        let before = self.sessions.len();
         self.sessions
-            .retain(|_, v| v.created.elapsed() <= SESSION_TTL);
+            .retain(|_, v| v.identity != target && v.username != target);
+        before - self.sessions.len()
+    }
+
+    fn evict_expired(&self) {
+        self.sessions.retain(|_, v| v.created.elapsed() <= v.ttl);
     }
 
     // ── passkey helpers ───────────────────────────────────────────────────────
@@ -443,8 +523,10 @@ pub async fn auth_middleware(
         return Err((StatusCode::FORBIDDEN, "cross-site request forbidden").into_response());
     }
 
-    // Auth endpoints are public by design (login, status, WebAuthn).
-    if path.starts_with("/api/v1/auth/") {
+    // Auth endpoints are public by design (login, status, WebAuthn) —
+    // except session revocation (#8), which is an admin operation and
+    // goes through full authentication + the viewer write gate below.
+    if path.starts_with("/api/v1/auth/") && !path.starts_with("/api/v1/auth/sessions/") {
         return Ok(next.run(req).await);
     }
 
@@ -462,11 +544,23 @@ pub async fn auth_middleware(
 
     if let Some(auth) = &state.auth {
         if let Some(token) = extract_cookie(req.headers(), COOKIE_NAME) {
-            if let Some(user) = auth.validate_session(&token) {
+            if let Some(info) = auth.validate_session(&token) {
+                // #8: viewer sessions are read-only, at the same check
+                // point as read-scoped API keys.
+                let is_write = !matches!(
+                    *req.method(),
+                    axum::http::Method::GET | axum::http::Method::HEAD
+                );
+                if is_write && info.role == Role::Viewer {
+                    return Err((StatusCode::FORBIDDEN, "viewer role cannot perform writes")
+                        .into_response());
+                }
                 req.extensions_mut().insert(AuthInfo {
                     kind: AuthKind::Session,
-                    id: user,
+                    id: info.username,
                     scope: None,
+                    role: info.role,
+                    identity: info.identity,
                 });
                 return Ok(next.run(req).await);
             }
@@ -525,8 +619,10 @@ pub async fn auth_middleware(
                 }
                 let info = AuthInfo {
                     kind: AuthKind::ApiKey,
+                    identity: entry.id.clone(),
                     id: entry.id.clone(),
                     scope: Some(entry.scope),
+                    role: Role::Admin,
                 };
                 req.extensions_mut().insert(info);
                 return Ok(next.run(req).await);
@@ -540,7 +636,14 @@ pub async fn auth_middleware(
         }
     }
 
-    if needs_basic_auth(&state) {
+    // #8: Basic Auth is the password method — gated by
+    // `dashboard.auth.methods`, re-enabled by break-glass.
+    let break_glass = state
+        .auth
+        .as_ref()
+        .map(|a| a.break_glass())
+        .unwrap_or(false);
+    if needs_basic_auth(&state) && state.cfg.password_login_enabled(break_glass) {
         if let Some(auth) = &state.auth {
             // #3: Basic Auth failures count against the same limiter as
             // logins — once limited, even correct credentials are rejected
@@ -558,10 +661,15 @@ pub async fn auth_middleware(
                 auth.clear_login_failures(&key);
             }
             let user = state.cfg.user.clone();
+            if break_glass && !state.cfg.method_enabled(AuthMethod::Password) {
+                tracing::warn!(user = %user, "break-glass Basic Auth used while password method is disabled");
+            }
             req.extensions_mut().insert(AuthInfo {
                 kind: AuthKind::Basic,
+                identity: format!("local:{user}"),
                 id: user,
                 scope: None,
+                role: Role::Admin,
             });
             return Ok(next.run(req).await);
         }
@@ -676,6 +784,12 @@ pub fn cookie_secure(
 }
 
 pub fn session_cookie(token: &str, clear: bool, secure: bool) -> HeaderValue {
+    session_cookie_ttl(token, clear, secure, SESSION_TTL)
+}
+
+/// #8: cookie Max-Age follows the session's own TTL (OIDC sessions get a
+/// shorter one in slice 2).
+pub fn session_cookie_ttl(token: &str, clear: bool, secure: bool, ttl: Duration) -> HeaderValue {
     let secure_flag = if secure { "; Secure" } else { "" };
     if clear {
         HeaderValue::from_str(&format!(
@@ -685,7 +799,7 @@ pub fn session_cookie(token: &str, clear: bool, secure: bool) -> HeaderValue {
     } else {
         HeaderValue::from_str(&format!(
             "{COOKIE_NAME}={token}; HttpOnly{secure_flag}; Path=/; SameSite=Strict; Max-Age={}",
-            SESSION_TTL.as_secs()
+            ttl.as_secs()
         ))
         .unwrap()
     }

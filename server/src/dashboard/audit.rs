@@ -104,13 +104,16 @@ pub fn event_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dashboard::auth::Role;
 
     fn req_with_auth() -> Request<Body> {
         let mut req = Request::new(Body::empty());
         req.extensions_mut().insert(AuthInfo {
             kind: AuthKind::ApiKey,
+            identity: "ab12cd34ef56ab78".into(),
             id: "ab12cd34ef56ab78".into(),
             scope: None,
+            role: Role::Admin,
         });
         req
     }

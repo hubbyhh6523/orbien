@@ -14,7 +14,8 @@ pub use client::{
 };
 pub use env::{contains_env_placeholders, expand_env_placeholders};
 pub use server::{
-    parse_host_port, ApiKeyConfig, ApiKeyScope, DashboardConfig, LimitsConfig, QuicOptions,
+    parse_host_port, ApiKeyConfig, ApiKeyScope, AuthMethod, DashboardAuthConfig, DashboardConfig,
+    LimitsConfig, QuicOptions,
     ServerConfig, ServerTlsConfig, ServerTransportConfig, TokenPolicy,
 };
 

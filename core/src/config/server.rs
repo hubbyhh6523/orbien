@@ -511,6 +511,33 @@ pub struct ApiKeyConfig {
 /// (`openssl rand -hex 16`); operators should use `openssl rand -hex 32`.
 pub const API_KEY_MIN_LEN: usize = 32;
 
+/// One dashboard login method (#8). `oidc` is accepted by the parser so
+/// configs can be prepared, but rejected by validation until the OIDC
+/// backend lands (slice 2) — silently ignoring it would leave an operator
+/// believing SSO is on when it is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMethod {
+    Password,
+    Webauthn,
+    Oidc,
+}
+
+/// Dashboard authentication settings (#8): `[dashboard.auth]` in TOML.
+/// OIDC provider settings (`dashboard.auth.oidc.*`) join this table in
+/// slice 2.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardAuthConfig {
+    /// Enabled login methods, e.g. `methods = ["password", "webauthn"]`.
+    /// `None` (unset) means the historical default: password + webauthn,
+    /// so existing deployments are unchanged. An explicit list gates the
+    /// password/Basic and WebAuthn paths; `ORBIEN_BREAK_GLASS=1` in the
+    /// server environment re-enables the password path regardless.
+    #[serde(default)]
+    pub methods: Option<Vec<AuthMethod>>,
+}
+
 /// Dashboard web server configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -562,6 +589,18 @@ pub struct DashboardConfig {
     /// runtime stores only their SHA-256 hashes. Empty by default.
     #[serde(default, rename = "apiKeys", alias = "api_keys")]
     pub api_keys: Vec<ApiKeyConfig>,
+    /// Login-method gating (#8): `[dashboard.auth] methods = [...]`.
+    /// Auth changes need a restart (the reload report already classifies
+    /// the whole `dashboard` bucket as requiresRestart).
+    #[serde(default)]
+    pub auth: DashboardAuthConfig,
+    /// Public base URL of the dashboard as browsers reach it (#8), e.g.
+    /// `https://orbien.example.com`. Single source for the session-cookie
+    /// `Secure` flag, the WebAuthn origin (when `webauthnOrigin` is unset)
+    /// and, from slice 2, the OIDC redirect URL. Empty = fall back to
+    /// `webauthnOrigin` (historical behavior).
+    #[serde(default, rename = "externalUrl", alias = "external_url")]
+    pub external_url: String,
 }
 
 impl DashboardConfig {
@@ -573,8 +612,38 @@ impl DashboardConfig {
     pub fn enabled(&self) -> bool {
         self.port > 0
     }
+    /// Effective external URL (#8): `externalUrl` when set, else the
+    /// historical `webauthnOrigin`.
+    pub fn external_url(&self) -> &str {
+        let ext = self.external_url.trim();
+        if ext.is_empty() {
+            self.webauthn_origin.trim()
+        } else {
+            ext
+        }
+    }
+
     pub fn webauthn_enabled(&self) -> bool {
-        !self.webauthn_rp_id.trim().is_empty() && !self.webauthn_origin.trim().is_empty()
+        !self.webauthn_rp_id.trim().is_empty() && !self.external_url().is_empty()
+    }
+
+    /// Resolved login methods (#8): the configured list, or the historical
+    /// password + webauthn default when unset.
+    pub fn auth_methods(&self) -> Vec<AuthMethod> {
+        self.auth
+            .methods
+            .clone()
+            .unwrap_or_else(|| vec![AuthMethod::Password, AuthMethod::Webauthn])
+    }
+
+    pub fn method_enabled(&self, method: AuthMethod) -> bool {
+        self.auth_methods().contains(&method)
+    }
+
+    /// Password login / Basic Auth gate (#8): the `password` method, or
+    /// the break-glass environment switch the server passes in.
+    pub fn password_login_enabled(&self, break_glass: bool) -> bool {
+        break_glass || self.method_enabled(AuthMethod::Password)
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -598,6 +667,48 @@ impl DashboardConfig {
             anyhow::bail!(
                 "dashboard.user and dashboard.password are required when dashboard.port > 0 \
                  (set dashboard.disableAuth = true to opt out for local dev/testing)"
+            );
+        }
+        // #8: login-method gating must not lock the operator out. Reject
+        // empty/duplicate lists, the not-yet-implemented oidc method, and
+        // lists with no usable credential behind them (e.g. webauthn-only
+        // without WebAuthn configured). Password credentials stay required
+        // above: they are the break-glass path even when the password
+        // method is off.
+        if let Some(methods) = &self.auth.methods {
+            if methods.is_empty() {
+                anyhow::bail!(
+                    "dashboard.auth.methods is empty; nobody could log in (unset it for the password+webauthn default)"
+                );
+            }
+            let mut seen = std::collections::HashSet::new();
+            for m in methods {
+                if !seen.insert(format!("{m:?}")) {
+                    anyhow::bail!("dashboard.auth.methods contains a duplicate entry");
+                }
+                if *m == AuthMethod::Oidc {
+                    anyhow::bail!(
+                        "dashboard.auth.methods includes \"oidc\", which is not implemented yet; remove it until OIDC support lands"
+                    );
+                }
+            }
+            let usable = methods.contains(&AuthMethod::Password)
+                || (methods.contains(&AuthMethod::Webauthn) && self.webauthn_enabled());
+            if !usable {
+                anyhow::bail!(
+                    "dashboard.auth.methods enables no usable login method (webauthn needs webauthnRpId and externalUrl/webauthnOrigin); refusing to start locked out"
+                );
+            }
+        }
+        // #8: externalUrl feeds cookie Secure, the WebAuthn origin and the
+        // future OIDC redirect; a malformed value must fail fast.
+        let ext = self.external_url.trim();
+        if !ext.is_empty()
+            && (!(ext.starts_with("https://") || ext.starts_with("http://"))
+                || ext.chars().any(char::is_whitespace))
+        {
+            anyhow::bail!(
+                "dashboard.externalUrl must be an http:// or https:// URL without whitespace"
             );
         }
         // #3: trusted-proxy entries must parse as IPs or CIDRs, so a typo
@@ -1181,7 +1292,7 @@ fn is_unspecified_bind(addr: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::dashboard_addr_is_loopback;
-    use super::{ApiKeyConfig, ApiKeyScope, DashboardConfig};
+    use super::{ApiKeyConfig, ApiKeyScope, AuthMethod, DashboardConfig};
 
     fn enabled_dash(api_keys: Vec<ApiKeyConfig>) -> DashboardConfig {
         DashboardConfig {
@@ -1263,5 +1374,57 @@ mod tests {
             ..Default::default()
         };
         assert!(dash.validate().is_ok());
+    }
+
+    // #8: login-method gating validation
+    #[test]
+    fn auth_methods_default_is_password_plus_webauthn() {
+        let dash = enabled_dash(vec![]);
+        assert_eq!(
+            dash.auth_methods(),
+            vec![AuthMethod::Password, AuthMethod::Webauthn]
+        );
+        assert!(dash.validate().is_ok());
+        // TOML shape: [dashboard.auth] methods = [...]
+        let parsed: DashboardConfig = toml::from_str(
+            "port = 8020\nuser = 'a'\npassword = 'b'\nwebauthnRpId = 'example.com'\nexternalUrl = 'https://example.com'\n[auth]\nmethods = ['webauthn']\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.auth_methods(), vec![AuthMethod::Webauthn]);
+        assert!(parsed.webauthn_enabled());
+        assert!(parsed.validate().is_ok());
+        assert!(!parsed.password_login_enabled(false));
+        assert!(parsed.password_login_enabled(true)); // break-glass
+    }
+
+    #[test]
+    fn auth_methods_reject_self_locking() {
+        let mut dash = enabled_dash(vec![]);
+        dash.auth.methods = Some(vec![]);
+        assert!(dash.validate().is_err(), "empty methods");
+        dash.auth.methods = Some(vec![AuthMethod::Password, AuthMethod::Password]);
+        assert!(dash.validate().is_err(), "duplicate methods");
+        dash.auth.methods = Some(vec![AuthMethod::Oidc]);
+        assert!(dash.validate().is_err(), "oidc not implemented yet");
+        // webauthn-only without WebAuthn configured: nobody could log in.
+        dash.auth.methods = Some(vec![AuthMethod::Webauthn]);
+        assert!(dash.validate().is_err(), "webauthn-only unconfigured");
+        dash.webauthn_rp_id = "example.com".into();
+        dash.external_url = "https://example.com".into();
+        assert!(dash.validate().is_ok(), "webauthn-only configured");
+    }
+
+    #[test]
+    fn external_url_validation_and_fallback() {
+        let mut dash = enabled_dash(vec![]);
+        dash.webauthn_origin = "https://old.example.com".into();
+        assert_eq!(dash.external_url(), "https://old.example.com");
+        dash.external_url = "https://new.example.com".into();
+        assert_eq!(dash.external_url(), "https://new.example.com");
+        assert!(dash.validate().is_ok());
+        dash.external_url = "example.com".into();
+        assert!(dash.validate().is_err());
+        dash.external_url = "https://exa mple.com".into();
+        assert!(dash.validate().is_err());
     }
 }
