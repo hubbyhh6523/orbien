@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useLocale } from '@/composables/useLocale'
 import { useWebAuthn } from '@/composables/useWebAuthn'
@@ -9,6 +9,7 @@ import logoUrl from '@/assets/images/logo.png'
 
 const { t } = useLocale()
 const router = useRouter()
+const route = useRoute()
 const auth = useAuthStore()
 const { supported, registering, authenticating, register, authenticate } = useWebAuthn()
 const { show: showToast } = useToast()
@@ -19,8 +20,24 @@ const error = ref('')
 const loading = ref(false)
 const mode = ref<'password' | 'webauthn'>('password')
 
-// Fetch server capabilities on mount so we know if WebAuthn is configured.
-onMounted(() => auth.loadCapabilities())
+// #8: OIDC callback/start failures redirect back here with a coarse
+// ?error=oidc_* code. Only known codes map to copy; anything else is
+// ignored (never reflect the raw query value).
+const OIDC_ERROR_KEYS: Record<string, string> = {
+  oidc_denied: 'login.errorOidcDenied',
+  oidc_state: 'login.errorOidcState',
+  oidc_unreachable: 'login.errorOidcUnreachable',
+  oidc_not_allowed: 'login.errorOidcNotAllowed',
+  oidc_failed: 'login.errorOidcFailed',
+}
+const oidcErrorKey = OIDC_ERROR_KEYS[String(route.query.error ?? '')]
+if (oidcErrorKey) error.value = t(oidcErrorKey as Parameters<typeof t>[0])
+
+// Fetch server capabilities on mount so we know which methods show.
+onMounted(async () => {
+  await auth.loadCapabilities()
+  if (!auth.capabilities.password && canWebAuthn.value) mode.value = 'webauthn'
+})
 
 /**
  * Show the Passkey tab only when BOTH:
@@ -30,6 +47,8 @@ onMounted(() => auth.loadCapabilities())
 const canWebAuthn = computed(
   () => supported.value && auth.capabilities.webauthn,
 )
+const canPassword = computed(() => auth.capabilities.password)
+const canOidc = computed(() => auth.capabilities.oidc)
 
 /** Map ALL error codes thrown by auth store / composables to i18n strings. Never show raw text. */
 function toUserMessage(e: unknown, fallbackKey: string): string {
@@ -108,9 +127,12 @@ async function registerFingerprint() {
       <h1 class="login-title">{{ t('login.title') }}</h1>
       <p class="login-sub">{{ t('login.subtitle') }}</p>
 
-      <!-- Mode tabs: only render the Passkey tab when the server says WebAuthn is on -->
-      <div class="login-tabs" role="tablist">
+      <p v-if="error" class="login-error login-error-top" role="alert">{{ error }}</p>
+
+      <!-- Mode tabs follow dashboard.auth.methods via auth status -->
+      <div v-if="canPassword || canWebAuthn" class="login-tabs" role="tablist">
         <button
+          v-if="canPassword"
           role="tab"
           class="login-tab"
           :class="{ active: mode === 'password' }"
@@ -126,7 +148,7 @@ async function registerFingerprint() {
       </div>
 
       <!-- Password form -->
-      <form v-if="mode === 'password'" class="login-form" @submit.prevent="loginPassword">
+      <form v-if="canPassword && mode === 'password'" class="login-form" @submit.prevent="loginPassword">
         <div class="field">
           <label for="login-user">{{ t('login.username') }}</label>
           <input
@@ -147,7 +169,6 @@ async function registerFingerprint() {
             :placeholder="t('login.passwordPh')"
           />
         </div>
-        <p v-if="error" class="login-error" role="alert">{{ error }}</p>
         <button type="submit" class="btn-primary" :disabled="loading">
           <span v-if="loading" class="spin" aria-hidden="true" />
           {{ loading ? t('login.loading') : t('login.submit') }}
@@ -170,7 +191,7 @@ async function registerFingerprint() {
       </form>
 
       <!-- WebAuthn / Passkey form -->
-      <div v-else class="login-form">
+      <div v-else-if="canWebAuthn" class="login-form">
         <div class="fingerprint-area">
           <button
             class="fingerprint-btn"
@@ -194,9 +215,16 @@ async function registerFingerprint() {
             </span>
           </button>
         </div>
-        <p v-if="error" class="login-error" role="alert">{{ error }}</p>
         <p class="login-hint">{{ t('login.webAuthnHint') }}</p>
       </div>
+
+      <!-- #8: SSO entry, only when the server reports OIDC enabled -->
+      <template v-if="canOidc">
+        <div v-if="canPassword || canWebAuthn" class="login-divider">
+          <span>{{ t('login.orDivider') }}</span>
+        </div>
+        <a href="/api/v1/auth/oidc/start" class="btn-sso">{{ t('login.ssoSubmit') }}</a>
+      </template>
     </div>
   </div>
 </template>
@@ -379,6 +407,38 @@ login-bg {
 }
 .fp-icon { width: 64px; height: 64px; }
 .fp-label { font-size: 0.85rem; font-weight: 600; color: var(--text); }
+
+.login-error-top { margin-bottom: 1rem; }
+
+.login-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 1.25rem 0;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+.login-divider::before, .login-divider::after {
+  content: '';
+  flex: 1;
+  border-top: 1px solid var(--border);
+}
+
+.btn-sso {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.65rem 1rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-decoration: none;
+  transition: border-color 150ms, color 150ms;
+}
+.btn-sso:hover { border-color: var(--primary); color: var(--primary); }
 
 .login-hint {
   font-size: 0.78rem;

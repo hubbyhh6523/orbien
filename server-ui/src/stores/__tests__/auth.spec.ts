@@ -216,3 +216,27 @@ describe('useAuthStore – logout', () => {
     expect(store.authenticated).toBe(true)
   })
 })
+
+describe('useAuthStore – role (#8)', () => {
+  it('fetchStatus records viewer role from system/info', async () => {
+    ;(globalThis.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ok: true,
+      json: async () => ({code: 200, data: {auth: {role: 'viewer'}}}),
+    })
+    const store = useAuthStore()
+    expect(await store.fetchStatus()).toBe(true)
+    expect(store.role).toBe('viewer')
+    expect(store.isViewer).toBe(true)
+  })
+
+  it('fetchStatus records admin role; missing auth leaves role null', async () => {
+    ;(globalThis.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ok: true,
+      json: async () => ({code: 200, data: {}}),
+    })
+    const store = useAuthStore()
+    await store.fetchStatus()
+    expect(store.role).toBeNull()
+    expect(store.isViewer).toBe(false)
+  })
+})

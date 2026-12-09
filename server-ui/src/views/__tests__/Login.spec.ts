@@ -9,7 +9,7 @@ vi.mock('@/assets/images/logo.png', () => ({default: 'logo.png'}))
 
 // ── mock @/api/client used by auth store ─────────────────────────────────────
 vi.mock('@/api/client', () => ({
-  fetchAuthStatus: vi.fn().mockResolvedValue({webauthn: false, password: true}),
+  fetchAuthStatus: vi.fn().mockResolvedValue({webauthn: false, password: true, oidc: false}),
 }))
 
 // ── mock useLocale ────────────────────────────────────────────────────────────
@@ -45,7 +45,7 @@ vi.mock('@/composables/useWebAuthn', () => ({
 const mockLoadCapabilities = vi.fn()
 const mockLoginWithPassword = vi.fn()
 const mockSetAuthenticated = vi.fn()
-const mockCapabilities = {webauthn: false, password: true}
+const mockCapabilities = {webauthn: false, password: true, oidc: false}
 
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => ({
@@ -67,11 +67,12 @@ function makeRouter() {
   })
 }
 
-async function mountLogin(webauthn = false) {
+async function mountLogin(webauthn = false, opts: {password?: boolean, oidc?: boolean, error?: string} = {}) {
   mockCapabilities.webauthn = webauthn
-  mockCapabilities.password = true
+  mockCapabilities.password = opts.password ?? true
+  mockCapabilities.oidc = opts.oidc ?? false
   const router = makeRouter()
-  await router.push('/login')
+  await router.push(opts.error ? `/login?error=${opts.error}` : '/login')
   const wrapper = mount(Login, {
     global: {
       plugins: [createPinia(), router],
@@ -87,6 +88,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   mockCapabilities.webauthn = false
   mockCapabilities.password = true
+  mockCapabilities.oidc = false
   mockSupported.value = true
   mockRegistering.value = false
   mockAuthenticating.value = false
@@ -310,4 +312,55 @@ describe('Login – toUserMessage error code mapping', () => {
       expect(wrapper.find('[role="alert"]').text()).toBe(expected)
     })
   }
+})
+
+
+// ── OIDC / SSO (#8 slice 3) ───────────────────────────────────────────────────
+describe('Login – SSO', () => {
+  it('hides SSO button when oidc capability is false', async () => {
+    const {wrapper} = await mountLogin(false, {oidc: false})
+    expect(wrapper.find('.btn-sso').exists()).toBe(false)
+  })
+
+  it('shows SSO button linking to the start endpoint when oidc is true', async () => {
+    const {wrapper} = await mountLogin(false, {oidc: true})
+    const btn = wrapper.find('.btn-sso')
+    expect(btn.exists()).toBe(true)
+    expect(btn.attributes('href')).toBe('/api/v1/auth/oidc/start')
+    expect(btn.text()).toBe('login.ssoSubmit')
+  })
+
+  it('oidc-only: no password form or tabs, SSO button only', async () => {
+    const {wrapper} = await mountLogin(false, {password: false, oidc: true})
+    expect(wrapper.find('form').exists()).toBe(false)
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(0)
+    expect(wrapper.find('.btn-sso').exists()).toBe(true)
+  })
+
+  it('password disabled but webauthn on: defaults to passkey mode', async () => {
+    const {wrapper} = await mountLogin(true, {password: false, oidc: true})
+    expect(wrapper.find('form').exists()).toBe(false)
+    expect(wrapper.find('.fingerprint-btn').exists()).toBe(true)
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(1)
+  })
+
+  const errorCases: [string, string][] = [
+    ['oidc_denied', 'login.errorOidcDenied'],
+    ['oidc_state', 'login.errorOidcState'],
+    ['oidc_unreachable', 'login.errorOidcUnreachable'],
+    ['oidc_not_allowed', 'login.errorOidcNotAllowed'],
+    ['oidc_failed', 'login.errorOidcFailed'],
+  ]
+  for (const [code, key] of errorCases) {
+    it(`renders ${code} error from query`, async () => {
+      const {wrapper} = await mountLogin(false, {oidc: true, error: code})
+      expect(wrapper.find('[role="alert"]').text()).toBe(key)
+    })
+  }
+
+  it('ignores unknown error query values (never reflects them)', async () => {
+    const {wrapper} = await mountLogin(false, {oidc: true, error: 'evil<script>'})
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('evil')
+  })
 })

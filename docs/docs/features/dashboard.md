@@ -187,8 +187,14 @@ healthCheck = { type = "tcp", intervalSecs = 10, timeoutSecs = 3, unhealthyThres
 Dashboard 可以接 OpenID Connect 提供商（Google、Keycloak、Authentik、
 Entra ID 等）做单点登录（#8）：Authorization Code + PKCE，服务端校验
 ID token 的签名 / `iss` / `aud` / `exp` / `nonce` 后按 claim 映射角色
-（`admin` 可写，`viewer` 只读）。登录入口是
-`GET /api/v1/auth/oidc/start`（登录页 SSO 按钮在切片 3）。完整配置：
+（`admin` 可写，`viewer` 只读；viewer 登录后写操作按钮在 UI 里隐藏，
+服务端对写请求仍直接 403）。启用后登录页会出现「使用 SSO 登录」
+按钮（入口 `GET /api/v1/auth/oidc/start`）；登录失败会跳回登录页并
+带一个粗粒度错误码（`?error=oidc_denied` / `oidc_state` /
+`oidc_unreachable` / `oidc_not_allowed` / `oidc_failed`），URL 里不含
+提供商原文或 claim 内容，精确原因看审计日志。设置页有只读的认证
+配置摘要（methods、issuer、域名、组映射、当前角色；不含 secret，
+`allowedSubjects` 只显示个数）。完整配置：
 
 ```toml
 [dashboard]
@@ -243,6 +249,80 @@ sessionTtl = "4h"                     # OIDC 会话时长（"30m"/"3600s"/秒数
   审计日志（拒绝带原因分类，不含 token/secret）。
 - JWKS 轮换自动处理：遇到未知 `kid` 会重新拉取 discovery+JWKS
   （有限流）再验一次。
+- **停用账号的语义**：在 IdP 停用/删除用户只阻止新登录；已签发的
+  dashboard 会话活到 `sessionTtl` 到期为止（默认 4 小时）。需要立即
+  踢下线时用 admin 会话调
+  `DELETE /api/v1/auth/sessions/oidc:<issuer>:<sub>` 吊销该身份的
+  全部会话。
+- `requireEmailVerified = false` 只在同时配了 `allowedSubjects`
+  白名单时才被接受（启动校验）：邮箱未验证时域名检查没有意义，
+  准入只能靠 subject 白名单。
+- 依赖说明：传递依赖 `rsa` 带 RUSTSEC-2023-0071（私钥 PKCS#1 v1.5
+  解密的时序侧信道）；这里只用 IdP 公钥验签、无 RSA 私钥与解密
+  操作，漏洞路径不可达，`.cargo/audit.toml` 中带理由忽略。
+
+### Google Workspace 示例
+
+在 Google Cloud Console 建 OAuth 2.0 Web 客户端：授权重定向 URI 填
+`https://orbien.example.com/api/v1/auth/oidc/callback`（即
+`externalUrl` + `/api/v1/auth/oidc/callback`，必须一字不差）。然后：
+
+```toml
+[dashboard.auth]
+methods = ["oidc", "webauthn"]
+
+[dashboard.auth.oidc]
+issuer = "https://accounts.google.com"
+clientId = "xxxx.apps.googleusercontent.com"
+clientSecret = "{{env.OIDC_CLIENT_SECRET}}"
+allowedDomains = ["example.com"]   # 你的 Workspace 域名；hd 也会被查
+# Google 的 ID token 没有 groups claim：组映射用不上，靠
+# allowedSubjects 白名单或 defaultRole 定角色。例如只放行名单内
+# 的人、其中一人是 admin：
+allowedSubjects = [
+  { sub = "110169484474386276334", role = "admin" },
+  "117234567890123456789",
+]
+```
+
+`sub` 是 Google 账号的稳定唯一 ID（不是邮箱），可在首次登录被拒的
+审计日志身份 `oidc:https://accounts.google.com:<sub>` 里看到，或用
+Google 的 tokeninfo 端点查。不想维护名单时可改用
+`defaultRole = "viewer"` + `allowedDomains`：域名内所有人可只读
+登录，admin 仍走本地密码/passkey（把 `"password"` 留在 methods 里）
+或名单条目。注意 `defaultRole = "admin"` 等于域名内人人可写，
+`--check-config` 会对此警告。
+
+### Authentik 示例
+
+在 Authentik 建 OAuth2/OpenID Provider + Application：Redirect URI
+填 `https://orbien.example.com/api/v1/auth/oidc/callback`，并给
+provider 绑定一个把用户组写进 `groups` claim 的 scope mapping
+（Authentik 内置的 `authentik default OAuth Mapping: OpenID 'profile'`
+不含组，需要自定义 property mapping 返回 `{"groups": [...]}`，或
+直接用现成的 groups mapping 并在 `scopes` 里请求它）。然后：
+
+```toml
+[dashboard.auth]
+methods = ["oidc"]
+
+[dashboard.auth.oidc]
+issuer = "https://auth.example.com/application/o/orbien/"
+clientId = "orbien"
+clientSecret = "{{env.OIDC_CLIENT_SECRET}}"
+groupClaim = "groups"
+roleMap = { "orbien-admins" = "admin", "orbien-viewers" = "viewer" }
+# defaultRole 不写：不在这两个组里的人一律拒绝（fail-closed）。
+# Authentik 在局域网/内网时才需要下面这行（同时放行明文 HTTP）：
+# allowPrivateIssuer = true
+```
+
+issuer 末尾的 `/` 以 Authentik 的 discovery 文档为准（`iss` 必须与
+配置逐字一致）；Keycloak 同理，issuer 形如
+`https://kc.example.com/realms/<realm>`，组 claim 需在 client scope
+里加 Group Membership mapper 并把 `groupClaim` 设为 mapper 的
+claim 名（默认 `groups`，值可能带 `/` 前缀，`roleMap` 的键要与之
+一致）。
 
 ## API Keys
 

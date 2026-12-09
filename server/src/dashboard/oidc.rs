@@ -617,6 +617,38 @@ fn fail(status: StatusCode, msg: &str) -> Response {
     (status, msg.to_string()).into_response()
 }
 
+/// #8 slice 3: browser-facing OIDC failures land back on the login
+/// page with a coarse error code the UI translates. The code is the
+/// only thing in the URL — no provider text, claim values, or other
+/// detail (the audit log keeps the precise category).
+fn login_error(code: &str) -> Response {
+    Redirect::to(&format!("/login?error={code}")).into_response()
+}
+
+/// Map an audit category to the login-page error code.
+fn ui_error_code(category: &str) -> &'static str {
+    match category {
+        // Provider refused (user cancelled, consent denied, ...).
+        "provider_error" => "oidc_denied",
+        // Login state cookie missing/invalid/mismatched/replayed.
+        "callback_malformed"
+        | "state_cookie_missing"
+        | "state_cookie_invalid"
+        | "state_mismatch"
+        | "state_replay" => "oidc_state",
+        // IdP could not be reached for discovery/JWKS.
+        "discovery_failed" => "oidc_unreachable",
+        // Authenticated but not admitted (domain/subject/role policy).
+        "subject_not_allowed"
+        | "domain_not_allowed"
+        | "email_missing"
+        | "email_unverified"
+        | "no_role_mapping" => "oidc_not_allowed",
+        // Token exchange/verification and local misconfiguration.
+        _ => "oidc_failed",
+    }
+}
+
 fn audit_failure(peer: std::net::IpAddr, identity: &str, category: &str) {
     audit::event_detail(
         "login.failure",
@@ -641,20 +673,14 @@ pub async fn oidc_start(
         Err(e) => {
             tracing::warn!("oidc start: {e}");
             audit_failure(peer.ip(), "unknown", "discovery_failed");
-            return fail(
-                StatusCode::BAD_GATEWAY,
-                "identity provider unreachable; try again later",
-            );
+            return login_error(ui_error_code("discovery_failed"));
         }
     };
     let client = match oidc.client(&metadata) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("oidc start: client setup failed: {e}");
-            return fail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "oidc login misconfigured",
-            );
+            return login_error(ui_error_code("misconfigured"));
         }
     };
     let state_value = random_hex();
@@ -712,9 +738,9 @@ pub async fn oidc_callback(
     };
     let secure = cookie_secure(&headers, state.cfg.external_url(), &state.trusted_proxies);
     let clear_state = state_cookie("", true, secure);
-    let reject = |status: StatusCode, category: &str, msg: &str| {
+    let reject = |category: &str| {
         audit_failure(peer.ip(), "unknown", category);
-        let mut res = fail(status, msg);
+        let mut res = login_error(ui_error_code(category));
         res.headers_mut()
             .insert(header::SET_COOKIE, clear_state.clone());
         res
@@ -723,79 +749,43 @@ pub async fn oidc_callback(
     if query.error.is_some() {
         // Provider-side refusal (user cancelled, consent denied, ...).
         // The provider's error_description is not reflected or logged.
-        return reject(
-            StatusCode::BAD_REQUEST,
-            "provider_error",
-            "identity provider refused the login",
-        );
+        return reject("provider_error");
     }
     let (Some(code), Some(state_param)) = (query.code, query.state) else {
-        return reject(
-            StatusCode::BAD_REQUEST,
-            "callback_malformed",
-            "missing code or state",
-        );
+        return reject("callback_malformed");
     };
     let Some(cookie) = extract_cookie(&headers, STATE_COOKIE) else {
-        return reject(
-            StatusCode::BAD_REQUEST,
-            "state_cookie_missing",
-            "login state expired; start again",
-        );
+        return reject("state_cookie_missing");
     };
     let Some(payload) = verify_state(&oidc.signing_key, &cookie, now_unix()) else {
-        return reject(
-            StatusCode::BAD_REQUEST,
-            "state_cookie_invalid",
-            "login state invalid; start again",
-        );
+        return reject("state_cookie_invalid");
     };
     if !orbien_core::auth::constant_time_eq(state_param.as_bytes(), payload.state.as_bytes()) {
-        return reject(
-            StatusCode::BAD_REQUEST,
-            "state_mismatch",
-            "login state mismatch; start again",
-        );
+        return reject("state_mismatch");
     }
     if !oidc.consume_state(&payload.state) {
-        return reject(
-            StatusCode::BAD_REQUEST,
-            "state_replay",
-            "login state already used; start again",
-        );
+        return reject("state_replay");
     }
 
     let metadata = match oidc.metadata().await {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!("oidc callback: {e}");
-            return reject(
-                StatusCode::BAD_GATEWAY,
-                "discovery_failed",
-                "identity provider unreachable; try again later",
-            );
+            return reject("discovery_failed");
         }
     };
     let client = match oidc.client(&metadata) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("oidc callback: client setup failed: {e}");
-            return reject(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "misconfigured",
-                "oidc login misconfigured",
-            );
+            return reject("misconfigured");
         }
     };
     let exchange = match client.exchange_code(AuthorizationCode::new(code)) {
         Ok(req) => req,
         Err(e) => {
             tracing::warn!("oidc token exchange unavailable: {e}");
-            return reject(
-                StatusCode::BAD_GATEWAY,
-                "token_exchange_failed",
-                "identity provider rejected the login",
-            );
+            return reject("token_exchange_failed");
         }
     };
     let token_response = match exchange
@@ -808,19 +798,11 @@ pub async fn oidc_callback(
             // Error text from the token endpoint never includes our
             // secret or the code; log it, return a generic message.
             tracing::warn!("oidc token exchange failed: {e}");
-            return reject(
-                StatusCode::BAD_GATEWAY,
-                "token_exchange_failed",
-                "identity provider rejected the login",
-            );
+            return reject("token_exchange_failed");
         }
     };
     let Some(id_token) = token_response.id_token() else {
-        return reject(
-            StatusCode::UNAUTHORIZED,
-            "id_token_missing",
-            "identity provider returned no ID token",
-        );
+        return reject("id_token_missing");
     };
     let nonce = Nonce::new(payload.nonce.clone());
     let claims = match id_token.claims(&client.id_token_verifier(), &nonce) {
@@ -853,11 +835,7 @@ pub async fn oidc_callback(
                 Some(c) => c,
                 None => {
                     tracing::warn!("oidc ID token verification failed: {first_err}");
-                    return reject(
-                        StatusCode::UNAUTHORIZED,
-                        "token_invalid",
-                        "identity token verification failed",
-                    );
+                    return reject("token_invalid");
                 }
             }
         }
@@ -878,10 +856,7 @@ pub async fn oidc_callback(
         Ok(role) => role,
         Err(reason) => {
             audit_failure(peer.ip(), &identity, reason.category());
-            let mut res = fail(
-                StatusCode::FORBIDDEN,
-                "this account is not allowed to use the dashboard",
-            );
+            let mut res = login_error(ui_error_code(reason.category()));
             res.headers_mut().insert(header::SET_COOKIE, clear_state);
             return res;
         }
@@ -892,7 +867,7 @@ pub async fn oidc_callback(
         .or_else(|| mapped.email.clone())
         .unwrap_or_else(|| mapped.sub.clone());
     let Some(auth) = &state.auth else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "auth not configured");
+        return login_error(ui_error_code("misconfigured"));
     };
     // Keep the ID token only when end-session-on-logout needs it as
     // id_token_hint; otherwise it is dropped here.
@@ -1057,6 +1032,18 @@ mod tests {
         c.email_verified = None;
         c.groups = vec![];
         assert_eq!(map_role(&config, &c), Ok(Role::Admin));
+    }
+
+    #[test]
+    fn ui_error_codes_are_coarse() {
+        assert_eq!(ui_error_code("provider_error"), "oidc_denied");
+        assert_eq!(ui_error_code("state_replay"), "oidc_state");
+        assert_eq!(ui_error_code("state_mismatch"), "oidc_state");
+        assert_eq!(ui_error_code("discovery_failed"), "oidc_unreachable");
+        assert_eq!(ui_error_code("domain_not_allowed"), "oidc_not_allowed");
+        assert_eq!(ui_error_code("no_role_mapping"), "oidc_not_allowed");
+        assert_eq!(ui_error_code("token_invalid"), "oidc_failed");
+        assert_eq!(ui_error_code("anything_else"), "oidc_failed");
     }
 
     #[test]

@@ -30,6 +30,11 @@ const router = createRouter({
             component: () => import('@/views/TunnelDetail.vue'),
         },
         {
+            path: '/settings',
+            name: 'settings',
+            component: () => import('@/views/Settings.vue'),
+        },
+        {
             path: '/login',
             name: 'login',
             meta: {public: true},

@@ -12,6 +12,7 @@ import {fetchClient, fetchReconnects, fetchTunnels, kickClient} from '@/api'
 import {ApiError} from '@/api/errors'
 import type {ClientInfo, ReconnectEvent, TunnelInfo} from '@/types/api'
 import {useLocale} from '@/composables/useLocale'
+import {useAuthStore} from '@/stores/auth'
 import {usePresence} from '@/composables/usePresence'
 import {useToast} from '@/composables/useToast'
 import {formatTunnelEndpoint, isHttpTunnelType} from '@/utils/format'
@@ -20,6 +21,7 @@ import searchIcon from '@/assets/icon/search.svg?raw'
 const route = useRoute()
 const router = useRouter()
 const {t} = useLocale()
+const auth = useAuthStore()
 const {isOnline, statusLabel, formatSeen} = usePresence()
 const {show: showToast} = useToast()
 
@@ -288,7 +290,7 @@ onUnmounted(() => {
           </div>
           <div class="head-right">
             <button
-                v-if="isOnline(client.status)"
+                v-if="isOnline(client.status) && !auth.isViewer"
                 type="button"
                 class="kick-btn"
                 :disabled="kicking"
@@ -426,6 +428,7 @@ onUnmounted(() => {
       </section>
 
       <PushTunnelForm
+          v-if="!auth.isViewer"
           :session-id="client.sessionId"
           :online="isOnline(client.status)"
           @pushed="loadTunnels"

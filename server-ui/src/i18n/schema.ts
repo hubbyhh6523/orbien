@@ -4,6 +4,9 @@ export interface MessageSchema {
         monitor: string
         tunnels: string
         clients: string
+        dashboard: string
+        tokens: string
+        settings: string
     }
     actions: {
         themeToLight: string
@@ -26,6 +29,7 @@ export interface MessageSchema {
         prevPage: string
         nextPage: string
         back: string
+        refresh: string
     }
     login: {
         title: string
@@ -48,6 +52,44 @@ export interface MessageSchema {
         errorFailed: string
         errorWebAuthn: string
         errorRegister: string
+        ssoSubmit: string
+        orDivider: string
+        errorOidcDenied: string
+        errorOidcState: string
+        errorOidcUnreachable: string
+        errorOidcNotAllowed: string
+        errorOidcFailed: string
+    }
+    settings: {
+        healthTitle: string
+        status: string
+        version: string
+        uptime: string
+        onlineClients: string
+        activeConns: string
+        healthFetchFailed: string
+        configTitle: string
+        reloadTitle: string
+        reloadDesc: string
+        reloadBtn: string
+        reloading: string
+        reloadSuccess: string
+        reloadFailed: string
+        appliedKeys: string
+        restartKeys: string
+        noChanges: string
+        authTitle: string
+        authMethods: string
+        authRole: string
+        authOidcIssuer: string
+        authAllowedDomains: string
+        authRoleMap: string
+        authDefaultRole: string
+        authAllowedSubjects: string
+        authSessionTtl: string
+        authNone: string
+        authFailClosed: string
+        viewerReadOnly: string
     }
     overview: {
         totalClients: string

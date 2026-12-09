@@ -8,6 +8,7 @@ import PaginationBar from '@/components/PaginationBar.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import {kickClient} from '@/api'
 import {useDashboardStore} from '@/stores/dashboard'
+import {useAuthStore} from '@/stores/auth'
 import {useLocale} from '@/composables/useLocale'
 import {usePresence} from '@/composables/usePresence'
 import {useToast} from '@/composables/useToast'
@@ -21,6 +22,7 @@ const FILTERS: StatusFilter[] = ['all', 'online', 'offline']
 const SORT_KEYS: SortKey[] = ['default', 'tunnels', 'activeConnections', 'uptime']
 
 const store = useDashboardStore()
+const auth = useAuthStore()
 const router = useRouter()
 const {t} = useLocale()
 const {isOnline, statusLabel, formatSeen} = usePresence()
@@ -283,7 +285,7 @@ async function onKick(sessionId: string, evt: Event) {
 
       <div class="client-right">
         <button
-            v-if="isOnline(c.status)"
+            v-if="isOnline(c.status) && !auth.isViewer"
             type="button"
             class="kick-btn"
             :disabled="kicking === c.sessionId"
