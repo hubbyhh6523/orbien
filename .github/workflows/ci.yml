@@ -35,15 +35,16 @@ jobs:
     with:
       os: ${{ matrix.os }}
 
-  # macOS runs the same steps but gates nothing: macos-14 runners are
+  # macOS runs the same steps but gates nothing: macos-14 runners were
   # routinely cancelled within seconds, and when macOS was a leg of the
   # matrix above, that cancellation skipped Build + the entire E2E suite
-  # on every run. continue-on-error is set inside test-job.yml.
+  # on every run. Now on macos-15 and still advisory only;
+  # continue-on-error is set inside test-job.yml.
   test-macos:
-    name: Test (macos-14)
+    name: Test (macos-15)
     uses: ./.github/workflows/test-job.yml
     with:
-      os: macos-14
+      os: macos-15
 
   # ── L1: build release binaries (Linux, reused by E2E jobs) ────────────────
   build:

@@ -1,7 +1,7 @@
 name: Test job
 
 # Reusable per-OS test job for ci.yml. Split out so the macOS leg can run
-# as its own non-blocking job: macos-14 runners are routinely cancelled
+# as its own non-blocking job: macos-14 runners were routinely cancelled
 # within seconds, and a cancelled matrix leg skips every job that needs
 # the matrix (which silently skipped Build + the whole E2E suite).
 on:
@@ -25,7 +25,7 @@ jobs:
     name: Run tests
     runs-on: ${{ inputs.os }}
     # macOS is advisory only; ubuntu/windows legs gate Build + E2E.
-    continue-on-error: ${{ inputs.os == 'macos-14' }}
+    continue-on-error: ${{ inputs.os == 'macos-15' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
