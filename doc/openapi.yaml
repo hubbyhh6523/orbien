@@ -369,9 +369,10 @@ components:
           description: Changed keys that need a process restart to take effect (listen, ports, root_domain, gateway settings, the shared login token, …).
     AuthStatus:
       type: object
-      required: [webauthn, password]
+      required: [webauthn, password, oidc]
       properties:
-        webauthn: { type: boolean, description: Passkey login is configured. }
+        webauthn: { type: boolean, description: Passkey login is configured and enabled in dashboard.auth.methods. }
+        oidc: { type: boolean, description: OIDC SSO login is enabled (always false until OIDC support lands). }
         password: { type: boolean, description: Password login is configured. }
     LoginReq:
       type: object
@@ -521,7 +522,7 @@ paths:
               example:
                 code: 200
                 msg: success
-                data: { webauthn: false, password: true }
+                data: { webauthn: false, password: true, oidc: false }
   /api/v1/auth/login:
     post:
       tags: [auth]
@@ -571,6 +572,44 @@ paths:
                     properties:
                       data: { nullable: true }
               example: { code: 200, msg: success, data: null }
+  /api/v1/auth/sessions/{user}:
+    delete:
+      tags: [auth]
+      summary: Revoke all dashboard sessions of one identity (admin).
+      description: |
+        `user` is the namespaced identity (`local:<name>`; OIDC identities
+        arrive with SSO) or a bare username. Requires an admin session,
+        Basic Auth, or a read-write API key; viewer sessions and
+        read-scoped keys get 403. The revocation is audit-logged.
+      parameters:
+        - name: user
+          in: path
+          required: true
+          schema: { type: string }
+          example: "local:admin"
+      responses:
+        '200':
+          description: Sessions revoked; `revoked` counts removed sessions.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        required: [user, revoked]
+                        properties:
+                          user: { type: string }
+                          revoked: { type: integer }
+              example:
+                code: 200
+                msg: success
+                data: { user: "local:admin", revoked: 1 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Viewer role or read-scoped API key cannot perform writes.
   /api/v1/auth/webauthn/register/begin:
     post:
       tags: [auth]

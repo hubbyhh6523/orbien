@@ -11,7 +11,7 @@
 //! * `Service::new(ServerConfig::default())` is safe in CI: when cert/key
 //!   paths are empty, TLS is not enabled.
 
-use super::auth::AuthState;
+use super::auth::{AuthState, Role};
 use super::routes;
 use super::DashState;
 use crate::service::Service;
@@ -19,7 +19,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::middleware;
 use http_body_util::BodyExt;
-use orbien_core::config::{ApiKeyConfig, ApiKeyScope, DashboardConfig, ServerConfig};
+use orbien_core::config::{
+    ApiKeyConfig, ApiKeyScope, AuthMethod, DashboardAuthConfig, DashboardConfig, ServerConfig,
+};
 use serde_json::Value;
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -1557,5 +1559,181 @@ mod tests {
         // the whole endpoint, so assert real newlines here too.
         assert!(text.contains("orbien_https_gateway_failures_total{reason=\"https_no_match\"} 0\n"));
         assert!(!text.contains("\\norbien_https_gateway_failures_total"));
+    }
+
+    // ── #8: roles, methods gating, revocation ─────────────────────────────
+
+    fn state_with_methods(
+        methods: Option<Vec<AuthMethod>>,
+        break_glass: bool,
+    ) -> (Arc<DashState>, Arc<AuthState>) {
+        let cfg = ServerConfig::default();
+        let svc = Arc::new(Service::new(cfg).expect("Service::new"));
+        let web_cfg = DashboardConfig {
+            addr: "127.0.0.1".into(),
+            port: 0,
+            user: "admin".into(),
+            password: "secret".into(),
+            disable_auth: false,
+            auth: DashboardAuthConfig { methods },
+            ..Default::default()
+        };
+        let auth = Arc::new(AuthState::session_only().with_break_glass(break_glass));
+        let state = Arc::new(DashState {
+            svc,
+            cfg: web_cfg,
+            auth: Some(auth.clone()),
+            trusted_proxies: vec![],
+        });
+        (state, auth)
+    }
+
+    fn cookie_req(method: &str, uri: &str, token: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("cookie", format!("orbien_session={token}"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn viewer_session_reads_but_cannot_write() {
+        let (state, auth) = state_with_methods(None, false);
+        let token = auth.create_session_with(
+            "vera",
+            "oidc:https://idp.example.com:vera",
+            Role::Viewer,
+            std::time::Duration::from_secs(3600),
+        );
+        let (status, _) = call(state.clone(), cookie_req("GET", "/api/v1/clients", &token)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(
+            state.clone(),
+            cookie_req("POST", "/api/v1/config/reload", &token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Revocation is a write too — viewer cannot revoke anyone.
+        let (status, _) = call(
+            state,
+            cookie_req("DELETE", "/api/v1/auth/sessions/local:admin", &token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn passkey_registration_refused_for_viewer() {
+        let (state, auth) = state_with_methods(None, false);
+        let viewer = auth.create_session_with(
+            "vera",
+            "oidc:https://idp.example.com:vera",
+            Role::Viewer,
+            std::time::Duration::from_secs(3600),
+        );
+        let admin = auth.create_session("admin");
+        for (token, want) in [
+            (viewer, StatusCode::UNAUTHORIZED),
+            (admin, StatusCode::NOT_IMPLEMENTED),
+        ] {
+            // Admin passes authorization and only fails because WebAuthn
+            // is not configured in this state (501); viewer never gets there.
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/webauthn/register/begin")
+                .header("content-type", "application/json")
+                .header("cookie", format!("orbien_session={token}"))
+                .body(Body::from(r#"{"username":"admin"}"#))
+                .unwrap();
+            let (status, _) = call(state.clone(), req).await;
+            assert_eq!(status, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn revocation_kills_all_sessions_of_identity() {
+        let (state, auth) = state_with_methods(None, false);
+        let a = auth.create_session("admin");
+        let b = auth.create_session("admin");
+        // Unauthenticated revocation is not public.
+        let (status, _) = call(
+            state.clone(),
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/auth/sessions/local:admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, json) = call(
+            state.clone(),
+            cookie_req("DELETE", "/api/v1/auth/sessions/local:admin", &a),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"]["revoked"], 2);
+        let (status, _) = call(state, cookie_req("GET", "/api/v1/clients", &b)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn methods_gate_password_and_basic_until_break_glass() {
+        // webauthn-only: password login and Basic Auth are off.
+        let (state, _auth) = state_with_methods(Some(vec![AuthMethod::Webauthn]), false);
+        let login = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/login")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"username":"admin","password":"secret"}"#))
+            .unwrap();
+        let (status, _) = call(state.clone(), login).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let req = Request::get("/api/v1/clients")
+            .header("authorization", basic_header("admin", "secret"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = call(state.clone(), req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, json) = call(
+            state,
+            Request::get("/api/v1/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"]["password"], false);
+        assert_eq!(json["data"]["oidc"], false);
+
+        // Break-glass re-enables both paths.
+        let (state, _auth) = state_with_methods(Some(vec![AuthMethod::Webauthn]), true);
+        let login = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/login")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"username":"admin","password":"secret"}"#))
+            .unwrap();
+        let (status, _) = call(state.clone(), login).await;
+        assert_eq!(status, StatusCode::OK);
+        let req = Request::get("/api/v1/clients")
+            .header("authorization", basic_header("admin", "secret"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = call(state, req).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn methods_gate_webauthn() {
+        let (state, _auth) = state_with_methods(Some(vec![AuthMethod::Password]), false);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/webauthn/login/begin")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = call(state, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }

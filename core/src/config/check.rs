@@ -153,8 +153,7 @@ impl ServerConfig {
             if !super::server::dashboard_addr_is_loopback(&self.dashboard.addr)
                 && !self
                     .dashboard
-                    .webauthn_origin
-                    .trim()
+                    .external_url()
                     .to_ascii_lowercase()
                     .starts_with("https://")
             {

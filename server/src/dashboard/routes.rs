@@ -39,6 +39,11 @@ pub fn router(state: Arc<DashState>) -> Router {
         .route("/api/v1/auth/status", get(auth_routes::auth_status))
         .route("/api/v1/auth/login", post(auth_routes::login))
         .route("/api/v1/auth/logout", post(auth_routes::logout))
+        // #8: admin session revocation (not public — see auth middleware).
+        .route(
+            "/api/v1/auth/sessions/{user}",
+            delete(auth_routes::revoke_sessions),
+        )
         .route(
             "/api/v1/auth/webauthn/register/begin",
             post(auth_routes::webauthn_register_begin),

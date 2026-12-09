@@ -4,16 +4,18 @@ use super::{
     audit::{self, AuditActor},
     auth::{
         clear_wa_state_cookie, client_key, cookie_secure, credentials_match, session_cookie,
-        wa_state_cookie, AuthState,
+        wa_state_cookie, AuthInfo, AuthKind, AuthState, Role,
     },
     DashState,
 };
+use axum::extract::Path;
 use axum::{
     extract::ConnectInfo,
     extract::{Json, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
+use orbien_core::config::AuthMethod;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
@@ -37,6 +39,46 @@ fn ok<T: Serialize>(data: T) -> Json<Resp<T>> {
 
 fn err(status: StatusCode, msg: &str) -> Response {
     (status, msg.to_string()).into_response()
+}
+
+// ── session revocation (#8) ───────────────────────────────────────────────────
+
+/// `DELETE /api/v1/auth/sessions/{user}` — revoke every dashboard session
+/// of one identity (`local:<name>`, later `oidc:<iss>:<sub>`; a bare
+/// username also matches). Admin only: viewer sessions and read-scoped
+/// API keys are already 403'd by the middleware write gate; the role
+/// check here is defense in depth. Under `disable_auth` (loopback dev)
+/// there is no identity and the call is allowed, like every other route.
+pub async fn revoke_sessions(
+    State(state): State<Arc<DashState>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    Path(user): Path<String>,
+    req: axum::http::Request<axum::body::Body>,
+) -> Response {
+    let actor = AuditActor::from_request(&req);
+    if let Some(info) = req.extensions().get::<AuthInfo>() {
+        let allowed = info.role == Role::Admin
+            && match info.kind {
+                AuthKind::Session | AuthKind::Basic => true,
+                AuthKind::ApiKey => info.scope.map(|s| s.allows_write()).unwrap_or(false),
+            };
+        if !allowed {
+            return err(StatusCode::FORBIDDEN, "admin role required");
+        }
+    }
+    let auth = match get_sessions(&state) {
+        Ok(a) => a,
+        Err(e) => return *e,
+    };
+    let revoked = auth.revoke_sessions_for(&user);
+    audit::event(
+        "auth.sessions.revoke",
+        &actor,
+        &user,
+        "success",
+        Some(peer.ip()),
+    );
+    ok(serde_json::json!({ "user": user, "revoked": revoked })).into_response()
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -69,7 +111,16 @@ fn get_sessions(state: &DashState) -> Result<&AuthState, Box<Response>> {
 }
 
 fn cookie_is_secure(state: &DashState, headers: &axum::http::HeaderMap) -> bool {
-    cookie_secure(headers, &state.cfg.webauthn_origin, &state.trusted_proxies)
+    // #8: one external-URL source for cookie Secure (and WebAuthn origin).
+    cookie_secure(headers, state.cfg.external_url(), &state.trusted_proxies)
+}
+
+fn break_glass(state: &DashState) -> bool {
+    state
+        .auth
+        .as_ref()
+        .map(|a| a.break_glass())
+        .unwrap_or(false)
 }
 
 // ── auth status (public) ───────────────────────────────────────────────────
@@ -80,10 +131,16 @@ pub async fn auth_status(State(state): State<Arc<DashState>>) -> Response {
         .as_ref()
         .map(|a| a.webauthn_enabled())
         .unwrap_or(false);
-    let password_available = !state.cfg.user.is_empty();
+    // #8: availability follows dashboard.auth.methods (break-glass
+    // re-enables the password form so the operator can actually use it).
+    let password_available =
+        !state.cfg.user.is_empty() && state.cfg.password_login_enabled(break_glass(&state));
+    let webauthn_available = webauthn_available && state.cfg.method_enabled(AuthMethod::Webauthn);
     ok(serde_json::json!({
         "webauthn": webauthn_available,
         "password": password_available,
+        // OIDC lands in slice 2; the frontend already understands the field.
+        "oidc": false,
     }))
     .into_response()
 }
@@ -102,6 +159,19 @@ pub async fn login(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     Json(body): Json<LoginReq>,
 ) -> Response {
+    // #8: password method gated by dashboard.auth.methods; break-glass
+    // (ORBIEN_BREAK_GLASS=1) re-enables it, loudly.
+    let break_glass_on = break_glass(&state);
+    if !state.cfg.password_login_enabled(break_glass_on) {
+        audit::event(
+            "login.failure",
+            &AuditActor::login("password", &body.username),
+            &body.username,
+            "failure",
+            Some(peer.ip()),
+        );
+        return err(StatusCode::FORBIDDEN, "password login is disabled");
+    }
     // 真实对端 IP 是限速键的不可伪造分量（M2 修复）
     let key = client_key(&headers, Some(peer.ip()), &state.trusted_proxies);
     if let Some(auth) = &state.auth {
@@ -141,6 +211,17 @@ pub async fn login(
         Err(e) => return *e,
     };
     let token = auth.create_session(&body.username);
+    if break_glass_on && !state.cfg.method_enabled(AuthMethod::Password) {
+        // #8: break-glass use must be unmissable in the audit log.
+        audit::event(
+            "login.break_glass",
+            &AuditActor::login("password", &body.username),
+            &body.username,
+            "success",
+            Some(peer.ip()),
+        );
+        tracing::warn!(user = %body.username, "break-glass password login while password method is disabled");
+    }
     audit::event(
         "login.success",
         &AuditActor::login("password", &body.username),
@@ -182,6 +263,9 @@ pub async fn webauthn_register_begin(
     headers: axum::http::HeaderMap,
     Json(body): Json<RegBeginReq>,
 ) -> Response {
+    if !state.cfg.method_enabled(AuthMethod::Webauthn) {
+        return err(StatusCode::FORBIDDEN, "webauthn login is disabled");
+    }
     if !registration_authorized(&state, &headers) {
         return err(
             StatusCode::UNAUTHORIZED,
@@ -261,6 +345,9 @@ pub async fn webauthn_register_finish(
     headers: axum::http::HeaderMap,
     Json(body): Json<RegFinishReq>,
 ) -> Response {
+    if !state.cfg.method_enabled(AuthMethod::Webauthn) {
+        return err(StatusCode::FORBIDDEN, "webauthn login is disabled");
+    }
     if !registration_authorized(&state, &headers) {
         return err(
             StatusCode::UNAUTHORIZED,
@@ -315,6 +402,9 @@ pub async fn webauthn_login_begin(
     headers: axum::http::HeaderMap,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
 ) -> Response {
+    if !state.cfg.method_enabled(AuthMethod::Webauthn) {
+        return err(StatusCode::FORBIDDEN, "webauthn login is disabled");
+    }
     let auth = match get_auth(&state) {
         Ok(a) => a,
         Err(e) => return *e,
@@ -373,6 +463,9 @@ pub async fn webauthn_login_finish(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     Json(credential): Json<PublicKeyCredential>,
 ) -> Response {
+    if !state.cfg.method_enabled(AuthMethod::Webauthn) {
+        return err(StatusCode::FORBIDDEN, "webauthn login is disabled");
+    }
     let auth = match get_auth(&state) {
         Ok(a) => a,
         Err(e) => return *e,
@@ -457,18 +550,34 @@ fn uuid_for_name(name: &str) -> uuid::Uuid {
 fn current_username(state: &DashState, headers: &axum::http::HeaderMap) -> Option<String> {
     let auth = state.auth.as_ref()?;
     let token = super::auth::extract_cookie(headers, "orbien_session")?;
-    auth.validate_session(&token)
+    auth.validate_session(&token).map(|info| info.username)
 }
 
-fn registration_authorized(state: &DashState, headers: &axum::http::HeaderMap) -> bool {
+/// #8: passkey registration is a local-admin operation. A viewer session
+/// (OIDC, slice 2) registering a passkey would mint itself a local admin
+/// login — the escalation this check exists to close. The username comes
+/// from the authenticated identity, never the request body: a local-admin
+/// session yields its own username; Basic Auth (password method or
+/// break-glass) yields the configured dashboard user.
+fn registration_username(state: &DashState, headers: &axum::http::HeaderMap) -> Option<String> {
     if let Some(auth) = &state.auth {
         if let Some(token) = super::auth::extract_cookie(headers, "orbien_session") {
-            if auth.validate_session(&token).is_some() {
-                return true;
+            if let Some(info) = auth.validate_session(&token) {
+                if info.role == Role::Admin && info.identity.starts_with("local:") {
+                    return Some(info.username);
+                }
+                return None;
             }
         }
     }
-    basic_headers_ok(state, headers)
+    if state.cfg.password_login_enabled(break_glass(state)) && basic_headers_ok(state, headers) {
+        return Some(state.cfg.user.clone());
+    }
+    None
+}
+
+fn registration_authorized(state: &DashState, headers: &axum::http::HeaderMap) -> bool {
+    registration_username(state, headers).is_some()
 }
 
 fn basic_headers_ok(state: &DashState, headers: &axum::http::HeaderMap) -> bool {

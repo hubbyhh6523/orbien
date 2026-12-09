@@ -27,11 +27,11 @@ pub async fn run(svc: Arc<Service>, cfg: DashboardConfig) -> Result<()> {
     // non-empty, so a partial config is treated as "disabled".
     let auth_state: Option<Arc<auth::AuthState>> = Some(Arc::new(if cfg.webauthn_enabled() {
         let store_path = cfg.passkey_store_path.clone();
-        match auth::AuthState::new(&cfg.webauthn_rp_id, &cfg.webauthn_origin) {
+        match auth::AuthState::new(&cfg.webauthn_rp_id, cfg.external_url()) {
             Ok(a) => {
                 tracing::info!(
                     rp_id = %cfg.webauthn_rp_id,
-                    origin = %cfg.webauthn_origin,
+                    origin = %cfg.external_url(),
                     "WebAuthn enabled"
                 );
                 // M3: opt-in passkey persistence via [dashboard] passkeyStorePath.
@@ -50,6 +50,24 @@ pub async fn run(svc: Arc<Service>, cfg: DashboardConfig) -> Result<()> {
         tracing::info!("WebAuthn not configured, using password sessions + Basic Auth");
         auth::AuthState::session_only()
     }));
+
+    // #8: break-glass switch from the environment. When on, the
+    // password path works regardless of dashboard.auth.methods; every
+    // use is audit-logged. Intended for IdP outages, not steady state.
+    let break_glass = std::env::var("ORBIEN_BREAK_GLASS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if break_glass {
+        tracing::warn!("ORBIEN_BREAK_GLASS is set: password login enabled regardless of dashboard.auth.methods");
+    }
+    let auth_state = auth_state.map(|a| {
+        // AuthState is not Clone; rebuild the Arc around the unwrapped
+        // value when we still own it (we do — nothing shared it yet).
+        match Arc::try_unwrap(a) {
+            Ok(inner) => Arc::new(inner.with_break_glass(break_glass)),
+            Err(a) => a,
+        }
+    });
 
     // #3: parse once at startup (`validate()` already rejected bad entries)
     // so the middleware never parses per request.
