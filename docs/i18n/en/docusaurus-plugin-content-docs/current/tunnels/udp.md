@@ -41,6 +41,7 @@ dig @YOUR_SERVER_IP -p 9000 example.com
 | Parameter                        | Required | Default     | Description                                      |
 |----------------------------------|----------|-------------|--------------------------------------------------|
 | `udpPacketSize`                  | No       | `1500`      | Max UDP datagram size; must match the server     |
+| `udpWorkReadSecs`                | No       | `60`        | Server UDP data-connection read deadline (s): reconnects after this long without a packet/ping; values below 31 count as 31 |
 | `name`                           | Yes      |             | Tunnel name; must be unique                      |
 | `protocol`                       | Yes      |             | Always `udp`                                     |
 | `service`                        | Yes      |             | Local service address, e.g. `127.0.0.1:53`       |

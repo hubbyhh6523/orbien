@@ -16,6 +16,18 @@ udpPacketSize = 1500
 # Set false to refuse every P2P pairing. Read at startup.
 #allowP2p = false
 
+# How long a visitor waits for a data connection from the client
+# before being refused. Waiting visitors hold a per-tunnel waiting
+# slot (limits.maxWaitingVisitorsPerTunnel), so very large values
+# let stuck visitors occupy slots for a long time. Default 10.
+#workConnTimeoutSecs = 10
+
+# UDP tunnel data-connection read deadline: no message (packet or
+# ping) for this long and the server reconnects the data
+# connection. Must exceed the client's 30 s ping interval; values
+# below 31 are raised to 31. Default 60.
+#udpWorkReadSecs = 60
+
 # Deny inbound connections from these source CIDRs (blocklist).
 # Applies to tcp/udp tunnels, the control port and the http/https gateways.
 # denySrcCidrs = ["10.0.0.0/8", "192.168.0.0/16"]

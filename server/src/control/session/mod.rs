@@ -348,6 +348,11 @@ impl Control {
         self.cfg.limits.idle_timeout()
     }
 
+    /// UDP data-connection read deadline (`udpWorkReadSecs`, #24).
+    pub fn udp_work_read_deadline(&self) -> Duration {
+        self.cfg.udp_work_read_deadline()
+    }
+
     /// Current access policy (live: reloads apply immediately, #11).
     pub async fn access_policy(&self) -> Arc<AccessPolicy> {
         Arc::clone(&*self.access.read().await)

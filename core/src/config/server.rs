@@ -1624,6 +1624,14 @@ impl ServerConfig {
         if self.udp_work_read_secs == 0 {
             self.udp_work_read_secs = 60;
         }
+        // #24: the UDP data-conn read deadline must exceed the
+        // client's data ping interval, or an idle data connection
+        // is declared dead before the next ping arrives and churns
+        // through reconnects. Values at or below the interval are
+        // raised to one second above it.
+        self.udp_work_read_secs = self
+            .udp_work_read_secs
+            .max(crate::udp::DATA_PING_INTERVAL.as_secs() + 1);
         if self.work_conn_timeout_secs == 0 {
             self.work_conn_timeout_secs = 10;
         }
@@ -2085,5 +2093,39 @@ mod tests {
         for h in ["8.8.8.8", "1.1.1.1", "idp.example.com", "accounts.google.com"] {
             assert!(!host_is_private(h), "{h}");
         }
+    }
+
+    // #24: the two formerly dead timeouts default to the values that
+    // used to be hardcoded (60 s / 10 s), and udpWorkReadSecs is
+    // clamped above the 30 s data ping interval.
+    #[test]
+    fn work_timeouts_default_and_clamp() {
+        use super::ServerConfig;
+        use std::time::Duration;
+
+        let mut cfg = ServerConfig::default();
+        cfg.complete();
+        assert_eq!(cfg.udp_work_read_deadline(), Duration::from_secs(60));
+        assert_eq!(cfg.work_conn_timeout(), Duration::from_secs(10));
+
+        // At or below the ping interval: raised to 31.
+        for secs in [1, 30] {
+            let mut cfg = ServerConfig::default();
+            cfg.udp_work_read_secs = secs;
+            cfg.complete();
+            assert_eq!(cfg.udp_work_read_secs, 31, "input {secs}");
+        }
+        // Above the floor: kept as written.
+        for secs in [31, 120] {
+            let mut cfg = ServerConfig::default();
+            cfg.udp_work_read_secs = secs;
+            cfg.complete();
+            assert_eq!(cfg.udp_work_read_secs, secs, "input {secs}");
+        }
+        // Explicit workConnTimeoutSecs is kept, no upper clamp.
+        let mut cfg = ServerConfig::default();
+        cfg.work_conn_timeout_secs = 3;
+        cfg.complete();
+        assert_eq!(cfg.work_conn_timeout(), Duration::from_secs(3));
     }
 }
