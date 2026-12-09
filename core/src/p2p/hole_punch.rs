@@ -85,13 +85,17 @@ pub async fn bind_punch_sockets() -> std::io::Result<Vec<UdpSocket>> {
 /// Gather this side's candidates on the punch sockets: STUN
 /// public address per family (same socket, so the mapping
 /// matches), then local interface addresses with the socket's
-/// port. Bounded by `deadline`; STUN failures just mean fewer
-/// candidates (LAN-only still works).
+/// port. Bounded by `deadline` — DNS resolution included
+/// (#62: an unbounded `lookup_host` behind a dead first
+/// nameserver ate the whole budget before any STUN query was
+/// sent); STUN failures just mean fewer candidates (LAN-only
+/// still works).
 pub async fn gather_candidates(
     sockets: &[UdpSocket],
     stun_servers: &[String],
     deadline: Instant,
 ) -> Vec<SocketAddr> {
+    let started = Instant::now();
     let mut out: Vec<SocketAddr> = Vec::new();
     let push = |addr: SocketAddr, out: &mut Vec<SocketAddr>| {
         if !out.contains(&addr) && out.len() < MAX_CANDIDATES {
@@ -99,36 +103,35 @@ pub async fn gather_candidates(
         }
     };
 
+    // Resolve each server once, concurrently, bounded by the
+    // deadline; the v4/v6 results are shared by both sockets
+    // (previously 2 sockets × N servers re-resolved serially).
+    let resolved = resolve_servers_with(stun_servers, deadline, |server| async move {
+        lookup_host(&server).await.map(|addrs| addrs.collect())
+    })
+    .await;
+
     // STUN first (the candidate that matters across NATs), one
-    // answer per family is enough; try servers in order until
-    // each family has one or the deadline looms.
-    for sock in sockets {
-        let want_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
-        for server in stun_servers {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let Some(server_addr) = resolve_family(server, want_v6).await else {
-                continue;
-            };
-            let wait = STUN_QUERY_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-            if wait.is_zero() {
-                break;
-            }
-            let opts = StunQueryOptions {
-                servers: Vec::new(),
-                timeout: wait,
-            };
-            match query_public_addr_with_socket(sock, server_addr, opts).await {
-                Ok(addr) => {
-                    push(addr, &mut out);
-                    break;
-                }
-                Err(e) => {
-                    tracing::debug!(server = %server, error = %e, "STUN query failed");
-                }
-            }
-        }
+    // answer per family is enough. Sockets query concurrently;
+    // servers on one socket stay serial — concurrent queries on
+    // a shared socket would race `recv_from` and drop each
+    // other's responses on transaction-id mismatch.
+    let stun_results = futures::future::join_all(
+        sockets
+            .iter()
+            .map(|sock| gather_stun_one(sock, stun_servers, &resolved, deadline)),
+    )
+    .await;
+    let mut stun_count = 0;
+    for addr in stun_results.into_iter().flatten() {
+        stun_count += 1;
+        push(addr, &mut out);
+    }
+    if !stun_servers.is_empty() && stun_count == 0 {
+        tracing::warn!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "STUN gathered no public candidate; local candidates only"
+        );
     }
 
     // Local interface addresses (same-LAN path). No interface
@@ -142,7 +145,7 @@ pub async fn gather_candidates(
             continue;
         };
         let port = local.port();
-        for ip in local_interface_ips(local.is_ipv6()).await {
+        for ip in local_interface_ips(local.is_ipv6(), deadline).await {
             if ip.is_loopback() || ip.is_unspecified() {
                 continue;
             }
@@ -152,12 +155,107 @@ pub async fn gather_candidates(
     out
 }
 
-async fn resolve_family(server: &str, want_v6: bool) -> Option<SocketAddr> {
-    let mut addrs = lookup_host(server).await.ok()?;
-    addrs.find(|a| a.is_ipv6() == want_v6)
+/// Resolve every STUN server concurrently, each bounded by
+/// `deadline`. A server whose resolution hangs (dead
+/// nameserver) or fails yields an empty list and does not
+/// delay the others past the deadline. The resolver is
+/// injected so tests can fake a hanging DNS.
+async fn resolve_servers_with<F, Fut>(
+    servers: &[String],
+    deadline: Instant,
+    resolve: F,
+) -> Vec<Vec<SocketAddr>>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>,
+{
+    futures::future::join_all(servers.iter().map(|server| {
+        let fut = resolve(server.clone());
+        async move {
+            match timeout_at(deadline, fut).await {
+                Ok(Ok(addrs)) => addrs,
+                Ok(Err(e)) => {
+                    tracing::warn!(server = %server, error = %e, "STUN server resolution failed");
+                    Vec::new()
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        server = %server,
+                        "STUN server resolution exceeded gather deadline; skipping"
+                    );
+                    Vec::new()
+                }
+            }
+        }
+    }))
+    .await
 }
 
-async fn local_interface_ips(want_v6: bool) -> Vec<IpAddr> {
+/// One socket's STUN gathering: try servers in order until one
+/// answers or the deadline looms.
+async fn gather_stun_one(
+    sock: &UdpSocket,
+    stun_servers: &[String],
+    resolved: &[Vec<SocketAddr>],
+    deadline: Instant,
+) -> Option<SocketAddr> {
+    let want_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    // No global IPv6 route: a v6 STUN query can only fail
+    // (ENETUNREACH), so don't spend budget on it (#62). Local
+    // ULA/link-local candidates are still gathered separately.
+    if want_v6 && !has_global_ipv6().await {
+        tracing::debug!("no global IPv6; skipping IPv6 STUN");
+        return None;
+    }
+    for (server, addrs) in stun_servers.iter().zip(resolved) {
+        let Some(&server_addr) = addrs.iter().find(|a| a.is_ipv6() == want_v6) else {
+            continue;
+        };
+        let wait = STUN_QUERY_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+        if wait.is_zero() {
+            break;
+        }
+        let opts = StunQueryOptions {
+            servers: Vec::new(),
+            timeout: wait,
+        };
+        match query_public_addr_with_socket(sock, server_addr, opts).await {
+            Ok(addr) => return Some(addr),
+            Err(e) => {
+                tracing::warn!(server = %server, error = %e, "STUN query failed");
+            }
+        }
+    }
+    None
+}
+
+/// Whether this host has a global IPv6 source address, via a
+/// route probe (UDP connect sends nothing).
+async fn has_global_ipv6() -> bool {
+    let Ok(sock) = UdpSocket::bind("[::]:0").await else {
+        return false;
+    };
+    if sock.connect("[2606:4700:4700::1111]:53").await.is_err() {
+        return false;
+    }
+    sock.local_addr()
+        .map(|a| is_global_ipv6(a.ip()))
+        .unwrap_or(false)
+}
+
+fn is_global_ipv6(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_unicast_link_local()
+                && (v6.segments()[0] & 0xfe00) != 0xfc00 // ULA fc00::/7
+        }
+        IpAddr::V4(_) => false,
+    }
+}
+
+async fn local_interface_ips(want_v6: bool, deadline: Instant) -> Vec<IpAddr> {
     let mut ips: Vec<IpAddr> = Vec::new();
     // Route probes: connect() on UDP sends nothing, it just asks
     // the kernel which source address a packet to that
@@ -180,9 +278,12 @@ async fn local_interface_ips(want_v6: bool) -> Vec<IpAddr> {
         }
     }
     // Hostname addresses catch LAN IPs the default route probe
-    // misses (e.g. no default route, LAN-only host).
+    // misses (e.g. no default route, LAN-only host). Bounded
+    // by the gather deadline like STUN resolution (#62); the
+    // route probe above already covers the primary interface
+    // if this times out.
     if let Ok(host) = hostname() {
-        if let Ok(addrs) = lookup_host((host.as_str(), 0)).await {
+        if let Ok(Ok(addrs)) = timeout_at(deadline, lookup_host((host.as_str(), 0))).await {
             for addr in addrs {
                 if addr.is_ipv6() == want_v6 && !ips.contains(&addr.ip()) {
                     ips.push(addr.ip());
@@ -449,6 +550,55 @@ mod tests {
         assert_eq!(filter_remote_candidates(&many, false).len(), MAX_CANDIDATES);
         let dup = addrs("8.8.4.4:53,8.8.4.4:53,8.8.4.4:0");
         assert_eq!(filter_remote_candidates(&dup, false).len(), 1);
+    }
+
+    /// #62: a hanging resolution (dead first nameserver) is cut
+    /// at the gather deadline and does not eat the budget of
+    /// the other servers; each server resolves exactly once
+    /// (the result is shared by the v4/v6 sockets).
+    #[tokio::test]
+    async fn hanging_resolution_is_bounded_and_others_still_resolve() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let servers = vec![
+            "hang.example:3478".to_string(),
+            "fast.example:3478".to_string(),
+        ];
+        let start = Instant::now();
+        let resolved =
+            resolve_servers_with(&servers, start + Duration::from_millis(200), |server| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if server.starts_with("hang") {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                    Ok(vec![
+                        "203.0.113.7:3478".parse().unwrap(),
+                        "[2606:4700:4700::1111]:3478".parse().unwrap(),
+                    ])
+                }
+            })
+            .await;
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "deadline honoured, took {:?}",
+            start.elapsed()
+        );
+        assert!(resolved[0].is_empty(), "hanging server skipped");
+        assert_eq!(resolved[1].len(), 2, "fast server kept both families");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one resolution per server");
+    }
+
+    #[test]
+    fn global_ipv6_detection() {
+        assert!(is_global_ipv6("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_global_ipv6("fe80::1".parse().unwrap()));
+        assert!(!is_global_ipv6("fd00::1".parse().unwrap()));
+        assert!(!is_global_ipv6("::1".parse().unwrap()));
+        assert!(!is_global_ipv6("::".parse().unwrap()));
+        assert!(!is_global_ipv6("203.0.113.7".parse().unwrap()));
     }
 
     #[test]
