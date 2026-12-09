@@ -182,6 +182,68 @@ healthCheck = { type = "tcp", intervalSecs = 10, timeoutSecs = 3, unhealthyThres
   注册 passkey 只允许给当前登录用户（会话）或配置的 dashboard 用户
   （Basic Auth）注册。
 
+## OIDC / SSO 登录
+
+Dashboard 可以接 OpenID Connect 提供商（Google、Keycloak、Authentik、
+Entra ID 等）做单点登录（#8）：Authorization Code + PKCE，服务端校验
+ID token 的签名 / `iss` / `aud` / `exp` / `nonce` 后按 claim 映射角色
+（`admin` 可写，`viewer` 只读）。登录入口是
+`GET /api/v1/auth/oidc/start`（登录页 SSO 按钮在切片 3）。完整配置：
+
+```toml
+[dashboard]
+externalUrl = "https://orbien.example.com"   # 回调地址由此推导
+
+[dashboard.auth]
+# 启用方式列表；去掉 "password" 即禁用密码登录与 Basic Auth。
+# 不写 = ["password", "webauthn"]（历史行为）。只配下面的 oidc 表
+# 而不把 "oidc" 放进 methods，SSO 不会启用。
+methods = ["oidc", "webauthn"]
+
+[dashboard.auth.oidc]
+issuer = "https://accounts.google.com"
+clientId = "xxxx.apps.googleusercontent.com"
+clientSecret = "{{env.OIDC_CLIENT_SECRET}}"  # 支持 env 占位符，永不进日志
+# redirectUrl 不写时 = externalUrl + /api/v1/auth/oidc/callback；
+# 在提供商处注册的回调地址必须与之一字不差。
+allowedDomains = ["example.com"]      # 邮箱域名精确匹配（不含子域名）
+# requireEmailVerified = true        # 默认；设 false 必须同时配 allowedSubjects
+groupClaim = "groups"                 # ID token 里组名所在的 claim
+roleMap = { admins = "admin", viewers = "viewer" }
+# defaultRole 不写 = fail-closed：没映射到组的用户直接拒绝；
+# 显式写 defaultRole = "viewer" 才放行未映射用户。
+# allowedSubjects 非空时是 subject 白名单：不在名单里的一律拒绝；
+# 条目可带角色，如 { sub = "12345", role = "admin" }，不带角色的
+# 条目按组映射定角色、没有映射时为 viewer。
+# allowedSubjects = ["12345"]
+sessionTtl = "4h"                     # OIDC 会话时长（"30m"/"3600s"/秒数）
+# endSessionOnLogout = false          # 登出时是否也跳提供商 end-session
+# scopes = ["groups"]                 # 额外 scope（openid profile email 之外）
+```
+
+要点：
+
+- **锁死警告**：`methods` 去掉 `"password"` 后，IdP 故障就等于没人能
+  登录。紧急通道是服务端环境变量 `ORBIEN_BREAK_GLASS=1`（临时恢复
+  密码路径，每次使用记审计日志，用完关掉）；`dashboard.user/password`
+  因此仍是必填。改 auth 配置需重启（reload 报告归入
+  `requiresRestart`）。
+- **新的出站 HTTP 面**：开启 OIDC 后服务端会主动请求 issuer 的
+  discovery / JWKS / token 端点。默认只允许 HTTPS + 公网地址，
+  discovery 文档里给出的端点同样逐个检查，不跟随重定向，10 秒超时、
+  响应上限 1 MiB，主机名解析到私有地址（DNS rebinding）也会在连接
+  时拒绝；不读环境代理变量，IdP 必须能从服务端直连。自建 IdP 在
+  局域网时显式设 `allowPrivateIssuer = true`，这同时是唯一允许明文
+  HTTP issuer 的开关——只在可信局域网用。
+- 角色映射 fail-closed：`allowedDomains` 要求邮箱域名精确相等
+  （`sub.example.com` 不算 `example.com`），`hd` claim 存在时也必须
+  在名单内；`email_verified` 默认必须为真。会话身份是
+  `oidc:<issuer>:<sub>`，可用
+  `DELETE /api/v1/auth/sessions/{identity}` 吊销；登录成功/拒绝都记
+  审计日志（拒绝带原因分类，不含 token/secret）。
+- JWKS 轮换自动处理：遇到未知 `kid` 会重新拉取 discovery+JWKS
+  （有限流）再验一次。
+
 ## API Keys
 
 给程序化调用准备的鉴权方式（#3，切片 2）：在配置文件里配

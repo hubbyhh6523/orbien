@@ -1,5 +1,5 @@
 use super::audit::{self, AuditActor};
-use super::auth_routes;
+use super::{auth_routes, oidc};
 use super::model::{
     ApiResponse, ClientInfo, ConfigReloadResp, ConnectionInfo, Page, PushTunnelResp,
     SystemConfig, SystemInfo, SystemStats, SystemStatus, TunnelInfo, TunnelTrafficPoint,
@@ -28,7 +28,10 @@ use std::sync::Arc;
 struct Assets;
 
 pub fn router(state: Arc<DashState>) -> Router {
-    Router::new()
+    // #8 slice 2: OIDC start/callback exist only when the method is
+    // enabled; otherwise they fall through to the JSON 404 below.
+    let oidc_enabled = state.cfg.oidc_enabled();
+    let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/", get(index_html))
         .route("/favicon.ico", get(favicon))
@@ -60,6 +63,14 @@ pub fn router(state: Arc<DashState>) -> Router {
             "/api/v1/auth/webauthn/login/finish",
             post(auth_routes::webauthn_login_finish),
         )
+        ;
+    let app = if oidc_enabled {
+        app.route("/api/v1/auth/oidc/start", get(oidc::oidc_start))
+            .route("/api/v1/auth/oidc/callback", get(oidc::oidc_callback))
+    } else {
+        app
+    };
+    app
         // ── dashboard API ───────────────────────────────────────────────────────────────────────
         .route("/api/v1/system/info", get(system_info))
         .route("/api/v1/system/health", get(system_health))

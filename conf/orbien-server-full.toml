@@ -140,10 +140,34 @@ staticDir = ""
 # (historical behavior). Removing "password" disables password login and
 # Basic Auth; set ORBIEN_BREAK_GLASS=1 in the server environment to
 # temporarily re-enable the password path (every use is audit-logged).
-# Empty lists and lists with no usable method refuse startup. "oidc" is
-# rejected until OIDC support lands. Changes need a restart.
+# Empty lists and lists with no usable method refuse startup. Changes
+# need a restart.
 #[dashboard.auth]
 #methods = ["password", "webauthn"]
+# Optional (#8): OIDC / SSO login (Authorization Code + PKCE). Only
+# effective with "oidc" in methods above; incomplete config with the
+# method enabled refuses startup. Register the redirect URL with the
+# provider exactly: redirectUrl if set, else
+# externalUrl + /api/v1/auth/oidc/callback. The server fetches the
+# issuer's discovery/JWKS/token endpoints (new outbound HTTP surface):
+# HTTPS + public targets only, no redirects, unless allowPrivateIssuer
+# explicitly opts into a LAN/self-hosted IdP (also the only way plain
+# HTTP is accepted).
+#[dashboard.auth.oidc]
+#issuer = "https://accounts.google.com"
+#clientId = "xxxx.apps.googleusercontent.com"
+#clientSecret = "CHANGE_ME"  # env placeholder syntax also works here
+#redirectUrl = "https://orbien.example.com/api/v1/auth/oidc/callback"
+#allowedDomains = ["example.com"]
+#requireEmailVerified = true
+#groupClaim = "groups"
+#roleMap = { admins = "admin", viewers = "viewer" }
+#defaultRole = "viewer"
+#allowedSubjects = ["12345", { sub = "67890", role = "admin" }]
+#sessionTtl = "4h"
+#allowPrivateIssuer = false
+#endSessionOnLogout = false
+#scopes = ["groups"]
 # Optional: API keys for programmatic dashboard access (#3, slice 2).
 # Each key: unique name, key of at least 32 characters (generate with
 # `openssl rand -hex 32`), scope "read" (default, GET only) or "read-write".

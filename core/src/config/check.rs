@@ -159,6 +159,24 @@ impl ServerConfig {
             {
                 out.push("[dashboard-plain-http] dashboard binds a non-loopback address without an https:// origin; Basic Auth and login credentials travel unprotected — put a TLS reverse proxy in front".into());
             }
+            // #8 slice 2: OIDC opt-ins that weaken the default posture
+            // get a loud line in --check-config output.
+            if self.dashboard.oidc_enabled() {
+                if self.dashboard.auth.oidc.allow_private_issuer {
+                    out.push("[oidc-private-issuer] dashboard.auth.oidc.allowPrivateIssuer is true; the IdP may be plain HTTP on a private address — only for a self-hosted IdP on a trusted LAN".into());
+                }
+                if !self
+                    .dashboard
+                    .method_enabled(super::server::AuthMethod::Password)
+                {
+                    out.push("[oidc-no-password-fallback] dashboard.auth.methods has no \"password\"; if the IdP is down nobody can log in except via ORBIEN_BREAK_GLASS=1".into());
+                }
+                if self.dashboard.auth.oidc.default_role
+                    == Some(super::server::DashboardRole::Admin)
+                {
+                    out.push("[oidc-default-admin] dashboard.auth.oidc.defaultRole is \"admin\"; every authenticated IdP user who passes the domain/subject checks gets full dashboard write access".into());
+                }
+            }
         }
         // #13: idleTimeoutSecs == 0 is a deliberate opt-out, but joined
         // connections then have no idle protection at all.

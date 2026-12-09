@@ -156,6 +156,8 @@ jobs:
             script: 18-p2p-broker.sh
           - name: P2P NAT hole-punch (netns)
             script: 19-p2p-nat.sh
+          - name: OIDC login (mock IdP)
+            script: 20-oidc.sh
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5

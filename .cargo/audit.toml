@@ -1,0 +1,15 @@
+# cargo-audit configuration. Every ignored advisory needs a written
+# justification here; do not add entries to make CI green without one.
+
+[advisories]
+ignore = [
+    # RUSTSEC-2023-0071 (Marvin Attack): timing sidechannel in RSA
+    # PKCS#1 v1.5 *decryption* with a private key. The `rsa` crate
+    # enters the tree via openidconnect (#8 slice 2) and is used only
+    # to verify ID-token signatures with the IdP's *public* keys —
+    # orbien holds no RSA private key and performs no RSA decryption,
+    # so the vulnerable operation is unreachable. No patched `rsa`
+    # release exists; revisit if one lands or openidconnect switches
+    # RSA verification to a constant-time backend.
+    "RUSTSEC-2023-0071",
+]
