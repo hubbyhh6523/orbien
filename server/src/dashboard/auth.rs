@@ -56,13 +56,16 @@ pub enum Role {
 
 #[derive(Clone)]
 struct Session {
-    /// Namespaced identity key: `local:<name>` today,
-    /// `oidc:<issuer>:<sub>` from slice 2. Revocation targets this.
+    /// Namespaced identity key: `local:<name>` or
+    /// `oidc:<issuer>:<sub>`. Revocation targets this.
     identity: String,
     username: String,
     role: Role,
     created: Instant,
     ttl: Duration,
+    /// #8 slice 2: ID token, kept in memory only when
+    /// `endSessionOnLogout` needs it as `id_token_hint`.
+    id_token: Option<String>,
 }
 
 /// What `validate_session` hands back to the middleware/handlers.
@@ -71,6 +74,7 @@ pub struct SessionInfo {
     pub identity: String,
     pub username: String,
     pub role: Role,
+    pub id_token: Option<String>,
 }
 
 const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
@@ -131,6 +135,9 @@ pub struct AuthState {
     /// #3, slice 2: write counts per API key id (short hash prefix).
     api_key_writes: DashMap<String, (u32, Instant)>,
     pub webauthn: Option<Webauthn>,
+    /// #8 slice 2: OIDC runtime (discovery cache, state-cookie key),
+    /// present only when `oidc` is in `dashboard.auth.methods`.
+    oidc: Option<Arc<super::oidc::OidcState>>,
     /// #8: `ORBIEN_BREAK_GLASS=1` in the server environment re-enables
     /// the password path regardless of `dashboard.auth.methods`.
     break_glass: bool,
@@ -149,6 +156,7 @@ impl AuthState {
             login_attempts: DashMap::new(),
             api_key_writes: DashMap::new(),
             webauthn: None,
+            oidc: None,
             break_glass: false,
             passkey_store: None,
         }
@@ -227,6 +235,16 @@ impl AuthState {
         self.break_glass
     }
 
+    /// #8 slice 2: attach the OIDC runtime built by `dashboard::run`.
+    pub fn with_oidc(mut self, oidc: Arc<super::oidc::OidcState>) -> Self {
+        self.oidc = Some(oidc);
+        self
+    }
+
+    pub fn oidc(&self) -> Option<Arc<super::oidc::OidcState>> {
+        self.oidc.clone()
+    }
+
     pub fn webauthn_enabled(&self) -> bool {
         self.webauthn.is_some()
     }
@@ -243,14 +261,38 @@ impl AuthState {
         )
     }
 
-    /// #8: full session constructor — OIDC logins (slice 2) pass their
-    /// namespaced identity, mapped role and configured TTL here.
+    /// #8: full session constructor with namespaced identity, role
+    /// and TTL.
     pub fn create_session_with(
         &self,
         username: &str,
         identity: &str,
         role: Role,
         ttl: Duration,
+    ) -> String {
+        self.create_session_inner(username, identity, role, ttl, None)
+    }
+
+    /// #8 slice 2: OIDC login session. `id_token` is stored only when
+    /// end-session-on-logout is enabled.
+    pub fn create_session_oidc(
+        &self,
+        username: &str,
+        identity: &str,
+        role: Role,
+        ttl: Duration,
+        id_token: Option<String>,
+    ) -> String {
+        self.create_session_inner(username, identity, role, ttl, id_token)
+    }
+
+    fn create_session_inner(
+        &self,
+        username: &str,
+        identity: &str,
+        role: Role,
+        ttl: Duration,
+        id_token: Option<String>,
     ) -> String {
         let token = random_token();
         self.sessions.insert(
@@ -261,6 +303,7 @@ impl AuthState {
                 role,
                 created: Instant::now(),
                 ttl,
+                id_token,
             },
         );
         self.evict_expired();
@@ -278,11 +321,23 @@ impl AuthState {
             identity: entry.identity.clone(),
             username: entry.username.clone(),
             role: entry.role,
+            id_token: entry.id_token.clone(),
         })
     }
 
-    pub fn remove_session(&self, token: &str) {
-        self.sessions.remove(token);
+    /// Remove a session and return it (logout needs the identity and
+    /// any stored ID token for end-session).
+    pub fn take_session(&self, token: &str) -> Option<SessionInfo> {
+        let (_, session) = self.sessions.remove(token)?;
+        if session.created.elapsed() > session.ttl {
+            return None;
+        }
+        Some(SessionInfo {
+            identity: session.identity,
+            username: session.username,
+            role: session.role,
+            id_token: session.id_token,
+        })
     }
 
     /// #8: revoke every session belonging to one identity. `target` is

@@ -372,7 +372,7 @@ components:
       required: [webauthn, password, oidc]
       properties:
         webauthn: { type: boolean, description: Passkey login is configured and enabled in dashboard.auth.methods. }
-        oidc: { type: boolean, description: OIDC SSO login is enabled (always false until OIDC support lands). }
+        oidc: { type: boolean, description: OIDC SSO login is enabled (oidc in dashboard.auth.methods with a complete dashboard.auth.oidc config). }
         password: { type: boolean, description: Password login is configured. }
     LoginReq:
       type: object
@@ -560,6 +560,11 @@ paths:
       tags: [auth]
       summary: Log out (revoke the session cookie).
       security: []
+      description: |
+        With `dashboard.auth.oidc.endSessionOnLogout` and an OIDC
+        session, `data.endSessionUrl` carries the provider
+        end-session URL for the frontend to follow; otherwise `data`
+        is null. Local logout always happens first.
       responses:
         '200':
           description: Session revoked; the cookie is cleared.
@@ -572,13 +577,65 @@ paths:
                     properties:
                       data: { nullable: true }
               example: { code: 200, msg: success, data: null }
+  /api/v1/auth/oidc/start:
+    get:
+      tags: [auth]
+      summary: Begin OIDC login (redirect to the identity provider).
+      security: []
+      description: |
+        Only registered when `oidc` is in `dashboard.auth.methods`
+        (otherwise this path is a JSON 404). Sets a signed, single-use
+        state cookie scoped to the callback path and redirects to the
+        provider authorization endpoint (Authorization Code + PKCE).
+      responses:
+        '307':
+          description: Redirect to the provider authorization endpoint.
+          headers:
+            Location: { schema: { type: string } }
+            Set-Cookie: { schema: { type: string } }
+        '502':
+          description: Identity provider discovery failed or is unreachable.
+  /api/v1/auth/oidc/callback:
+    get:
+      tags: [auth]
+      summary: OIDC login callback (provider redirects the browser here).
+      security: []
+      description: |
+        Verifies the state cookie (signature, expiry, single use),
+        exchanges the code, verifies the ID token (signature, iss,
+        aud, exp, nonce; unknown kid triggers one JWKS refetch), maps
+        claims to a role fail-closed, and sets the session cookie.
+      parameters:
+        - name: code
+          in: query
+          schema: { type: string }
+        - name: state
+          in: query
+          schema: { type: string }
+        - name: error
+          in: query
+          schema: { type: string }
+      responses:
+        '303':
+          description: Login succeeded; redirect to `/` with the session cookie set.
+          headers:
+            Location: { schema: { type: string } }
+            Set-Cookie: { schema: { type: string } }
+        '400':
+          description: Provider error, or missing/invalid/replayed state.
+        '401':
+          description: ID token missing or verification failed.
+        '403':
+          description: Authenticated identity is not admitted (domain, unverified email, subject allowlist, or no role mapping).
+        '502':
+          description: Identity provider unreachable or token exchange failed.
   /api/v1/auth/sessions/{user}:
     delete:
       tags: [auth]
       summary: Revoke all dashboard sessions of one identity (admin).
       description: |
-        `user` is the namespaced identity (`local:<name>`; OIDC identities
-        arrive with SSO) or a bare username. Requires an admin session,
+        `user` is the namespaced identity (`local:<name>` or
+        `oidc:<issuer>:<sub>`) or a bare username. Requires an admin session,
         Basic Auth, or a read-write API key; viewer sessions and
         read-scoped keys get 403. The revocation is audit-logged.
       parameters:

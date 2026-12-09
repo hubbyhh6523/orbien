@@ -3,6 +3,7 @@ pub(crate) mod audit;
 pub(crate) mod auth;
 pub(crate) mod auth_routes;
 pub(crate) mod model;
+pub(crate) mod oidc;
 mod routes;
 mod security;
 #[cfg(test)]
@@ -68,6 +69,34 @@ pub async fn run(svc: Arc<Service>, cfg: DashboardConfig) -> Result<()> {
             Err(a) => a,
         }
     });
+
+    // #8 slice 2: OIDC runtime, only when the method is enabled.
+    // Config validation already refused enabled-but-incomplete OIDC;
+    // a failure to build the HTTP client here is likewise a startup
+    // error, never a silent password-only fallback. Discovery itself
+    // is lazy (first login), so an IdP outage does not block startup.
+    let auth_state = if cfg.oidc_enabled() {
+        let redirect_url = cfg
+            .oidc_redirect_url()
+            .expect("validated: oidc enabled implies a redirect URL");
+        let oidc = oidc::OidcState::new(cfg.auth.oidc.clone(), redirect_url)
+            .map_err(|e| anyhow::anyhow!("OIDC init failed: {e}"))?;
+        tracing::info!(
+            issuer = %cfg.auth.oidc.issuer,
+            "OIDC dashboard login enabled"
+        );
+        if cfg.auth.oidc.allow_private_issuer {
+            tracing::warn!(
+                "dashboard.auth.oidc.allowPrivateIssuer is on: the IdP may be plain HTTP on a private address; only use this for a self-hosted IdP on a trusted LAN"
+            );
+        }
+        auth_state.map(|a| match Arc::try_unwrap(a) {
+            Ok(inner) => Arc::new(inner.with_oidc(Arc::new(oidc))),
+            Err(a) => a,
+        })
+    } else {
+        auth_state
+    };
 
     // #3: parse once at startup (`validate()` already rejected bad entries)
     // so the middleware never parses per request.

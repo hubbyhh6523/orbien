@@ -511,10 +511,7 @@ pub struct ApiKeyConfig {
 /// (`openssl rand -hex 16`); operators should use `openssl rand -hex 32`.
 pub const API_KEY_MIN_LEN: usize = 32;
 
-/// One dashboard login method (#8). `oidc` is accepted by the parser so
-/// configs can be prepared, but rejected by validation until the OIDC
-/// backend lands (slice 2) — silently ignoring it would leave an operator
-/// believing SSO is on when it is not.
+/// One dashboard login method (#8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AuthMethod {
@@ -523,9 +520,228 @@ pub enum AuthMethod {
     Oidc,
 }
 
+/// Dashboard role an OIDC login can be mapped to (#8). Local
+/// password/WebAuthn/Basic logins are always `Admin`; only OIDC claim
+/// mapping produces `Viewer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DashboardRole {
+    Admin,
+    Viewer,
+}
+
+/// One entry of `dashboard.auth.oidc.allowedSubjects` (#8): either a bare
+/// subject string (`"1234567890"`) or a table with an explicit role
+/// (`{ sub = "1234567890", role = "admin" }`). An entry without a role
+/// admits the subject and lets group mapping pick the role, falling back
+/// to `viewer` — never to `defaultRole` and never to rejection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum OidcAllowedSubject {
+    Simple(String),
+    Detailed {
+        sub: String,
+        #[serde(default)]
+        role: Option<DashboardRole>,
+    },
+}
+
+impl OidcAllowedSubject {
+    pub fn sub(&self) -> &str {
+        match self {
+            Self::Simple(s) => s,
+            Self::Detailed { sub, .. } => sub,
+        }
+    }
+    pub fn role(&self) -> Option<DashboardRole> {
+        match self {
+            Self::Simple(_) => None,
+            Self::Detailed { role, .. } => *role,
+        }
+    }
+}
+
+/// OIDC provider settings (#8 slice 2): `[dashboard.auth.oidc]` in TOML.
+/// Only takes effect when `"oidc"` is in `dashboard.auth.methods`;
+/// configuring this table alone does not enable SSO. `clientSecret`
+/// supports the usual `{{env.NAME}}` expansion and is never logged.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OidcConfig {
+    /// Issuer URL, e.g. `https://accounts.google.com`. Discovery is
+    /// fetched from `<issuer>/.well-known/openid-configuration`.
+    /// Must be HTTPS; plain HTTP and private/loopback targets are
+    /// refused unless `allowPrivateIssuer` is set.
+    #[serde(default)]
+    pub issuer: String,
+    #[serde(default, rename = "clientId", alias = "client_id")]
+    pub client_id: String,
+    #[serde(default, rename = "clientSecret", alias = "client_secret")]
+    pub client_secret: String,
+    /// Callback URL registered with the provider. Empty (default)
+    /// derives `<dashboard.externalUrl>/api/v1/auth/oidc/callback`;
+    /// an explicit value must end with that same path.
+    #[serde(default, rename = "redirectUrl", alias = "redirect_url")]
+    pub redirect_url: String,
+    /// Exact email domains admitted (case-insensitive, no subdomains:
+    /// `example.com` does not admit `user@sub.example.com`). Empty =
+    /// no domain restriction. When set, an `email` claim is required
+    /// and a present `hd` claim must also be listed.
+    #[serde(default, rename = "allowedDomains", alias = "allowed_domains")]
+    pub allowed_domains: Vec<String>,
+    /// Require `email_verified = true` (default). Setting this to
+    /// `false` is only accepted together with a non-empty
+    /// `allowedSubjects` allowlist — an unverified email must never be
+    /// the only thing standing between the internet and the dashboard.
+    #[serde(
+        default = "default_true",
+        rename = "requireEmailVerified",
+        alias = "require_email_verified"
+    )]
+    pub require_email_verified: bool,
+    /// ID-token claim holding group names for `roleMap`.
+    #[serde(
+        default = "default_group_claim",
+        rename = "groupClaim",
+        alias = "group_claim"
+    )]
+    pub group_claim: String,
+    /// Group name → role. A user in several mapped groups gets the
+    /// highest mapped role (`admin` wins).
+    #[serde(default, rename = "roleMap", alias = "role_map")]
+    pub role_map: std::collections::BTreeMap<String, DashboardRole>,
+    /// Role for authenticated users who match no group. Unset (the
+    /// default) is fail-closed: unmatched users are rejected, whether
+    /// or not `roleMap`/`allowedSubjects` are configured. Only an
+    /// explicitly configured `defaultRole` admits them.
+    #[serde(default, rename = "defaultRole", alias = "default_role")]
+    pub default_role: Option<DashboardRole>,
+    /// Subject allowlist. When non-empty, only these `sub` values are
+    /// admitted (group mapping then only picks the role); when empty,
+    /// admission is decided by `allowedDomains` + role mapping.
+    #[serde(default, rename = "allowedSubjects", alias = "allowed_subjects")]
+    pub allowed_subjects: Vec<OidcAllowedSubject>,
+    /// OIDC session lifetime: `"4h"` (default), `"30m"`, `"3600s"`,
+    /// or a bare integer number of seconds. Stored as seconds.
+    #[serde(
+        default = "default_oidc_session_ttl_secs",
+        rename = "sessionTtl",
+        alias = "session_ttl",
+        deserialize_with = "deserialize_session_ttl"
+    )]
+    pub session_ttl_secs: u64,
+    /// Allow the issuer (and its discovery/token/JWKS endpoints) to be
+    /// plain HTTP and/or on a private/loopback address — for a
+    /// self-hosted IdP on the LAN. Default false: HTTPS + public
+    /// targets only (SSRF guardrail).
+    #[serde(
+        default,
+        rename = "allowPrivateIssuer",
+        alias = "allow_private_issuer"
+    )]
+    pub allow_private_issuer: bool,
+    /// On dashboard logout, also send the browser to the provider's
+    /// end-session endpoint (the logout response carries the URL for
+    /// the frontend to follow). Default false: logout is local only.
+    /// Enabling this keeps the ID token in the in-memory session so it
+    /// can be sent as `id_token_hint`.
+    #[serde(
+        default,
+        rename = "endSessionOnLogout",
+        alias = "end_session_on_logout"
+    )]
+    pub end_session_on_logout: bool,
+    /// Extra OAuth scopes beyond `openid profile email`, for providers
+    /// that gate group claims behind a scope (e.g. `["groups"]`).
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_group_claim() -> String {
+    "groups".into()
+}
+fn default_oidc_session_ttl_secs() -> u64 {
+    4 * 3600
+}
+
+/// `sessionTtl` accepts `"4h"` / `"30m"` / `"3600s"` / `"3600"` or a bare
+/// integer (seconds). Anything else is a parse error naming the field.
+fn deserialize_session_ttl<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Ttl {
+        Secs(u64),
+        Text(String),
+    }
+    match Ttl::deserialize(deserializer)? {
+        Ttl::Secs(s) => Ok(s),
+        Ttl::Text(t) => parse_session_ttl(&t).map_err(serde::de::Error::custom),
+    }
+}
+
+pub fn parse_session_ttl(raw: &str) -> Result<u64, String> {
+    let t = raw.trim();
+    let (num, mult) = if let Some(n) = t.strip_suffix('h') {
+        (n, 3600)
+    } else if let Some(n) = t.strip_suffix('m') {
+        (n, 60)
+    } else if let Some(n) = t.strip_suffix('s') {
+        (n, 1)
+    } else {
+        (t, 1)
+    };
+    let n: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("dashboard.auth.oidc.sessionTtl {raw:?} is not a duration like \"4h\", \"30m\" or \"3600s\""))?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("dashboard.auth.oidc.sessionTtl {raw:?} is too large"))
+}
+
+impl Default for OidcConfig {
+    fn default() -> Self {
+        Self {
+            issuer: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            redirect_url: String::new(),
+            allowed_domains: Vec::new(),
+            require_email_verified: true,
+            group_claim: default_group_claim(),
+            role_map: Default::default(),
+            default_role: None,
+            allowed_subjects: Vec::new(),
+            session_ttl_secs: default_oidc_session_ttl_secs(),
+            allow_private_issuer: false,
+            end_session_on_logout: false,
+            scopes: Vec::new(),
+        }
+    }
+}
+
+impl OidcConfig {
+    /// True when the operator wrote anything into the table — used to
+    /// validate a prepared-but-not-enabled config instead of letting
+    /// typos sit silent until SSO is switched on.
+    pub fn is_configured(&self) -> bool {
+        *self != Self::default()
+    }
+
+    pub fn session_ttl(&self) -> Duration {
+        Duration::from_secs(self.session_ttl_secs)
+    }
+}
+
+/// Callback path the OIDC routes live on; `redirectUrl` must end with it.
+pub const OIDC_CALLBACK_PATH: &str = "/api/v1/auth/oidc/callback";
+
 /// Dashboard authentication settings (#8): `[dashboard.auth]` in TOML.
-/// OIDC provider settings (`dashboard.auth.oidc.*`) join this table in
-/// slice 2.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DashboardAuthConfig {
@@ -536,6 +752,9 @@ pub struct DashboardAuthConfig {
     /// server environment re-enables the password path regardless.
     #[serde(default)]
     pub methods: Option<Vec<AuthMethod>>,
+    /// OIDC provider settings; effective only with `"oidc"` in `methods`.
+    #[serde(default)]
+    pub oidc: OidcConfig,
 }
 
 /// Dashboard web server configuration.
@@ -646,6 +865,30 @@ impl DashboardConfig {
         break_glass || self.method_enabled(AuthMethod::Password)
     }
 
+    /// OIDC login is live only when the method is enabled *and* the
+    /// provider table is present; validation refuses the enabled-but-
+    /// incomplete combination at startup, so this is just belt and braces
+    /// for states built without validation (tests).
+    pub fn oidc_enabled(&self) -> bool {
+        self.method_enabled(AuthMethod::Oidc) && !self.auth.oidc.issuer.trim().is_empty()
+    }
+
+    /// Effective OIDC redirect (callback) URL (#8): explicit
+    /// `dashboard.auth.oidc.redirectUrl`, else derived from
+    /// `externalUrl`. `None` when neither is set.
+    pub fn oidc_redirect_url(&self) -> Option<String> {
+        let explicit = self.auth.oidc.redirect_url.trim();
+        if !explicit.is_empty() {
+            return Some(explicit.to_string());
+        }
+        let ext = self.external_url().trim_end_matches('/');
+        if ext.is_empty() {
+            None
+        } else {
+            Some(format!("{ext}{OIDC_CALLBACK_PATH}"))
+        }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if !self.enabled() {
             return Ok(());
@@ -670,11 +913,10 @@ impl DashboardConfig {
             );
         }
         // #8: login-method gating must not lock the operator out. Reject
-        // empty/duplicate lists, the not-yet-implemented oidc method, and
-        // lists with no usable credential behind them (e.g. webauthn-only
-        // without WebAuthn configured). Password credentials stay required
-        // above: they are the break-glass path even when the password
-        // method is off.
+        // empty/duplicate lists and lists with no usable credential behind
+        // them (e.g. webauthn-only without WebAuthn configured). Password
+        // credentials stay required above: they are the break-glass path
+        // even when the password method is off.
         if let Some(methods) = &self.auth.methods {
             if methods.is_empty() {
                 anyhow::bail!(
@@ -686,19 +928,24 @@ impl DashboardConfig {
                 if !seen.insert(format!("{m:?}")) {
                     anyhow::bail!("dashboard.auth.methods contains a duplicate entry");
                 }
-                if *m == AuthMethod::Oidc {
-                    anyhow::bail!(
-                        "dashboard.auth.methods includes \"oidc\", which is not implemented yet; remove it until OIDC support lands"
-                    );
-                }
             }
             let usable = methods.contains(&AuthMethod::Password)
-                || (methods.contains(&AuthMethod::Webauthn) && self.webauthn_enabled());
+                || (methods.contains(&AuthMethod::Webauthn) && self.webauthn_enabled())
+                || methods.contains(&AuthMethod::Oidc);
             if !usable {
                 anyhow::bail!(
                     "dashboard.auth.methods enables no usable login method (webauthn needs webauthnRpId and externalUrl/webauthnOrigin); refusing to start locked out"
                 );
             }
+        }
+        // #8 slice 2: OIDC settings are validated whenever the method is
+        // enabled or the table was filled in at all — a prepared config
+        // with a typo must fail now, not on the day SSO is switched on.
+        // Completeness (issuer/client/redirect) is only required when
+        // the method is enabled; incomplete + enabled is a startup
+        // error, never a silent fallback to password-only.
+        if self.method_enabled(AuthMethod::Oidc) || self.auth.oidc.is_configured() {
+            self.validate_oidc()?;
         }
         // #8: externalUrl feeds cookie Secure, the WebAuthn origin and the
         // future OIDC redirect; a malformed value must fail fast.
@@ -738,6 +985,270 @@ impl DashboardConfig {
             }
         }
         Ok(())
+    }
+}
+
+impl DashboardConfig {
+    fn validate_oidc(&self) -> anyhow::Result<()> {
+        let oidc = &self.auth.oidc;
+        let enabled = self.method_enabled(AuthMethod::Oidc);
+        let issuer = oidc.issuer.trim();
+        if enabled {
+            if issuer.is_empty() {
+                anyhow::bail!(
+                    "dashboard.auth.methods includes \"oidc\" but dashboard.auth.oidc.issuer is empty; refusing to start with SSO silently off"
+                );
+            }
+            if oidc.client_id.trim().is_empty() {
+                anyhow::bail!("dashboard.auth.oidc.clientId is required when oidc login is enabled");
+            }
+            if oidc.client_secret.is_empty() {
+                anyhow::bail!(
+                    "dashboard.auth.oidc.clientSecret is required when oidc login is enabled (public clients are not supported; use {{{{env.NAME}}}} to keep it out of the file)"
+                );
+            }
+            if self.oidc_redirect_url().is_none() {
+                anyhow::bail!(
+                    "oidc login needs a callback URL: set dashboard.auth.oidc.redirectUrl or dashboard.externalUrl"
+                );
+            }
+        }
+        if !issuer.is_empty() {
+            let parts = parse_http_url(issuer).map_err(|e| {
+                anyhow::anyhow!("dashboard.auth.oidc.issuer {issuer:?} is not a valid URL: {e}")
+            })?;
+            if parts.query.is_some() {
+                anyhow::bail!("dashboard.auth.oidc.issuer must not contain a query string");
+            }
+            oidc_url_guard(issuer, oidc.allow_private_issuer).map_err(|e| {
+                anyhow::anyhow!("dashboard.auth.oidc.issuer rejected: {e}")
+            })?;
+        }
+        let redirect = oidc.redirect_url.trim();
+        if !redirect.is_empty() {
+            let parts = parse_http_url(redirect).map_err(|e| {
+                anyhow::anyhow!("dashboard.auth.oidc.redirectUrl {redirect:?} is not a valid URL: {e}")
+            })?;
+            if parts.path != OIDC_CALLBACK_PATH {
+                anyhow::bail!(
+                    "dashboard.auth.oidc.redirectUrl path must be {OIDC_CALLBACK_PATH} (got {:?}); register exactly this URL with the provider",
+                    parts.path
+                );
+            }
+            if parts.query.is_some() {
+                anyhow::bail!("dashboard.auth.oidc.redirectUrl must not contain a query string");
+            }
+        }
+        for domain in &oidc.allowed_domains {
+            if !valid_email_domain(domain) {
+                anyhow::bail!(
+                    "dashboard.auth.oidc.allowedDomains entry {domain:?} is not a bare domain like \"example.com\" (exact match only, no wildcards, no @)"
+                );
+            }
+        }
+        if !oidc.require_email_verified && oidc.allowed_subjects.is_empty() {
+            anyhow::bail!(
+                "dashboard.auth.oidc.requireEmailVerified = false is only allowed together with a non-empty allowedSubjects allowlist"
+            );
+        }
+        if oidc.group_claim.trim().is_empty() {
+            anyhow::bail!("dashboard.auth.oidc.groupClaim must not be empty");
+        }
+        for group in oidc.role_map.keys() {
+            if group.trim().is_empty() {
+                anyhow::bail!("dashboard.auth.oidc.roleMap contains an empty group name");
+            }
+        }
+        let mut subs = std::collections::HashSet::new();
+        for entry in &oidc.allowed_subjects {
+            let sub = entry.sub().trim();
+            if sub.is_empty() {
+                anyhow::bail!("dashboard.auth.oidc.allowedSubjects contains an empty subject");
+            }
+            if !subs.insert(sub.to_string()) {
+                anyhow::bail!("dashboard.auth.oidc.allowedSubjects contains duplicate subject {sub:?}");
+            }
+        }
+        if !(60..=7 * 24 * 3600).contains(&oidc.session_ttl_secs) {
+            anyhow::bail!(
+                "dashboard.auth.oidc.sessionTtl must be between 60s and 7d (got {}s)",
+                oidc.session_ttl_secs
+            );
+        }
+        for scope in &oidc.scopes {
+            if scope.trim().is_empty() || scope.chars().any(char::is_whitespace) {
+                anyhow::bail!("dashboard.auth.oidc.scopes entry {scope:?} is not a valid scope");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Bare email domain for `allowedDomains`: DNS labels only, at least one
+/// dot, no wildcard/@/scheme. Matching is exact and case-insensitive.
+pub fn valid_email_domain(domain: &str) -> bool {
+    let d = domain.trim();
+    if d.is_empty() || d.len() > 253 || !d.contains('.') {
+        return false;
+    }
+    d.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+/// Minimal http(s) URL split for config validation and the OIDC SSRF
+/// guard. Deliberately stricter than a general URL parser: no userinfo,
+/// no fragment, no whitespace/control characters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HttpUrlParts {
+    pub scheme: String,
+    /// Host as written, brackets stripped for IPv6 literals.
+    pub host: String,
+    pub port: Option<u16>,
+    pub path: String,
+    pub query: Option<String>,
+}
+
+pub fn parse_http_url(raw: &str) -> Result<HttpUrlParts, String> {
+    let s = raw.trim();
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("contains whitespace or control characters".into());
+    }
+    let (scheme, rest) = s
+        .split_once("://")
+        .ok_or("missing scheme (expected http:// or https://)")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("scheme {scheme:?} is not http or https"));
+    }
+    if rest.contains('#') {
+        return Err("fragments are not allowed".into());
+    }
+    let (authority, tail) = match rest.find(['/', '?']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err("missing host".into());
+    }
+    if authority.contains('@') {
+        return Err("userinfo is not allowed".into());
+    }
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let (host, after) = after.split_once(']').ok_or("missing ']' in IPv6 host")?;
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p.parse::<u16>().map_err(|_| "invalid port")?)
+        } else {
+            return Err("unexpected characters after IPv6 host".into());
+        };
+        (host.to_string(), port)
+    } else if let Some((host, p)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return Err("IPv6 hosts must be bracketed".into());
+        }
+        (
+            host.to_string(),
+            Some(p.parse::<u16>().map_err(|_| "invalid port")?),
+        )
+    } else {
+        (authority.to_string(), None)
+    };
+    if host.is_empty() {
+        return Err("missing host".into());
+    }
+    let (path, query) = match tail.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (tail.to_string(), None),
+    };
+    Ok(HttpUrlParts {
+        scheme,
+        host,
+        port,
+        path: if path.is_empty() { "/".into() } else { path },
+        query,
+    })
+}
+
+/// SSRF guard for every URL the OIDC client fetches (issuer, discovery
+/// document endpoints, token, JWKS) — #8 slice 2. HTTPS only and no
+/// private/loopback/link-local/reserved literal targets, unless the
+/// operator explicitly set `allowPrivateIssuer` (self-hosted IdP on a
+/// LAN), which is also the only way plain HTTP is accepted. Hostnames
+/// are additionally checked after DNS resolution at connect time by the
+/// server's resolver wrapper; this checks what is visible in the URL.
+pub fn oidc_url_guard(raw: &str, allow_private: bool) -> Result<HttpUrlParts, String> {
+    let parts = parse_http_url(raw)?;
+    if parts.scheme != "https" && !allow_private {
+        return Err(
+            "plain http is refused; use https, or set dashboard.auth.oidc.allowPrivateIssuer = true for a LAN/self-hosted IdP"
+                .into(),
+        );
+    }
+    if !allow_private && host_is_private(&parts.host) {
+        return Err(format!(
+            "host {:?} is private/loopback; set dashboard.auth.oidc.allowPrivateIssuer = true if this IdP really lives on your LAN",
+            parts.host
+        ));
+    }
+    Ok(parts)
+}
+
+/// True for hosts that must never be fetched by default: private /
+/// loopback / link-local / CGNAT / documentation / multicast / reserved
+/// IP literals, `localhost` (and `*.localhost`), mDNS `*.local`, and
+/// single-label intranet names.
+pub fn host_is_private(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return ip_is_private(ip);
+    }
+    !h.contains('.')
+}
+
+pub fn ip_is_private(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                // CGNAT 100.64.0.0/10
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+                // 192.0.0.0/24 (IETF special), 198.18.0.0/15 (benchmarking),
+                // 240.0.0.0/4 (reserved)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_is_private(std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // unique-local fc00::/7, link-local fe80::/10,
+                // documentation 2001:db8::/32
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        }
     }
 }
 
@@ -1405,7 +1916,10 @@ mod tests {
         dash.auth.methods = Some(vec![AuthMethod::Password, AuthMethod::Password]);
         assert!(dash.validate().is_err(), "duplicate methods");
         dash.auth.methods = Some(vec![AuthMethod::Oidc]);
-        assert!(dash.validate().is_err(), "oidc not implemented yet");
+        assert!(
+            dash.validate().is_err(),
+            "oidc enabled but provider config incomplete"
+        );
         // webauthn-only without WebAuthn configured: nobody could log in.
         dash.auth.methods = Some(vec![AuthMethod::Webauthn]);
         assert!(dash.validate().is_err(), "webauthn-only unconfigured");
@@ -1426,5 +1940,150 @@ mod tests {
         assert!(dash.validate().is_err());
         dash.external_url = "https://exa mple.com".into();
         assert!(dash.validate().is_err());
+    }
+
+    // #8 slice 2: OIDC config parsing + validation
+    fn oidc_dash(toml_oidc: &str) -> DashboardConfig {
+        toml::from_str(&format!(
+            "port = 8020\nuser = 'a'\npassword = 'b'\nexternalUrl = 'https://orbien.example.com'\n[auth]\nmethods = ['oidc']\n[auth.oidc]\n{toml_oidc}\n"
+        ))
+        .unwrap()
+    }
+
+    const OIDC_OK: &str = "issuer = 'https://idp.example.com'\nclientId = 'orbien'\nclientSecret = 's3cret'\n";
+
+    #[test]
+    fn oidc_config_parses_and_derives_redirect() {
+        let dash = oidc_dash(&format!(
+            "{OIDC_OK}allowedDomains = ['example.com']\nroleMap = {{ admins = 'admin', viewers = 'viewer' }}\nallowedSubjects = ['sub-1', {{ sub = 'sub-2', role = 'admin' }}]\nsessionTtl = '30m'\n"
+        ));
+        assert!(dash.validate().is_ok(), "{:?}", dash.validate());
+        assert!(dash.oidc_enabled());
+        assert_eq!(
+            dash.oidc_redirect_url().as_deref(),
+            Some("https://orbien.example.com/api/v1/auth/oidc/callback")
+        );
+        assert_eq!(dash.auth.oidc.session_ttl_secs, 1800);
+        assert!(dash.auth.oidc.require_email_verified);
+        assert_eq!(dash.auth.oidc.allowed_subjects[0].sub(), "sub-1");
+        assert_eq!(dash.auth.oidc.allowed_subjects[0].role(), None);
+        assert_eq!(
+            dash.auth.oidc.allowed_subjects[1].role(),
+            Some(super::DashboardRole::Admin)
+        );
+        // Bare integer sessionTtl = seconds.
+        let dash = oidc_dash(&format!("{OIDC_OK}sessionTtl = 7200\n"));
+        assert_eq!(dash.auth.oidc.session_ttl_secs, 7200);
+        assert!(dash.validate().is_ok());
+    }
+
+    #[test]
+    fn oidc_enabled_requires_complete_config() {
+        for (toml_oidc, label) in [
+            ("clientId = 'x'\nclientSecret = 'y'\n", "no issuer"),
+            ("issuer = 'https://idp.example.com'\nclientSecret = 'y'\n", "no clientId"),
+            ("issuer = 'https://idp.example.com'\nclientId = 'x'\n", "no clientSecret"),
+        ] {
+            assert!(oidc_dash(toml_oidc).validate().is_err(), "{label}");
+        }
+        // No externalUrl and no redirectUrl: nowhere for the IdP to send
+        // the browser back to.
+        let dash: DashboardConfig = toml::from_str(&format!(
+            "port = 8020\nuser = 'a'\npassword = 'b'\n[auth]\nmethods = ['oidc']\n[auth.oidc]\n{OIDC_OK}"
+        ))
+        .unwrap();
+        assert!(dash.validate().is_err(), "no redirect derivable");
+        // Explicit redirectUrl with the wrong path is refused.
+        let dash = oidc_dash(&format!(
+            "{OIDC_OK}redirectUrl = 'https://orbien.example.com/callback'\n"
+        ));
+        assert!(dash.validate().is_err(), "redirect path");
+    }
+
+    #[test]
+    fn oidc_issuer_ssrf_guard() {
+        for (issuer, label) in [
+            ("http://idp.example.com", "plain http"),
+            ("https://127.0.0.1:8443", "loopback"),
+            ("https://10.0.0.5", "private"),
+            ("https://[::1]", "v6 loopback"),
+            ("https://localhost:8443", "localhost"),
+            ("https://keycloak", "single-label intranet"),
+            ("https://user@idp.example.com", "userinfo"),
+        ] {
+            let dash = oidc_dash(&format!(
+                "issuer = '{issuer}'\nclientId = 'x'\nclientSecret = 'y'\n"
+            ));
+            assert!(dash.validate().is_err(), "{label}: {issuer}");
+        }
+        // allowPrivateIssuer explicitly opts into LAN/http (self-hosted
+        // IdP, mock IdP in E2E).
+        let dash = oidc_dash(
+            "issuer = 'http://127.0.0.1:9999'\nclientId = 'x'\nclientSecret = 'y'\nallowPrivateIssuer = true\n",
+        );
+        assert!(dash.validate().is_ok(), "{:?}", dash.validate());
+    }
+
+    #[test]
+    fn oidc_unverified_email_needs_subject_allowlist() {
+        let dash = oidc_dash(&format!("{OIDC_OK}requireEmailVerified = false\n"));
+        assert!(dash.validate().is_err());
+        let dash = oidc_dash(&format!(
+            "{OIDC_OK}requireEmailVerified = false\nallowedSubjects = ['sub-1']\n"
+        ));
+        assert!(dash.validate().is_ok(), "{:?}", dash.validate());
+    }
+
+    #[test]
+    fn oidc_bad_domains_subjects_and_ttl_rejected() {
+        for (extra, label) in [
+            ("allowedDomains = ['*.example.com']\n", "wildcard domain"),
+            ("allowedDomains = ['user@example.com']\n", "@ in domain"),
+            ("allowedDomains = ['example']\n", "no dot in domain"),
+            ("allowedSubjects = ['a', 'a']\n", "duplicate subject"),
+            ("allowedSubjects = ['']\n", "empty subject"),
+            ("sessionTtl = '30s'\n", "ttl too short"),
+        ] {
+            let dash = oidc_dash(&format!("{OIDC_OK}{extra}"));
+            assert!(dash.validate().is_err(), "{label}");
+        }
+        // An unparsable sessionTtl fails at TOML parse time, naming the field.
+        let parsed: Result<DashboardConfig, _> = toml::from_str(&format!(
+            "port = 8020\nuser = 'a'\npassword = 'b'\n[auth.oidc]\nsessionTtl = '30d'\n"
+        ));
+        assert!(parsed.is_err(), "ttl parse");
+    }
+
+    #[test]
+    fn oidc_table_without_method_is_validated_but_inert() {
+        // Prepared config: typos fail fast, but SSO stays off until
+        // "oidc" joins methods.
+        let dash: DashboardConfig = toml::from_str(
+            "port = 8020\nuser = 'a'\npassword = 'b'\n[auth.oidc]\nissuer = 'http://127.0.0.1:9999'\n",
+        )
+        .unwrap();
+        assert!(!dash.oidc_enabled());
+        assert!(dash.validate().is_err(), "http issuer still checked");
+        let dash: DashboardConfig = toml::from_str(
+            "port = 8020\nuser = 'a'\npassword = 'b'\n[auth.oidc]\nissuer = 'https://idp.example.com'\n",
+        )
+        .unwrap();
+        assert!(dash.validate().is_ok(), "incomplete but not enabled");
+        assert!(!dash.oidc_enabled());
+    }
+
+    #[test]
+    fn host_is_private_matrix() {
+        use super::host_is_private;
+        for h in [
+            "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1",
+            "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1",
+            "localhost", "foo.localhost", "nas.local", "keycloak",
+        ] {
+            assert!(host_is_private(h), "{h}");
+        }
+        for h in ["8.8.8.8", "1.1.1.1", "idp.example.com", "accounts.google.com"] {
+            assert!(!host_is_private(h), "{h}");
+        }
     }
 }

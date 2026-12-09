@@ -43,6 +43,15 @@ rand        = "=0.10.2"
 # kcp-tokio pulls in openssl-sys; this forces the vendored path for all targets.
 openssl = { version = "0.10", features = ["vendored"] }
 
+# OIDC dashboard login (#8 slice 2)
+openidconnect = { workspace = true }
+reqwest = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+oauth2 = { workspace = true }
+http = { workspace = true }
+hex = { workspace = true }
+
 [dev-dependencies]
 tokio       = { workspace = true }
 serde_json  = { workspace = true }

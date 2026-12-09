@@ -72,3 +72,14 @@ snow = { version = "0.10", default-features = false, features = ["std", "use-cur
 # This avoids pkg-config cross-compilation failures on musl targets
 # (aarch64/x86_64-unknown-linux-musl) where no system OpenSSL is available.
 openssl = { version = "0.10", features = ["vendored"] }
+# OIDC dashboard login (#8 slice 2): Authorization Code + PKCE against an
+# operator-configured issuer. reqwest is the HTTP transport for discovery /
+# token / JWKS fetches (rustls + webpki roots, redirects disabled at the
+# call site; SSRF guardrails wrap every request).
+openidconnect = "4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+# Direct deps of the OIDC slice: oauth2 provides the AsyncHttpClient
+# trait the SSRF-guarded transport implements; http is its request /
+# response type crate.
+oauth2 = "5"
+http = "1"

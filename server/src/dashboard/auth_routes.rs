@@ -136,11 +136,18 @@ pub async fn auth_status(State(state): State<Arc<DashState>>) -> Response {
     let password_available =
         !state.cfg.user.is_empty() && state.cfg.password_login_enabled(break_glass(&state));
     let webauthn_available = webauthn_available && state.cfg.method_enabled(AuthMethod::Webauthn);
+    // #8 slice 2: oidc:true only when the method is enabled, the
+    // provider config is complete, and the runtime was built.
+    let oidc_available = state.cfg.oidc_enabled()
+        && state
+            .auth
+            .as_ref()
+            .map(|a| a.oidc().is_some())
+            .unwrap_or(false);
     ok(serde_json::json!({
         "webauthn": webauthn_available,
         "password": password_available,
-        // OIDC lands in slice 2; the frontend already understands the field.
-        "oidc": false,
+        "oidc": oidc_available,
     }))
     .into_response()
 }
@@ -240,13 +247,30 @@ pub async fn logout(
     State(state): State<Arc<DashState>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
+    let mut end_session_url = None;
     if let Some(auth) = &state.auth {
         if let Some(token) = super::auth::extract_cookie(&headers, "orbien_session") {
-            auth.remove_session(&token);
+            if let Some(info) = auth.take_session(&token) {
+                // #8 slice 2: with endSessionOnLogout, hand the
+                // frontend the provider end-session URL to follow
+                // (the server never calls it directly). Local logout
+                // happens either way, first.
+                if info.identity.starts_with("oidc:") {
+                    if let Some(oidc) = auth.oidc() {
+                        end_session_url = oidc.end_session_url(
+                            info.id_token.as_deref(),
+                            state.cfg.external_url(),
+                        );
+                    }
+                }
+            }
         }
     }
     let clear = session_cookie("", true, cookie_is_secure(&state, &headers));
-    let mut res = ok(()).into_response();
+    let mut res = match end_session_url {
+        Some(url) => ok(serde_json::json!({ "endSessionUrl": url })).into_response(),
+        None => ok(()).into_response(),
+    };
     res.headers_mut().insert(header::SET_COOKIE, clear);
     res
 }

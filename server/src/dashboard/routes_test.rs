@@ -20,7 +20,8 @@ use axum::http::{Request, StatusCode};
 use axum::middleware;
 use http_body_util::BodyExt;
 use orbien_core::config::{
-    ApiKeyConfig, ApiKeyScope, AuthMethod, DashboardAuthConfig, DashboardConfig, ServerConfig,
+    ApiKeyConfig, ApiKeyScope, AuthMethod, DashboardAuthConfig, DashboardConfig, OidcConfig,
+    ServerConfig,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -1575,7 +1576,10 @@ mod tests {
             user: "admin".into(),
             password: "secret".into(),
             disable_auth: false,
-            auth: DashboardAuthConfig { methods },
+            auth: DashboardAuthConfig {
+                methods,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let auth = Arc::new(AuthState::session_only().with_break_glass(break_glass));
@@ -1735,5 +1739,99 @@ mod tests {
             .unwrap();
         let (status, _) = call(state, req).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    // ── #8 slice 2: OIDC routes exist only when enabled ───────────────
+
+    fn state_with_oidc(enabled: bool) -> Arc<DashState> {
+        let cfg = ServerConfig::default();
+        let svc = Arc::new(Service::new(cfg).expect("Service::new"));
+        let oidc_cfg = OidcConfig {
+            issuer: "https://idp.example.com".into(),
+            client_id: "orbien".into(),
+            client_secret: "secret".into(),
+            ..Default::default()
+        };
+        let web_cfg = DashboardConfig {
+            addr: "127.0.0.1".into(),
+            port: 0,
+            user: "admin".into(),
+            password: "secret".into(),
+            disable_auth: false,
+            external_url: "https://orbien.example.com".into(),
+            auth: DashboardAuthConfig {
+                methods: Some(if enabled {
+                    vec![AuthMethod::Oidc]
+                } else {
+                    vec![AuthMethod::Password]
+                }),
+                oidc: oidc_cfg.clone(),
+            },
+            ..Default::default()
+        };
+        let mut auth = AuthState::session_only();
+        if enabled {
+            let oidc = crate::dashboard::oidc::OidcState::new(
+                oidc_cfg,
+                "https://orbien.example.com/api/v1/auth/oidc/callback".into(),
+            )
+            .expect("OidcState::new");
+            auth = auth.with_oidc(Arc::new(oidc));
+        }
+        Arc::new(DashState {
+            svc,
+            cfg: web_cfg,
+            auth: Some(Arc::new(auth)),
+            trusted_proxies: vec![],
+        })
+    }
+
+    #[tokio::test]
+    async fn oidc_routes_and_status_follow_methods() {
+        // Disabled: start/callback are JSON 404, status says oidc:false
+        // even though the provider table is filled in.
+        let state = state_with_oidc(false);
+        for uri in ["/api/v1/auth/oidc/start", "/api/v1/auth/oidc/callback"] {
+            let (status, _) = call(
+                state.clone(),
+                Request::get(uri).body(Body::empty()).unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+        let (status, json) = call(
+            state,
+            Request::get("/api/v1/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"]["oidc"], false);
+        assert_eq!(json["data"]["password"], true);
+
+        // Enabled: status advertises oidc (and no password form);
+        // callback without code/state is a 400, not a 404. (Start
+        // would fetch discovery from the fake issuer, so it is covered
+        // by the mock-IdP E2E instead.)
+        let state = state_with_oidc(true);
+        let (status, json) = call(
+            state.clone(),
+            Request::get("/api/v1/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"]["oidc"], true);
+        assert_eq!(json["data"]["password"], false);
+        let (status, _) = call(
+            state,
+            Request::get("/api/v1/auth/oidc/callback")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
