@@ -93,7 +93,7 @@ impl Control {
 
         // #13: at most `maxWaitingVisitorsPerTunnel` visitors may wait
         // for a data connection per tunnel; the rest are refused at
-        // once instead of queueing up to 10 s each.
+        // once instead of queueing up to `workConnTimeoutSecs` each.
         // The guard's only job is its Drop impl (decrement on exit),
         // so it is deliberately never read.
         let _guard = {
@@ -119,7 +119,7 @@ impl Control {
 
         self.request_data_conn().await?;
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + self.cfg.work_conn_timeout();
         loop {
             if self.closed.load(Ordering::SeqCst) {
                 return Err(anyhow!("control closed while waiting for data conn"));
@@ -216,12 +216,23 @@ mod tests {
         pool_count: usize,
         pool_idle_ttl_secs: u64,
     ) -> (Arc<Control>, tokio::io::DuplexStream) {
+        test_control_with(pool_count, pool_idle_ttl_secs, 10)
+    }
+
+    fn test_control_with(
+        pool_count: usize,
+        pool_idle_ttl_secs: u64,
+        work_conn_timeout_secs: u64,
+    ) -> (Arc<Control>, tokio::io::DuplexStream) {
         // 4 KiB duplex: the ReqDataConn frames (7 bytes each) must not
         // block on a full buffer while nobody reads.
         let (a, b) = duplex(4096);
         let stream = orbien_core::transport::boxed_stream(a);
         let mut cfg = ServerConfig::default();
         cfg.limits.pool_idle_ttl_secs = pool_idle_ttl_secs;
+        // ServerConfig::default() is not complete()d; set the value
+        // production would have so waits use the intended timeout.
+        cfg.work_conn_timeout_secs = work_conn_timeout_secs;
         let access = Arc::new(tokio::sync::RwLock::new(Arc::new(
             crate::access::AccessPolicy::from_server_config(&cfg)
                 .expect("default config builds an access policy"),
@@ -331,5 +342,26 @@ mod tests {
         // One arrival releases one claim.
         let _ = ctl.push_data_conn(orbien_core::transport::boxed_stream(duplex(64).0)).await;
         assert_eq!(ctl.outstanding_data_conns.load(Ordering::SeqCst), 9);
+    }
+
+    // #24: the visitor wait honors workConnTimeoutSecs instead of
+    // the old hardcoded 10 s.
+    #[tokio::test]
+    async fn get_data_conn_wait_uses_configured_timeout() {
+        let (ctl, _peer) = test_control_with(1, 300, 1);
+        let started = Instant::now();
+        let err = match ctl.get_data_conn("tun").await {
+            Ok(_) => panic!("empty pool must time out"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("timeout waiting for data conn"),
+            "unexpected error: {err}"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(5),
+            "wait should end at the configured 1 s, took {elapsed:?}"
+        );
     }
 }

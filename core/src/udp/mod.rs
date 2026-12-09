@@ -11,7 +11,6 @@ use tokio::time::{timeout, Instant};
 pub const CHANNEL_CAP: usize = 1024;
 pub const CLIENT_IDLE: Duration = Duration::from_secs(30);
 pub const DATA_PING_INTERVAL: Duration = Duration::from_secs(30);
-pub const SERVER_DATA_READ_DEADLINE: Duration = Duration::from_secs(60);
 
 /// How often the visitor table is swept for expired entries. Between
 /// sweeps the per-packet cost is O(1) (#14: the old code ran `retain`

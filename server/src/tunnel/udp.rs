@@ -6,7 +6,6 @@ use orbien_core::limit::{maybe_limit, BandwidthLimiter};
 use orbien_core::msg::{self, Message, UdpPacket};
 use orbien_core::udp::{
     forward_user_conn, UdpDropReason, UdpForwardHooks, UdpForwardLimits, CHANNEL_CAP,
-    SERVER_DATA_READ_DEADLINE,
 };
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -249,8 +248,9 @@ async fn data_conn_loop(
         let fail_r = fail_tx.clone();
         let name_r = tunnel_name.clone();
         let metrics_r = Arc::clone(&metrics);
+        let read_deadline = control.udp_work_read_deadline();
         let mut reader_task = Some(tokio::spawn(async move {
-            data_reader(reader, read_tx_r, fail_r, name_r, metrics_r).await;
+            data_reader(reader, read_tx_r, fail_r, name_r, metrics_r, read_deadline).await;
         }));
 
         let reconnect = loop {
@@ -311,9 +311,10 @@ async fn data_reader<R: AsyncRead + Unpin + Send + 'static>(
     fail_tx: mpsc::Sender<()>,
     tunnel_name: String,
     metrics: Arc<MemMetrics>,
+    read_deadline: Duration,
 ) {
     loop {
-        match timeout(SERVER_DATA_READ_DEADLINE, msg::read_msg(&mut reader)).await {
+        match timeout(read_deadline, msg::read_msg(&mut reader)).await {
             Ok(Ok(Message::Ping(_))) => {
                 tracing::trace!(tunnel = %tunnel_name, "udp data ping");
             }
@@ -349,5 +350,39 @@ async fn data_reader<R: AsyncRead + Unpin + Send + 'static>(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // #24: the read deadline comes from udpWorkReadSecs (passed in),
+    // not the old hardcoded 60 s constant. A silent peer must trip
+    // the fail channel at the configured deadline. Duplex stream,
+    // no UDP socket involved.
+    #[tokio::test]
+    async fn data_reader_deadline_uses_configured_value() {
+        let (reader, _peer) = tokio::io::duplex(64);
+        let (read_tx, _read_rx) = mpsc::channel(1);
+        let (fail_tx, mut fail_rx) = mpsc::channel(1);
+        let started = std::time::Instant::now();
+        tokio::spawn(data_reader(
+            reader,
+            read_tx,
+            fail_tx,
+            "tun".into(),
+            MemMetrics::new(),
+            Duration::from_millis(100),
+        ));
+        timeout(Duration::from_secs(2), fail_rx.recv())
+            .await
+            .expect("deadline must fire well before 2 s")
+            .expect("fail channel must deliver");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "configured 100 ms deadline, took {:?}",
+            started.elapsed()
+        );
     }
 }
