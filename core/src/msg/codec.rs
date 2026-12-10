@@ -56,6 +56,7 @@ pub async fn write_msg<W: AsyncWrite + Unpin>(
         Message::NewTunnelResp(m) => serde_json::to_vec(m)?,
         Message::CloseTunnel(m) => serde_json::to_vec(m)?,
         Message::ReqDataConn(m) => serde_json::to_vec(m)?,
+        Message::ReqDataConnReject(m) => serde_json::to_vec(m)?,
         Message::NewDataConn(m) => serde_json::to_vec(m)?,
         Message::StartDataConn(m) => serde_json::to_vec(m)?,
         Message::Ping(m) => serde_json::to_vec(m)?,
@@ -127,6 +128,7 @@ pub async fn read_msg_with_limits<R: AsyncRead + Unpin, F: Fn(u8) -> u32>(
         TYPE_NEW_TUNNEL_RESP => Message::NewTunnelResp(serde_json::from_slice(&buf)?),
         TYPE_CLOSE_TUNNEL => Message::CloseTunnel(serde_json::from_slice(&buf)?),
         TYPE_REQ_DATA_CONN => Message::ReqDataConn(serde_json::from_slice(&buf)?),
+        TYPE_REQ_DATA_CONN_REJECT => Message::ReqDataConnReject(serde_json::from_slice(&buf)?),
         TYPE_NEW_DATA_CONN => Message::NewDataConn(serde_json::from_slice(&buf)?),
         TYPE_START_DATA_CONN => Message::StartDataConn(serde_json::from_slice(&buf)?),
         TYPE_PING => Message::Ping(serde_json::from_slice(&buf)?),
@@ -170,6 +172,7 @@ mod tests {
             Message::NewTunnelResp(m) => serde_json::to_vec(m).unwrap(),
             Message::CloseTunnel(m) => serde_json::to_vec(m).unwrap(),
             Message::ReqDataConn(m) => serde_json::to_vec(m).unwrap(),
+            Message::ReqDataConnReject(m) => serde_json::to_vec(m).unwrap(),
             Message::NewDataConn(m) => serde_json::to_vec(m).unwrap(),
             Message::StartDataConn(m) => serde_json::to_vec(m).unwrap(),
             Message::Ping(m) => serde_json::to_vec(m).unwrap(),
@@ -274,6 +277,18 @@ mod tests {
         let resp: NewTunnelResp =
             serde_json::from_str(r#"{"tunnel_name":"web","remote_addr":":18080"}"#).unwrap();
         assert!(resp.request_id.is_empty());
+    }
+
+    /// #64: the explicit ReqDataConn refusal roundtrips; a payload
+    /// without `reason` still deserialises (empty tag).
+    #[tokio::test]
+    async fn req_data_conn_reject_roundtrip() {
+        roundtrip(Message::ReqDataConnReject(ReqDataConnReject {
+            reason: "establishment_cap".into(),
+        }))
+        .await;
+        let r: ReqDataConnReject = serde_json::from_str("{}").unwrap();
+        assert!(r.reason.is_empty());
     }
 
     #[tokio::test]

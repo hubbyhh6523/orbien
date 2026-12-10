@@ -159,6 +159,11 @@ impl Service {
                     // #7 slice 4: this server accepts visitor
                     // status reports for the dashboard.
                     orbien_core::msg::CAPABILITY_P2P_STATUS_V1.to_string(),
+                    // #64: this server accepts explicit ReqDataConn
+                    // refusals and releases the claim at once; a
+                    // client that does not see this keeps the old
+                    // silent-drop behavior (claim TTL backstop).
+                    orbien_core::msg::CAPABILITY_DATA_CONN_REJECT_V1.to_string(),
                 ],
             }),
         )
