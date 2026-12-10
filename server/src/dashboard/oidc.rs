@@ -711,7 +711,7 @@ pub async fn oidc_start(
         verifier: verifier.secret().clone(),
         exp: now_unix() + STATE_TTL_SECS,
     };
-    let secure = cookie_secure(&headers, state.cfg.external_url(), &state.trusted_proxies);
+    let secure = cookie_secure(&headers, state.cfg.external_url(), &state.trusted_proxies, state.cfg.tls.enabled());
     let mut res = Redirect::temporary(url.as_str()).into_response();
     res.headers_mut().insert(
         header::SET_COOKIE,
@@ -736,7 +736,7 @@ pub async fn oidc_callback(
     let Some(oidc) = oidc_state(&state) else {
         return fail(StatusCode::NOT_FOUND, "oidc login is not enabled");
     };
-    let secure = cookie_secure(&headers, state.cfg.external_url(), &state.trusted_proxies);
+    let secure = cookie_secure(&headers, state.cfg.external_url(), &state.trusted_proxies, state.cfg.tls.enabled());
     let clear_state = state_cookie("", true, secure);
     let reject = |category: &str| {
         audit_failure(peer.ip(), "unknown", category);

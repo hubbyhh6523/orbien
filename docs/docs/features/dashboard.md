@@ -163,8 +163,42 @@ healthCheck = { type = "tcp", intervalSecs = 10, timeoutSecs = 3, unhealthyThres
 - `disableAuth = true` 只允许在 loopback 地址上启动；配在非 loopback
   地址上服务器会拒绝启动。
 - Dashboard 绑在非 loopback 地址、且没有 `https://` origin 时，启动会
-  打出警告：Basic Auth 头与登录密码在明文 HTTP 上是裸奔的，请在前面放
-  一个 TLS 反向代理。占位密码（如 `CHANGE_ME`）启动时直接拒绝。
+  打出警告：Basic Auth 头与登录密码在明文 HTTP 上是裸奔的，请开启
+  下面的 `[dashboard.tls]` 或在前面放一个 TLS 反向代理。占位密码
+  （如 `CHANGE_ME`）启动时直接拒绝。
+
+### Dashboard TLS（HTTPS）
+
+dashboard 可以自己终止 TLS，不必依赖反向代理（借鉴上游
+orbien-org/orbien 的管理面板 HTTPS，按本 fork 的 fail-closed
+约定适配）：
+
+```toml
+[dashboard]
+addr = "0.0.0.0"
+port = 8020
+user = "admin"
+password = "..."   # 真实强密码
+externalUrl = "https://orbien.example.com"
+
+[dashboard.tls]
+certFile = "./certs/dashboard.crt"   # PEM 证书链，叶证书在前
+keyFile = "./certs/dashboard.key"    # PEM 私钥，保持 0600
+```
+
+- 两个文件都配才启用；只配一个启动直接拒绝。证书/私钥缺失、
+  解析失败或不匹配同样拒绝启动——**不会**静默降级为明文 HTTP。
+- 启用后 dashboard 端口只讲 HTTPS，明文 HTTP 请求会被直接断开。
+- 会话 cookie 自动带 `Secure`（不依赖 `externalUrl` 推导）；
+  `externalUrl` 仍应写浏览器实际访问的 `https://` 地址（OIDC
+  回调、WebAuthn origin 都从它推导），写成 `http://` 时
+  `--check-config` 会警告。
+- 私钥文件 group/other 可读时启动打警告。
+- 证书轮换需重启服务端（reload 报告把 `dashboard` 段归入
+  requiresRestart）。相对路径按配置文件所在目录解析。
+- 仍可用反向代理终止 TLS（不配 `[dashboard.tls]`，配
+  `trustedProxies` + `https://` 的 `externalUrl`）；两者不要叠加
+  成代理明文回源。
 - `GET /metrics` 与 `/api/` 走同一套鉴权（会话 Cookie、Basic Auth 或
   API key），不再公开；抓取时必须提供凭据。
 - 登录、Basic Auth 与未知 API key 的失败共享同一个限流器：同一来源

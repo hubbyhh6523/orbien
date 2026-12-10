@@ -16,7 +16,8 @@ pub use env::{contains_env_placeholders, expand_env_placeholders};
 pub use server::{
     host_is_private, ip_is_private, oidc_url_guard, parse_host_port, parse_http_url,
     parse_session_ttl, valid_email_domain, ApiKeyConfig, ApiKeyScope, AuthMethod,
-    DashboardAuthConfig, DashboardConfig, DashboardRole, HttpUrlParts, LimitsConfig,
+    DashboardAuthConfig, DashboardConfig, DashboardRole, DashboardTlsConfig, HttpUrlParts,
+    LimitsConfig,
     OidcAllowedSubject, OidcConfig, QuicOptions, ServerConfig, ServerTlsConfig,
     ServerTransportConfig, TokenPolicy, OIDC_CALLBACK_PATH,
 };

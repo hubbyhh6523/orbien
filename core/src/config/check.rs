@@ -150,14 +150,27 @@ impl ServerConfig {
             // #3: plain HTTP on a reachable address exposes the Basic Auth
             // header and login password. Refusing placeholder passwords is
             // enforced separately; this is the loud warning for the rest.
-            if !super::server::dashboard_addr_is_loopback(&self.dashboard.addr)
+            if !self.dashboard.tls.enabled()
+                && !super::server::dashboard_addr_is_loopback(&self.dashboard.addr)
                 && !self
                     .dashboard
                     .external_url()
                     .to_ascii_lowercase()
                     .starts_with("https://")
             {
-                out.push("[dashboard-plain-http] dashboard binds a non-loopback address without an https:// origin; Basic Auth and login credentials travel unprotected — put a TLS reverse proxy in front".into());
+                out.push("[dashboard-plain-http] dashboard binds a non-loopback address without an https:// origin; Basic Auth and login credentials travel unprotected — set [dashboard.tls] or put a TLS reverse proxy in front".into());
+            }
+            // #66: dashboard TLS on but the public URL still says http://
+            // — browsers/OIDC callbacks will use the wrong scheme and the
+            // Secure session cookie will not be sent back.
+            if self.dashboard.tls.enabled()
+                && self
+                    .dashboard
+                    .external_url()
+                    .to_ascii_lowercase()
+                    .starts_with("http://")
+            {
+                out.push("[dashboard-tls-external-url-http] dashboard.tls is enabled but dashboard.externalUrl is http://; use the https:// URL browsers actually reach".into());
             }
             // #8 slice 2: OIDC opt-ins that weaken the default posture
             // get a loud line in --check-config output.
@@ -248,6 +261,37 @@ impl ClientConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #66: dashboard TLS suppresses the plain-HTTP warning; TLS with an
+    // http:// externalUrl warns about the mismatch instead.
+    #[test]
+    fn dashboard_tls_warnings() {
+        let mut cfg = ServerConfig::default();
+        cfg.dashboard.addr = "0.0.0.0".into();
+        cfg.dashboard.port = 8020;
+        cfg.dashboard.user = "admin".into();
+        cfg.dashboard.password = "a-long-enough-password".into();
+        let warnings = cfg.risk_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("[dashboard-plain-http]")),
+            "{warnings:?}"
+        );
+        cfg.dashboard.tls.cert_file = "c.pem".into();
+        cfg.dashboard.tls.key_file = "k.pem".into();
+        let warnings = cfg.risk_warnings();
+        assert!(
+            !warnings.iter().any(|w| w.contains("[dashboard-plain-http]")),
+            "{warnings:?}"
+        );
+        cfg.dashboard.external_url = "http://orbien.example.com".into();
+        let warnings = cfg.risk_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("[dashboard-tls-external-url-http]")),
+            "{warnings:?}"
+        );
+    }
 
     #[test]
     fn permission_warning_flags_group_readable_file() {

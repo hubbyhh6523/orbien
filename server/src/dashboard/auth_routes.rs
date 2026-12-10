@@ -112,7 +112,7 @@ fn get_sessions(state: &DashState) -> Result<&AuthState, Box<Response>> {
 
 fn cookie_is_secure(state: &DashState, headers: &axum::http::HeaderMap) -> bool {
     // #8: one external-URL source for cookie Secure (and WebAuthn origin).
-    cookie_secure(headers, state.cfg.external_url(), &state.trusted_proxies)
+    cookie_secure(headers, state.cfg.external_url(), &state.trusted_proxies, state.cfg.tls.enabled())
 }
 
 fn break_glass(state: &DashState) -> bool {
