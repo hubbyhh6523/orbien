@@ -272,3 +272,56 @@ fn dashboard_tls_half_configured_is_rejected() {
     cfg.dashboard.validate().unwrap();
     assert!(cfg.dashboard.tls.enabled());
 }
+
+#[test]
+fn tcp_keepalive_and_ws_path_defaults_and_spellings() {
+    // #68: absent fields keep the historical behavior defaults —
+    // keepalive 30/10 on, wsPath the obscure hard-coded path
+    // (upstream's `/ws` default is not adopted).
+    let cfg: ServerConfig = toml::from_str("").unwrap();
+    assert_eq!(cfg.transport.tcp_keepalive_idle, 30);
+    assert_eq!(cfg.transport.tcp_keepalive_interval, 10);
+    assert_eq!(cfg.transport.ws_path, "/~!orbien");
+    let ka = cfg.transport.tcp_keepalive().unwrap();
+    assert_eq!(ka.idle, std::time::Duration::from_secs(30));
+    assert_eq!(ka.interval, Some(std::time::Duration::from_secs(10)));
+
+    for text in [
+        "[transport]\ntcpKeepaliveIdle = 0\ntcpKeepaliveInterval = 0\nwsPath = '/cdn/tunnel'",
+        "[transport]\ntcp_keepalive_idle = 0\ntcp_keepalive_interval = 0\nws_path = '/cdn/tunnel'",
+    ] {
+        let mut cfg: ServerConfig = toml::from_str(text).unwrap();
+        cfg.complete();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.transport.ws_path, "/cdn/tunnel");
+        assert!(cfg.transport.tcp_keepalive().is_none());
+    }
+}
+
+#[test]
+fn tcp_keepalive_and_ws_path_validation_rejects_bad_values() {
+    for (text, needle) in [
+        ("[transport]\ntcpKeepaliveIdle = -1", "tcpKeepaliveIdle"),
+        ("[transport]\ntcpKeepaliveIdle = 86401", "tcpKeepaliveIdle"),
+        (
+            "[transport]\ntcpKeepaliveInterval = -5",
+            "tcpKeepaliveInterval",
+        ),
+        (
+            "[transport]\ntcpKeepaliveInterval = 3601",
+            "tcpKeepaliveInterval",
+        ),
+        ("[transport]\nwsPath = 'ws'", "wsPath"),
+        ("[transport]\nwsPath = '/'", "wsPath"),
+        ("[transport]\nwsPath = ''", "wsPath"),
+        ("[transport]\nwsPath = '/a b'", "wsPath"),
+        ("[transport]\nwsPath = '/a?x=1'", "wsPath"),
+        ("[transport]\nwsPath = '/a#frag'", "wsPath"),
+        ("[transport]\nwsPath = '/a%20b'", "wsPath"),
+    ] {
+        let mut cfg: ServerConfig = toml::from_str(text).unwrap();
+        cfg.complete();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains(needle), "{text}: {err}");
+    }
+}

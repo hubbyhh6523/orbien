@@ -545,4 +545,13 @@ async fn reload_report_classifies_applied_and_requires_restart() {
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_report(&result, &["log"], &[], &["log"]);
+    // #68: tcpKeepalive/wsPath live in [transport], so changing
+    // only them reports `transport` under requiresRestart — the
+    // listener keeps the startup values until a restart.
+    let (status, result) = reload_fresh(&format!(
+        "[transport]\ntcpKeepaliveIdle = 0\nwsPath = '/cdn/tunnel'\n{STABLE_POLICY}"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_report(&result, &["transport"], &[], &["transport"]);
 }

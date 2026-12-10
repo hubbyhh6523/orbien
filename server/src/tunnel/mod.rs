@@ -18,6 +18,6 @@ pub use https::{run_https_gw_listener, HttpsGw, HttpsTunnel};
 pub use manager::{
     format_local_addr, RegisteredTunnel, TunnelManager, TunnelOrigin, TunnelSummary,
 };
-pub use tcp::TcpTunnel;
+pub use tcp::{TcpTunnel, UdpSidecar};
 pub use tcpmux::{TcpMux, TcpMuxTunnel};
 pub use udp::UdpTunnel;

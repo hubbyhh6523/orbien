@@ -462,11 +462,48 @@ pub struct ServerTransportConfig {
 
     #[serde(default, rename = "heartbeatTimeout", alias = "heartbeat_timeout")]
     pub heartbeat_timeout: i64,
+
+    /// #68: TCP keepalive idle time (seconds) for accepted
+    /// client connections on the control port. Default 30;
+    /// 0 disables keepalive. Reload: requires restart (the whole
+    /// `[transport]` section is classified that way).
+    #[serde(
+        default = "default_tcp_keepalive_idle",
+        rename = "tcpKeepaliveIdle",
+        alias = "tcp_keepalive_idle"
+    )]
+    pub tcp_keepalive_idle: i64,
+
+    /// #68: TCP keepalive probe interval (seconds). Default 10;
+    /// 0 keeps the OS default spacing. Ignored when
+    /// `tcpKeepaliveIdle` is 0.
+    #[serde(
+        default = "default_tcp_keepalive_interval",
+        rename = "tcpKeepaliveInterval",
+        alias = "tcp_keepalive_interval"
+    )]
+    pub tcp_keepalive_interval: i64,
+
+    /// #68: WebSocket upgrade path on the control port. Default
+    /// `/~!orbien` (the historical hard-coded value); must match
+    /// the client's `transport.wsPath` exactly. An obscure path
+    /// only cuts scanner noise — it is not a security boundary.
+    #[serde(default = "default_ws_path", rename = "wsPath", alias = "ws_path")]
+    pub ws_path: String,
+
     #[serde(default)]
     pub quic: QuicOptions,
 
     #[serde(default)]
     pub tls: ServerTlsConfig,
+}
+
+impl ServerTransportConfig {
+    /// #68: resolved keepalive for accepted control-port
+    /// connections (`None` = disabled).
+    pub fn tcp_keepalive(&self) -> Option<crate::net::TcpKeepaliveSettings> {
+        tcp_keepalive_settings(self.tcp_keepalive_idle, self.tcp_keepalive_interval)
+    }
 }
 
 impl Default for ServerTransportConfig {
@@ -476,6 +513,9 @@ impl Default for ServerTransportConfig {
             mux_keepalive_secs: default_tcp_mux_keepalive(),
             max_conn_pool: 0,
             heartbeat_timeout: 0,
+            tcp_keepalive_idle: default_tcp_keepalive_idle(),
+            tcp_keepalive_interval: default_tcp_keepalive_interval(),
+            ws_path: default_ws_path(),
             quic: QuicOptions::default(),
             tls: ServerTlsConfig::default(),
         }
@@ -1344,6 +1384,99 @@ pub struct ServerTlsConfig {
 fn default_tcp_mux() -> bool {
     true
 }
+
+/// #68: `transport.tcpKeepaliveIdle` default (seconds), matching
+/// upstream. 0 disables TCP keepalive entirely.
+pub(crate) fn default_tcp_keepalive_idle() -> i64 {
+    30
+}
+
+/// #68: `transport.tcpKeepaliveInterval` default (seconds),
+/// matching upstream. 0 keeps the OS default probe spacing.
+pub(crate) fn default_tcp_keepalive_interval() -> i64 {
+    10
+}
+
+/// #68: `transport.wsPath` default — the historical hard-coded
+/// path, unchanged. Upstream's `/ws` default is not adopted.
+pub(crate) fn default_ws_path() -> String {
+    crate::transport::ORBIEN_WEBSOCKET_PATH.to_string()
+}
+
+/// #68: resolved keepalive for one physical TCP/WebSocket
+/// connection, shared by the client and server transport configs.
+/// `None` (idle = 0) disables keepalive; interval = 0 leaves the
+/// OS default probe spacing.
+pub(crate) fn tcp_keepalive_settings(
+    idle_secs: i64,
+    interval_secs: i64,
+) -> Option<crate::net::TcpKeepaliveSettings> {
+    if idle_secs <= 0 {
+        return None;
+    }
+    Some(crate::net::TcpKeepaliveSettings {
+        idle: Duration::from_secs(idle_secs as u64),
+        interval: (interval_secs > 0).then(|| Duration::from_secs(interval_secs as u64)),
+    })
+}
+
+/// #68: validate the shared `transport.tcpKeepalive*` /
+/// `transport.wsPath` fields. Runs on both sides even when the
+/// WebSocket protocol is not in use, so a typo fails at load
+/// instead of on the day the protocol is switched.
+pub(crate) fn validate_tcp_keepalive_ws_path(
+    idle_secs: i64,
+    interval_secs: i64,
+    ws_path: &str,
+) -> anyhow::Result<()> {
+    if !(0..=86400).contains(&idle_secs) {
+        anyhow::bail!(
+            "transport.tcpKeepaliveIdle must be 0..=86400 seconds (0 disables keepalive), got {idle_secs}"
+        );
+    }
+    if !(0..=3600).contains(&interval_secs) {
+        anyhow::bail!(
+            "transport.tcpKeepaliveInterval must be 0..=3600 seconds (0 = OS default spacing), got {interval_secs}"
+        );
+    }
+    // Exact-match routing on the server and URL construction on
+    // the client both need a plain absolute path: no query or
+    // fragment (they would never match), no whitespace/control,
+    // no `%` (percent-encoding would make the two ends disagree
+    // on the spelling), and not bare `/` (every HTTP request to
+    // the control port would look like a WebSocket upgrade).
+    let ok = (2..=128).contains(&ws_path.len())
+        && ws_path.starts_with('/')
+        && ws_path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                        | b':'
+                        | b'@'
+                        | b'/'
+                )
+        });
+    if !ok {
+        anyhow::bail!(
+            "transport.wsPath {ws_path:?} is invalid: must start with '/', be 2..=128 characters, and contain only URL path characters (no spaces, '?', '#', or '%')"
+        );
+    }
+    Ok(())
+}
 fn default_tcp_mux_keepalive() -> i64 {
     30
 }
@@ -1768,6 +1901,12 @@ impl ServerConfig {
 
         self.dashboard.validate()?;
         self.log.validate()?;
+
+        validate_tcp_keepalive_ws_path(
+            self.transport.tcp_keepalive_idle,
+            self.transport.tcp_keepalive_interval,
+            &self.transport.ws_path,
+        )?;
 
         // #13: a zero cap or window would refuse everything (or break
         // QUIC outright); idleTimeoutSecs == 0 is the one deliberate

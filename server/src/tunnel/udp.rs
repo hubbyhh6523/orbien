@@ -48,6 +48,11 @@ impl UdpTunnel {
         packet_size: usize,
         limits: UdpForwardLimits,
         access: Arc<RwLock<Arc<AccessPolicy>>>,
+        // #72: true when this is the SOCKS5 UDP sidecar of a TCP
+        // tunnel: the data connection is marked `StartDataConn.udp`
+        // so the client routes frames to the plugin instead of a
+        // local UDP backend. Plain UDP tunnels pass false.
+        socks5_sidecar: bool,
     ) -> Result<Self> {
         let addr = format!("{bind_addr}:{remote_port}");
         let udp = Arc::new(UdpSocket::bind(&addr).await?);
@@ -89,24 +94,19 @@ impl UdpTunnel {
         let metrics_s = Arc::clone(&control.metrics);
         let name_s = name.clone();
         let ids_s = Arc::clone(&visitor_ids);
-        let on_visitor_seen: Arc<dyn Fn(SocketAddr) + Send + Sync> =
-            Arc::new(move |addr| {
-                if let Some(id) = metrics_s.register_connection(&name_s, addr) {
-                    ids_s
-                        .lock()
-                        .expect("visitor ids lock")
-                        .insert(addr, id);
-                }
-            });
+        let on_visitor_seen: Arc<dyn Fn(SocketAddr) + Send + Sync> = Arc::new(move |addr| {
+            if let Some(id) = metrics_s.register_connection(&name_s, addr) {
+                ids_s.lock().expect("visitor ids lock").insert(addr, id);
+            }
+        });
         let metrics_g = Arc::clone(&control.metrics);
         let name_g = name.clone();
         let ids_g = Arc::clone(&visitor_ids);
-        let on_visitor_gone: Arc<dyn Fn(SocketAddr) + Send + Sync> =
-            Arc::new(move |addr| {
-                if let Some(id) = ids_g.lock().expect("visitor ids lock").remove(&addr) {
-                    metrics_g.unregister_connection(&name_g, id);
-                }
-            });
+        let on_visitor_gone: Arc<dyn Fn(SocketAddr) + Send + Sync> = Arc::new(move |addr| {
+            if let Some(id) = ids_g.lock().expect("visitor ids lock").remove(&addr) {
+                metrics_g.unregister_connection(&name_g, id);
+            }
+        });
         let hooks = Arc::new(UdpForwardHooks {
             is_denied,
             on_drop,
@@ -147,6 +147,7 @@ impl UdpTunnel {
                     read_tx,
                     closed_flag,
                     notify_wait,
+                    socks5_sidecar,
                 )
                 .await;
             }));
@@ -190,6 +191,7 @@ async fn abort_wait(h: JoinHandle<()>) {
     let _ = h.await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn data_conn_loop(
     tunnel_name: String,
     control: std::sync::Weak<Control>,
@@ -198,6 +200,7 @@ async fn data_conn_loop(
     read_tx: mpsc::Sender<UdpPacket>,
     closed: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    socks5_sidecar: bool,
 ) {
     while !closed.load(Ordering::SeqCst) {
         let Some(control) = control.upgrade() else {
@@ -223,7 +226,15 @@ async fn data_conn_loop(
         };
 
         let data = match control
-            .start_data_conn(data, &tunnel_name, String::new(), 0, String::new(), 0)
+            .start_data_conn(
+                data,
+                &tunnel_name,
+                String::new(),
+                0,
+                String::new(),
+                0,
+                socks5_sidecar,
+            )
             .await
         {
             Ok(w) => w,

@@ -3,7 +3,7 @@ use crate::metrics::ServerMetrics;
 use crate::sanitize::sanitize_for_logging;
 use crate::tunnel::{
     format_local_addr, HttpTunnel, HttpsTunnel, RegisteredTunnel, TcpMuxTunnel, TcpTunnel,
-    TunnelOrigin, UdpTunnel,
+    TunnelOrigin, UdpSidecar, UdpTunnel,
 };
 use anyhow::{anyhow, Result};
 use orbien_core::limit::BandwidthLimiter;
@@ -226,6 +226,19 @@ impl Control {
             &np.protocol,
             remote_port,
         )?;
+        // #72: a SOCKS5 UDP sidecar opens a UDP listener, so the
+        // token policy must allow `udp` too — a tcp-only token must
+        // not gain a UDP surface through a plugin flag. Only checked
+        // when the sidecar would actually bind (capability
+        // negotiated); an ignored flag never fails registration.
+        if np.socks5_udp && np.protocol == "tcp" && self.supports_socks5_udp() {
+            self.access_policy().await.authorize_proxy(
+                self.token_id(),
+                &np.tunnel_name,
+                "udp",
+                remote_port,
+            )?;
+        }
         self.register_by_protocol(np, origin).await
     }
 
@@ -258,10 +271,7 @@ impl Control {
 
     /// Remove and close the tunnel `name`, returning its definition
     /// for a possible restore (#10 slice 1).
-    async fn take_old_tunnel(
-        &self,
-        name: &str,
-    ) -> Option<(NewTunnel, TunnelOrigin)> {
+    async fn take_old_tunnel(&self, name: &str) -> Option<(NewTunnel, TunnelOrigin)> {
         let taken = self.tunnels.lock().await.take(name);
         match taken {
             Some((tunnel, definition, origin)) => {
@@ -342,6 +352,31 @@ impl Control {
             None
         };
 
+        // #72: bind the UDP sidecar only when the client asked and
+        // negotiated `socks5-udp-v1` (token policy already checked
+        // in `register_tunnel`). Same operator UDP limits as a UDP
+        // tunnel: visitor cap, per-source and per-tunnel pps.
+        let udp_sidecar = if np.socks5_udp && self.supports_socks5_udp() {
+            Some(UdpSidecar {
+                packet_size: self.cfg.udp_packet_size.max(512),
+                limits: orbien_core::udp::UdpForwardLimits {
+                    max_sessions: effective_udp_sessions(
+                        np.max_connections,
+                        self.cfg.limits.max_udp_visitors_per_tunnel,
+                    ),
+                    per_source_pps: self.cfg.limits.udp_packets_per_sec_per_source,
+                    per_tunnel_pps: self.cfg.limits.udp_packets_per_sec_per_tunnel,
+                },
+            })
+        } else {
+            if np.socks5_udp {
+                tracing::warn!(
+                    tunnel = %np.tunnel_name,
+                    "socks5Udp requested but client did not advertise socks5-udp-v1; UDP sidecar not bound"
+                );
+            }
+            None
+        };
         let tunnel = match TcpTunnel::start(
             name.clone(),
             bind_addr,
@@ -350,6 +385,7 @@ impl Control {
             limiter,
             Arc::clone(&self.access),
             max_connections,
+            udp_sidecar,
         )
         .await
         {
@@ -592,6 +628,7 @@ impl Control {
             packet_size,
             limits,
             Arc::clone(&self.access),
+            false,
         )
         .await
         {
@@ -683,13 +720,21 @@ mod tests {
         let (control, _peer) = test_control("sess-create-only");
         let port = free_tcp_port().await;
         control
-            .register_tunnel(&tunnel("web", "tcp", port), RegisterMode::CreateOnly, TunnelOrigin::Config)
+            .register_tunnel(
+                &tunnel("web", "tcp", port),
+                RegisterMode::CreateOnly,
+                TunnelOrigin::Config,
+            )
             .await
             .expect("first create-only registration");
 
         let other = free_tcp_port().await;
         let err = control
-            .register_tunnel(&tunnel("web", "tcp", other), RegisterMode::CreateOnly, TunnelOrigin::Config)
+            .register_tunnel(
+                &tunnel("web", "tcp", other),
+                RegisterMode::CreateOnly,
+                TunnelOrigin::Config,
+            )
             .await
             .expect_err("second create-only registration must fail");
         assert!(
@@ -713,14 +758,22 @@ mod tests {
         let (control, _peer) = test_control("sess-tcp-rollback");
         let port = free_tcp_port().await;
         control
-            .register_tunnel(&tunnel("web", "tcp", port), RegisterMode::Replace, TunnelOrigin::Config)
+            .register_tunnel(
+                &tunnel("web", "tcp", port),
+                RegisterMode::Replace,
+                TunnelOrigin::Config,
+            )
             .await
             .expect("initial registration");
 
         let blocker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let blocked = blocker.local_addr().unwrap().port();
         control
-            .register_tunnel(&tunnel("web", "tcp", blocked), RegisterMode::Replace, TunnelOrigin::Config)
+            .register_tunnel(
+                &tunnel("web", "tcp", blocked),
+                RegisterMode::Replace,
+                TunnelOrigin::Config,
+            )
             .await
             .expect_err("bind on occupied port must fail");
 
@@ -747,7 +800,11 @@ mod tests {
         let (control, _peer) = test_control("sess-restore");
         let port = free_tcp_port().await;
         control
-            .register_tunnel(&tunnel("web", "tcp", port), RegisterMode::Replace, TunnelOrigin::Config)
+            .register_tunnel(
+                &tunnel("web", "tcp", port),
+                RegisterMode::Replace,
+                TunnelOrigin::Config,
+            )
             .await
             .expect("initial registration");
 
@@ -777,14 +834,22 @@ mod tests {
             s.local_addr().unwrap().port()
         };
         control
-            .register_tunnel(&tunnel("dns", "udp", port), RegisterMode::Replace, TunnelOrigin::Config)
+            .register_tunnel(
+                &tunnel("dns", "udp", port),
+                RegisterMode::Replace,
+                TunnelOrigin::Config,
+            )
             .await
             .expect("initial registration");
 
         let blocker = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let blocked = blocker.local_addr().unwrap().port();
         control
-            .register_tunnel(&tunnel("dns", "udp", blocked), RegisterMode::Replace, TunnelOrigin::Config)
+            .register_tunnel(
+                &tunnel("dns", "udp", blocked),
+                RegisterMode::Replace,
+                TunnelOrigin::Config,
+            )
             .await
             .expect_err("bind on occupied port must fail");
 
@@ -803,7 +868,11 @@ mod tests {
         let (control, _peer) = test_control("sess-same-port");
         let port = free_tcp_port().await;
         control
-            .register_tunnel(&tunnel("web", "tcp", port), RegisterMode::Replace, TunnelOrigin::Config)
+            .register_tunnel(
+                &tunnel("web", "tcp", port),
+                RegisterMode::Replace,
+                TunnelOrigin::Config,
+            )
             .await
             .expect("initial registration");
         let mut replacement = tunnel("web", "tcp", port);
@@ -815,6 +884,113 @@ mod tests {
         let summaries = control.tunnel_summaries().await;
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].local_addr, "127.0.0.1:9090");
+        control.shutdown().await;
+    }
+
+    /// #72: a `socks5Udp` TCP registration from a client that
+    /// negotiated `socks5-udp-v1` binds UDP on the same port as the
+    /// TCP listener, and closing the tunnel releases both.
+    #[tokio::test]
+    async fn socks5_udp_sidecar_binds_same_port() {
+        let (mut control, _peer) = test_control("sess-socks5-udp");
+        std::sync::Arc::get_mut(&mut control)
+            .expect("fresh control is uniquely owned")
+            .set_capabilities(vec![orbien_core::msg::CAPABILITY_SOCKS5_UDP_V1.to_string()]);
+        let port = free_tcp_port().await;
+        let mut def = tunnel("proxy", "tcp", port);
+        def.socks5_udp = true;
+        control
+            .register_tunnel(&def, RegisterMode::Replace, TunnelOrigin::Config)
+            .await
+            .expect("socks5 udp registration");
+        // TCP listener is live and the UDP sidecar owns the same port.
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("tcp listener accepts");
+        assert!(
+            tokio::net::UdpSocket::bind(("127.0.0.1", port))
+                .await
+                .is_err(),
+            "UDP sidecar must hold the tunnel port"
+        );
+        control.shutdown().await;
+        // Shutdown releases the UDP port (poll: task abort is async).
+        let mut released = false;
+        for _ in 0..40 {
+            if tokio::net::UdpSocket::bind(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(released, "UDP sidecar port must be released on shutdown");
+    }
+
+    /// #72: without the capability the flag is ignored — registration
+    /// succeeds as plain TCP and no UDP listener appears.
+    #[tokio::test]
+    async fn socks5_udp_ignored_without_capability() {
+        let (control, _peer) = test_control("sess-socks5-udp-old");
+        let port = free_tcp_port().await;
+        let mut def = tunnel("proxy", "tcp", port);
+        def.socks5_udp = true;
+        control
+            .register_tunnel(&def, RegisterMode::Replace, TunnelOrigin::Config)
+            .await
+            .expect("registration without capability still succeeds");
+        assert!(
+            tokio::net::UdpSocket::bind(("127.0.0.1", port))
+                .await
+                .is_ok(),
+            "no UDP sidecar without socks5-udp-v1"
+        );
+        control.shutdown().await;
+    }
+
+    /// #72: the sidecar needs `udp` in the token's allowed
+    /// protocols; a tcp-only token cannot gain a UDP surface through
+    /// the plugin flag.
+    #[tokio::test]
+    async fn socks5_udp_requires_udp_in_token_policy() {
+        let (mut control, _peer) = test_control("sess-socks5-udp-policy");
+        {
+            let ctl =
+                std::sync::Arc::get_mut(&mut control).expect("fresh control is uniquely owned");
+            ctl.set_capabilities(vec![orbien_core::msg::CAPABILITY_SOCKS5_UDP_V1.to_string()]);
+            let mut policy = crate::access::AccessPolicy {
+                proxy_protocol: false,
+                trusted_proxy_cidrs: vec![],
+                deny_src_cidrs: vec![],
+                pp_header_timeout: std::time::Duration::from_secs(1),
+                token_policies: std::collections::HashMap::new(),
+            };
+            policy.token_policies.insert(
+                ctl.token_id().to_string(),
+                crate::access::TokenAccessPolicy {
+                    allowed_protocols: ["tcp".to_string()].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
+            *ctl.access.write().await = std::sync::Arc::new(policy);
+        }
+        let port = free_tcp_port().await;
+        let mut def = tunnel("proxy", "tcp", port);
+        def.socks5_udp = true;
+        let err = control
+            .register_tunnel(&def, RegisterMode::Replace, TunnelOrigin::Config)
+            .await
+            .expect_err("tcp-only token must not register a UDP sidecar");
+        assert!(err.to_string().contains("udp"), "unexpected error: {err}");
+        assert!(!control.has_tunnel("proxy").await);
+        // The same tunnel without the flag registers fine.
+        def.socks5_udp = false;
+        control
+            .register_tunnel(&def, RegisterMode::Replace, TunnelOrigin::Config)
+            .await
+            .expect("plain tcp registration under tcp-only policy");
         control.shutdown().await;
     }
 

@@ -1,8 +1,10 @@
+use super::UdpTunnel;
 use crate::access::{prepare_ingress, AccessPolicy};
 use crate::control::Control;
 use crate::metrics;
 use anyhow::Result;
 use orbien_core::limit::{maybe_limit, BandwidthLimiter};
+use orbien_core::udp::UdpForwardLimits;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -10,9 +12,21 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
+/// SOCKS5 UDP sidecar parameters (#72): bind UDP on the TCP tunnel's
+/// port and relay datagrams to the client plugin, under the same
+/// operator UDP limits as a UDP tunnel.
+pub struct UdpSidecar {
+    pub packet_size: usize,
+    pub limits: UdpForwardLimits,
+}
+
 pub struct TcpTunnel {
     pub name: String,
     pub remote_port: u16,
+    /// #72: the UDP sidecar, when this tunnel registered with
+    /// `socks5Udp`. Closed with the TCP tunnel; dropping it aborts
+    /// its tasks and releases the UDP port.
+    udp_sidecar: Option<UdpTunnel>,
     closed: Arc<AtomicBool>,
     /// Set while the accept loop is failing (#13); cleared on the next
     /// successful accept. Drives `status()` for the dashboard.
@@ -22,6 +36,7 @@ pub struct TcpTunnel {
 }
 
 impl TcpTunnel {
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         name: String,
         bind_addr: String,
@@ -33,10 +48,34 @@ impl TcpTunnel {
         // (min of client `maxConnections`, per-token cap, operator
         // cap); 0 = unlimited.
         max_connections: usize,
+        // #72: SOCKS5 UDP sidecar on the same port, when requested
+        // and authorized. Bound after the TCP listener; a bind
+        // failure fails the whole registration (the listener drops
+        // with this error) instead of silently serving TCP-only
+        // while the client believes UDP is live.
+        udp_sidecar: Option<UdpSidecar>,
     ) -> Result<Self> {
         let addr = format!("{bind_addr}:{remote_port}");
         let listener = TcpListener::bind(&addr).await?;
         tracing::info!(%addr, tunnel = %name, "tcp tunnel listening");
+
+        let udp_sidecar = match udp_sidecar {
+            Some(sidecar) => Some(
+                UdpTunnel::start(
+                    name.clone(),
+                    bind_addr.clone(),
+                    remote_port,
+                    Arc::clone(&control),
+                    limiter.clone(),
+                    sidecar.packet_size,
+                    sidecar.limits,
+                    Arc::clone(&access),
+                    true,
+                )
+                .await?,
+            ),
+            None => None,
+        };
 
         let closed = Arc::new(AtomicBool::new(false));
         let accept_failed = Arc::new(AtomicBool::new(false));
@@ -137,6 +176,7 @@ impl TcpTunnel {
         Ok(Self {
             name,
             remote_port,
+            udp_sidecar,
             closed,
             accept_failed,
             notify,
@@ -159,6 +199,9 @@ impl TcpTunnel {
 
     pub async fn close(&self) {
         tracing::info!(tunnel = %self.name, remote_port = self.remote_port, "tcp tunnel closing");
+        if let Some(sidecar) = &self.udp_sidecar {
+            sidecar.close().await;
+        }
         self.closed.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
         if let Some(h) = self.accept_task.lock().await.take() {
@@ -262,6 +305,7 @@ where
             source.port(),
             local.map(|a| a.ip().to_string()).unwrap_or_default(),
             local.map(|a| a.port()).unwrap_or(0),
+            false,
         )
         .await?;
 

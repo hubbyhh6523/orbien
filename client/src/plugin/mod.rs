@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use orbien_core::config::PluginConfig;
 use orbien_core::transport::DynStream;
 use std::net::IpAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -17,6 +18,13 @@ pub struct PluginContext {
     pub server_addrs: Vec<IpAddr>,
     /// Tunnel `maxConnections` (#17): the SOCKS5 session cap when > 0.
     pub max_connections: usize,
+    /// Whether the server advertised `socks5-udp-v1` (#72). Shared
+    /// with the tunnel manager, which sets it after login; plugins
+    /// are built before login (and rebuilt by `--watch`), so the flag
+    /// travels by reference instead of by value. Until it is set, the
+    /// SOCKS5 plugin refuses UDP ASSOCIATE: an old server has no UDP
+    /// listener on the tunnel port and datagrams would black-hole.
+    pub socks5_udp_supported: Arc<AtomicBool>,
 }
 
 #[allow(dead_code)]
@@ -32,6 +40,18 @@ pub struct ConnectionInfo {
 pub trait Plugin: Send + Sync {
     fn name(&self) -> &str;
     async fn handle(&self, conn: ConnectionInfo) -> Result<()>;
+
+    /// Serve the SOCKS5 UDP sidecar data connection (#72): the stream
+    /// carries `UdpPacket` frames, not visitor bytes. Only the SOCKS5
+    /// plugin implements it; anything else refuses, so a stray UDP
+    /// data connection can never reach a plugin that does not expect
+    /// framed datagrams.
+    async fn handle_udp(&self, _stream: DynStream) -> Result<()> {
+        bail!(
+            "plugin {} does not accept UDP data connections",
+            self.name()
+        )
+    }
 }
 
 pub fn create(ctx: PluginContext, cfg: &PluginConfig) -> Result<Arc<dyn Plugin>> {
