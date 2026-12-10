@@ -14,8 +14,12 @@ use tokio::time::{sleep, timeout};
 /// Socket options for an accepted control-port TCP stream (#64).
 /// Split out so the regression test can assert the option is set
 /// on a real accepted stream.
-fn prepare_control_stream(stream: &TcpStream) {
+fn prepare_control_stream(
+    stream: &TcpStream,
+    keepalive: Option<orbien_core::net::TcpKeepaliveSettings>,
+) {
     orbien_core::net::enable_nodelay(stream);
+    orbien_core::net::apply_tcp_keepalive(stream, keepalive);
 }
 
 impl Service {
@@ -55,7 +59,7 @@ impl Service {
             // site was the only one missing TCP_NODELAY, which put
             // a 40 ms floor under small-packet RTT and serial
             // connection setup.
-            prepare_control_stream(&stream);
+            prepare_control_stream(&stream, self.cfg.transport.tcp_keepalive());
             if self.denied_by_policy(peer).await {
                 drop(stream);
                 continue;
@@ -87,11 +91,16 @@ impl Service {
         // and sends nothing, or a byte at a time, is cut off here.
         let deadline = self.cfg.limits.pre_login_timeout();
         let physical = timeout(deadline, async {
-            let mut peek_buf = [0u8; 16];
+            // #68: sized for the longest valid wsPath
+            // (`GET ` + 128 + ` `); peek does not consume.
+            let mut peek_buf = [0u8; 160];
             let n = stream.peek(&mut peek_buf).await.unwrap_or(0);
-            let physical = if transport::is_websocket_http_request(&peek_buf[..n]) {
+            let physical = if transport::is_websocket_http_request(
+                &peek_buf[..n],
+                &self.cfg.transport.ws_path,
+            ) {
                 tracing::debug!(%peer, transport = "websocket", "upgrade");
-                transport::accept_websocket(stream).await?
+                transport::accept_websocket(stream, &self.cfg.transport.ws_path).await?
             } else {
                 tracing::debug!(%peer, transport = "tcp", "incoming connection");
                 boxed_stream(stream)
@@ -429,10 +438,18 @@ mod tests {
         let client = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
         let (stream, _peer) = listener.accept().await.unwrap();
         let _client = client.await.unwrap();
-        prepare_control_stream(&stream);
+        // #68: default transport config = keepalive 30/10 on.
+        prepare_control_stream(
+            &stream,
+            orbien_core::config::ServerTransportConfig::default().tcp_keepalive(),
+        );
         assert!(
             stream.nodelay().unwrap(),
             "control stream must set TCP_NODELAY"
+        );
+        assert!(
+            socket2::SockRef::from(&stream).keepalive().unwrap(),
+            "control stream must set SO_KEEPALIVE by default (#68)"
         );
     }
 }

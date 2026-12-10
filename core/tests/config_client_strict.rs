@@ -335,3 +335,72 @@ fn legacy_web_server_table_is_rejected() {
     let text = enabled_docker_dashboard().replace("[dashboard]", "[webServer]");
     rejects_unknown::<ServerConfig>(&text, "webServer");
 }
+
+#[test]
+fn tcp_keepalive_and_ws_path_defaults_and_spellings() {
+    // #68: absent fields keep the historical behavior defaults —
+    // keepalive 30/10 on, wsPath the obscure hard-coded path.
+    let cfg: ClientConfig = toml::from_str("").unwrap();
+    assert_eq!(cfg.transport.tcp_keepalive_idle, 30);
+    assert_eq!(cfg.transport.tcp_keepalive_interval, 10);
+    assert_eq!(cfg.transport.ws_path, "/~!orbien");
+    let ka = cfg.transport.tcp_keepalive().unwrap();
+    assert_eq!(ka.idle, std::time::Duration::from_secs(30));
+    assert_eq!(ka.interval, Some(std::time::Duration::from_secs(10)));
+
+    for text in [
+        "[transport]\ntcpKeepaliveIdle = 0\ntcpKeepaliveInterval = 0\nwsPath = '/cdn/tunnel'",
+        "[transport]\ntcp_keepalive_idle = 0\ntcp_keepalive_interval = 0\nws_path = '/cdn/tunnel'",
+    ] {
+        let mut cfg: ClientConfig = toml::from_str(text).unwrap();
+        cfg.complete();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.transport.ws_path, "/cdn/tunnel");
+        // idle = 0 disables keepalive entirely.
+        assert!(cfg.transport.tcp_keepalive().is_none());
+    }
+
+    // interval = 0 with idle > 0 keeps the OS default spacing.
+    let cfg: ClientConfig =
+        toml::from_str("[transport]\ntcpKeepaliveIdle = 45\ntcpKeepaliveInterval = 0").unwrap();
+    let ka = cfg.transport.tcp_keepalive().unwrap();
+    assert_eq!(ka.idle, std::time::Duration::from_secs(45));
+    assert_eq!(ka.interval, None);
+}
+
+#[test]
+fn tcp_keepalive_and_ws_path_validation_rejects_bad_values() {
+    for (text, needle) in [
+        ("[transport]\ntcpKeepaliveIdle = -1", "tcpKeepaliveIdle"),
+        ("[transport]\ntcpKeepaliveIdle = 86401", "tcpKeepaliveIdle"),
+        (
+            "[transport]\ntcpKeepaliveInterval = -5",
+            "tcpKeepaliveInterval",
+        ),
+        (
+            "[transport]\ntcpKeepaliveInterval = 3601",
+            "tcpKeepaliveInterval",
+        ),
+        ("[transport]\nwsPath = 'ws'", "wsPath"),
+        ("[transport]\nwsPath = '/'", "wsPath"),
+        ("[transport]\nwsPath = ''", "wsPath"),
+        ("[transport]\nwsPath = '/a b'", "wsPath"),
+        ("[transport]\nwsPath = '/a?x=1'", "wsPath"),
+        ("[transport]\nwsPath = '/a#frag'", "wsPath"),
+        ("[transport]\nwsPath = '/a%20b'", "wsPath"),
+    ] {
+        let mut cfg: ClientConfig = toml::from_str(text).unwrap();
+        cfg.complete();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains(needle), "{text}: {err}");
+    }
+    // Length bound: 128 ok, 129 rejected.
+    let ok = format!("[transport]\nwsPath = '/{}'", "a".repeat(127));
+    let mut cfg: ClientConfig = toml::from_str(&ok).unwrap();
+    cfg.complete();
+    cfg.validate().unwrap();
+    let bad = format!("[transport]\nwsPath = '/{}'", "a".repeat(128));
+    let mut cfg: ClientConfig = toml::from_str(&bad).unwrap();
+    cfg.complete();
+    assert!(cfg.validate().is_err());
+}

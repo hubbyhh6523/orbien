@@ -115,6 +115,7 @@ pub async fn build_connector(cfg: &ClientConfig) -> Result<Arc<dyn Connector>> {
             } else {
                 Ok(Arc::new(TcpConnector {
                     endpoint: cfg.server_endpoint(),
+                    keepalive: cfg.transport.tcp_keepalive(),
                     tls,
                 }))
             }
@@ -137,6 +138,8 @@ pub async fn build_connector(cfg: &ClientConfig) -> Result<Arc<dyn Connector>> {
             } else {
                 Ok(Arc::new(WebsocketConnector {
                     endpoint: cfg.server_endpoint(),
+                    ws_path: cfg.transport.ws_path.clone(),
+                    keepalive: cfg.transport.tcp_keepalive(),
                     tls,
                 }))
             }
@@ -194,11 +197,17 @@ pub async fn build_connector(cfg: &ClientConfig) -> Result<Arc<dyn Connector>> {
 async fn dial_tcp_tls(cfg: &ClientConfig, tls: &TlsDialOpts) -> Result<DynStream> {
     let stream = TcpStream::connect(cfg.server_endpoint()).await?;
     orbien_core::net::enable_nodelay(&stream);
+    orbien_core::net::apply_tcp_keepalive(&stream, cfg.transport.tcp_keepalive());
     tls.maybe_wrap(boxed_stream(stream)).await
 }
 
 async fn dial_ws_tls(cfg: &ClientConfig, tls: &TlsDialOpts) -> Result<DynStream> {
-    let stream = dial_websocket(&cfg.server_endpoint()).await?;
+    let stream = dial_websocket(
+        &cfg.server_endpoint(),
+        &cfg.transport.ws_path,
+        cfg.transport.tcp_keepalive(),
+    )
+    .await?;
     tls.maybe_wrap(stream).await
 }
 
@@ -289,6 +298,7 @@ impl Connector for YamuxConnector {
 
 struct TcpConnector {
     endpoint: String,
+    keepalive: Option<orbien_core::net::TcpKeepaliveSettings>,
     tls: TlsDialOpts,
 }
 
@@ -297,19 +307,22 @@ impl Connector for TcpConnector {
     async fn open(&self) -> Result<DynStream> {
         let stream = TcpStream::connect(&self.endpoint).await?;
         orbien_core::net::enable_nodelay(&stream);
+        orbien_core::net::apply_tcp_keepalive(&stream, self.keepalive);
         self.tls.maybe_wrap(boxed_stream(stream)).await
     }
 }
 
 struct WebsocketConnector {
     endpoint: String,
+    ws_path: String,
+    keepalive: Option<orbien_core::net::TcpKeepaliveSettings>,
     tls: TlsDialOpts,
 }
 
 #[async_trait]
 impl Connector for WebsocketConnector {
     async fn open(&self) -> Result<DynStream> {
-        let stream = dial_websocket(&self.endpoint).await?;
+        let stream = dial_websocket(&self.endpoint, &self.ws_path, self.keepalive).await?;
         self.tls.maybe_wrap(stream).await
     }
 }
