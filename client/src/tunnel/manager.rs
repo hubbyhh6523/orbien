@@ -10,6 +10,7 @@ use orbien_core::net::{
 };
 use orbien_core::transport::DynStream;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -56,6 +57,11 @@ pub struct TunnelManager {
     /// #17: the client's own server endpoint, resolved once; the SOCKS5
     /// plugin refuses targets matching these addresses.
     server_addrs: Vec<std::net::IpAddr>,
+    /// Server advertised `socks5-udp-v1` (#72); shared into every
+    /// plugin context so `--watch` rebuilds keep the negotiated
+    /// state. Set by the session after login, before tunnels
+    /// register.
+    socks5_udp_supported: Arc<AtomicBool>,
     udp_packet_size: usize,
     /// Max visitor sockets/tasks per UDP tunnel forwarder (#14).
     udp_max_sessions: usize,
@@ -64,16 +70,18 @@ pub struct TunnelManager {
 impl TunnelManager {
     pub fn from_config(cfg: &ClientConfig) -> Result<Self> {
         let server_addrs = resolve_server_addrs(&cfg.server);
+        let socks5_udp_supported = Arc::new(AtomicBool::new(false));
         let mut by_name = HashMap::new();
         for p in &cfg.tunnels {
             by_name.insert(
                 p.name.clone(),
-                Self::build_entry_with_addrs(p, &server_addrs)?,
+                Self::build_entry_with_addrs(p, &server_addrs, &socks5_udp_supported)?,
             );
         }
         Ok(Self {
             by_name: std::sync::Mutex::new(by_name),
             server_addrs,
+            socks5_udp_supported,
             udp_packet_size: cfg.udp_packet_size.max(512),
             udp_max_sessions: cfg.udp_max_sessions.max(1),
         })
@@ -83,7 +91,14 @@ impl TunnelManager {
     /// and modifies. Validates the tunnel (bandwidth, plugin, PROXY
     /// version) before the caller touches the running tunnel.
     pub fn build_entry(&self, p: &TunnelConfig) -> Result<TunnelEntry> {
-        Self::build_entry_with_addrs(p, &self.server_addrs)
+        Self::build_entry_with_addrs(p, &self.server_addrs, &self.socks5_udp_supported)
+    }
+
+    /// Record whether the server advertised `socks5-udp-v1` (#72).
+    /// Called once per session after login; live plugins see it
+    /// through the shared flag.
+    pub fn set_socks5_udp_supported(&self, supported: bool) {
+        self.socks5_udp_supported.store(supported, Ordering::SeqCst);
     }
 
     /// Build an entry for a server-pushed tunnel (#10). The caller
@@ -95,7 +110,8 @@ impl TunnelManager {
         p: &TunnelConfig,
         allow_list: Arc<Vec<AllowTarget>>,
     ) -> Result<TunnelEntry> {
-        let mut entry = Self::build_entry_with_addrs(p, &self.server_addrs)?;
+        let mut entry =
+            Self::build_entry_with_addrs(p, &self.server_addrs, &self.socks5_udp_supported)?;
         entry.origin = TunnelOrigin::Pushed;
         entry.allow_list = Some(allow_list);
         Ok(entry)
@@ -117,6 +133,7 @@ impl TunnelManager {
     fn build_entry_with_addrs(
         p: &TunnelConfig,
         server_addrs: &[std::net::IpAddr],
+        socks5_udp_supported: &Arc<AtomicBool>,
     ) -> Result<TunnelEntry> {
         let limiter = limit::limiter_if_side(
             p.transport.bandwidth,
@@ -151,6 +168,7 @@ impl TunnelManager {
                     cert_common_name: cn,
                     server_addrs: server_addrs.to_vec(),
                     max_connections: p.max_connections,
+                    socks5_udp_supported: Arc::clone(socks5_udp_supported),
                 };
                 Some(plugin::create(ctx, pc)?)
             }
@@ -266,6 +284,21 @@ impl TunnelManager {
         let entry = self
             .get(&start.tunnel_name)
             .ok_or_else(|| anyhow!("unknown tunnel: {}", start.tunnel_name))?;
+
+        // #72: the SOCKS5 UDP sidecar data connection carries framed
+        // datagrams for the plugin, not a visitor byte stream. It is
+        // only valid on a plugin tunnel; anything else refuses
+        // instead of feeding frames to a raw backend.
+        if start.udp {
+            let data = maybe_limit(data, entry.limiter.clone());
+            return match &entry.plugin {
+                Some(plugin) => plugin.handle_udp(data).await,
+                None => Err(anyhow!(
+                    "UDP data connection for tunnel {} without a plugin",
+                    entry.cfg.name
+                )),
+            };
+        }
 
         match entry.cfg.protocol.as_str() {
             "udp" => self.handle_udp(&entry, data).await,

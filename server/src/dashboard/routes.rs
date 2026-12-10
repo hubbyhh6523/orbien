@@ -742,6 +742,8 @@ impl PushTunnelReq {
             max_connections: self.max_connections,
             health_check: self.health_check,
             request_id: String::new(),
+            // #72: a pushed tunnel has no plugin, so never a UDP sidecar.
+            socks5_udp: false,
         }
     }
 }

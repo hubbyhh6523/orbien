@@ -238,6 +238,7 @@ mod tests {
             max_connections: 100,
             health_check: None,
             request_id: String::new(),
+            socks5_udp: true,
         }))
         .await;
     }
@@ -267,6 +268,8 @@ mod tests {
         let old = r#"{"tunnel_name":"web","protocol":"tcp","remote_port":18080}"#;
         let nt: NewTunnel = serde_json::from_str(old).unwrap();
         assert!(nt.request_id.is_empty());
+        // #72: same compat for socks5Udp (absent = no sidecar).
+        assert!(!nt.socks5_udp);
         let json = serde_json::to_string(&NewTunnel {
             tunnel_name: "web".into(),
             protocol: "tcp".into(),
@@ -274,6 +277,7 @@ mod tests {
         })
         .unwrap();
         assert!(!json.contains("request_id"), "empty request_id leaked: {json}");
+        assert!(!json.contains("socks5Udp"), "false socks5Udp leaked: {json}");
         let resp: NewTunnelResp =
             serde_json::from_str(r#"{"tunnel_name":"web","remote_addr":":18080"}"#).unwrap();
         assert!(resp.request_id.is_empty());

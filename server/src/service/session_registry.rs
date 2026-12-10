@@ -164,6 +164,12 @@ impl Service {
                     // client that does not see this keeps the old
                     // silent-drop behavior (claim TTL backstop).
                     orbien_core::msg::CAPABILITY_DATA_CONN_REJECT_V1.to_string(),
+                    // #72: this server binds a UDP sidecar on a TCP
+                    // tunnel's port when the registration asks
+                    // (`socks5Udp`) and the client advertised the
+                    // same capability. A client that does not see
+                    // this refuses UDP ASSOCIATE outright.
+                    orbien_core::msg::CAPABILITY_SOCKS5_UDP_V1.to_string(),
                 ],
             }),
         )
