@@ -65,6 +65,18 @@ tcpMux = true
 muxKeepaliveSecs = 30
 maxConnPool = 10
 heartbeatTimeout = 90
+# TCP keepalive for accepted client connections (#68): probe
+# after 30s idle, then every 10s. tcpKeepaliveIdle = 0 disables
+# keepalive; tcpKeepaliveInterval = 0 keeps the OS default
+# probe spacing. Changing these (or wsPath) needs a restart —
+# config reload reports them under requiresRestart.
+tcpKeepaliveIdle = 30
+tcpKeepaliveInterval = 10
+# WebSocket upgrade path on the control port (#68). Must match
+# each client's transport.wsPath exactly. The default obscure
+# path only cuts scanner noise; it is not a security boundary
+# (the token + TLS are).
+#wsPath = "/~!orbien"
 
 [transport.quic]
 keepalivePeriod = 10

@@ -1,4 +1,7 @@
-use super::server::{parse_host_port, QuicOptions};
+use super::server::{
+    default_tcp_keepalive_idle, default_tcp_keepalive_interval, default_ws_path, parse_host_port,
+    tcp_keepalive_settings, validate_tcp_keepalive_ws_path, QuicOptions,
+};
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -310,6 +313,36 @@ pub struct TransportConfig {
         alias = "heartbeat_timeout"
     )]
     pub heartbeat_timeout: i64,
+
+    /// #68: TCP keepalive idle time (seconds) for the physical
+    /// connection to the server. Default 30; 0 disables
+    /// keepalive. Changing it needs a restart/reconnect
+    /// (`--watch` only hot-reloads `[[tunnels]]`).
+    #[serde(
+        default = "default_tcp_keepalive_idle",
+        rename = "tcpKeepaliveIdle",
+        alias = "tcp_keepalive_idle"
+    )]
+    pub tcp_keepalive_idle: i64,
+
+    /// #68: TCP keepalive probe interval (seconds). Default 10;
+    /// 0 keeps the OS default spacing. Ignored when
+    /// `tcpKeepaliveIdle` is 0.
+    #[serde(
+        default = "default_tcp_keepalive_interval",
+        rename = "tcpKeepaliveInterval",
+        alias = "tcp_keepalive_interval"
+    )]
+    pub tcp_keepalive_interval: i64,
+
+    /// #68: WebSocket upgrade path when `protocol = "websocket"`.
+    /// Default `/~!orbien` (the historical hard-coded value);
+    /// must match the server's `transport.wsPath` exactly. An
+    /// obscure path only cuts scanner noise — it is not a
+    /// security boundary.
+    #[serde(default = "default_ws_path", rename = "wsPath", alias = "ws_path")]
+    pub ws_path: String,
+
     #[serde(default)]
     pub quic: QuicOptions,
 
@@ -337,10 +370,21 @@ impl Default for TransportConfig {
             mux_keepalive_secs: default_mux_keepalive_secs(),
             heartbeat_interval: default_heartbeat_interval(),
             heartbeat_timeout: default_heartbeat_timeout(),
+            tcp_keepalive_idle: default_tcp_keepalive_idle(),
+            tcp_keepalive_interval: default_tcp_keepalive_interval(),
+            ws_path: default_ws_path(),
             quic: QuicOptions::default(),
             tls: ClientTlsConfig::default(),
             max_yamux_streams: None,
         }
+    }
+}
+
+impl TransportConfig {
+    /// #68: resolved keepalive for the physical connection to
+    /// the server (`None` = disabled).
+    pub fn tcp_keepalive(&self) -> Option<crate::net::TcpKeepaliveSettings> {
+        tcp_keepalive_settings(self.tcp_keepalive_idle, self.tcp_keepalive_interval)
     }
 }
 
@@ -1077,6 +1121,11 @@ impl ClientConfig {
                 self.transport.pool_count
             ));
         }
+        validate_tcp_keepalive_ws_path(
+            self.transport.tcp_keepalive_idle,
+            self.transport.tcp_keepalive_interval,
+            &self.transport.ws_path,
+        )?;
         if self.udp_packet_size == 0 || self.udp_packet_size > 65535 {
             return Err(anyhow!(
                 "udpPacketSize out of range: {}",

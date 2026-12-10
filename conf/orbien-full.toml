@@ -27,6 +27,17 @@ tcpMux = true
 muxKeepaliveSecs = 30
 heartbeatInterval = 30
 heartbeatTimeout = 90
+# TCP keepalive for the physical connection to the server (#68):
+# probe after 30s idle, then every 10s. tcpKeepaliveIdle = 0
+# disables keepalive; tcpKeepaliveInterval = 0 keeps the OS
+# default probe spacing. Restart/reconnect to change.
+tcpKeepaliveIdle = 30
+tcpKeepaliveInterval = 10
+# WebSocket upgrade path when protocol = "websocket" (#68).
+# Must match the server's transport.wsPath exactly. The default
+# obscure path only cuts scanner noise; it is not a security
+# boundary (the token + TLS are).
+#wsPath = "/~!orbien"
 
 [transport.quic]
 keepalivePeriod = 10
