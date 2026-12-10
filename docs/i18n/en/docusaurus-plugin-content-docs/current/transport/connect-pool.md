@@ -39,3 +39,5 @@ The effective count is `min(poolCount, maxConnPool)`.
 | Parameter                  | Required | Default | Description                                                      |
 |----------------------------|----------|---------|------------------------------------------------------------------|
 | `transport.maxConnPool`   | No       | `5`     | Cap on client `poolCount`; a configured `0` is automatically treated as `5` |
+
+`poolCount` is only the number of pre-created idle connections, not a concurrency limit: concurrent visitors are bounded by the yamux stream cap (256 by default) and a per-session total of 1024 data connections. At most `poolCount + 8` data connections establish simultaneously; excess requests are explicitly refused by the client and retried by the server, so the pool cannot wedge.

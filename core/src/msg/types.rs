@@ -8,6 +8,13 @@ pub const TYPE_NEW_TUNNEL_RESP: u8 = b't';
 pub const TYPE_CLOSE_TUNNEL: u8 = b'X';
 pub const TYPE_NEW_DATA_CONN: u8 = b'W';
 pub const TYPE_REQ_DATA_CONN: u8 = b'Q';
+/// Client → Server: explicit refusal of one `ReqDataConn` (#64).
+/// Sent only when the server advertised `data-conn-reject-v1` in
+/// `LoginResp`, so a new client never sends an unknown type byte
+/// to an old server (whose codec would fail the read and drop the
+/// control stream). Without it the client silently dropped the
+/// request and the server's outstanding claim leaked forever.
+pub const TYPE_REQ_DATA_CONN_REJECT: u8 = b'q';
 pub const TYPE_START_DATA_CONN: u8 = b'S';
 pub const TYPE_PING: u8 = b'G';
 pub const TYPE_PONG: u8 = b'g';
@@ -74,6 +81,15 @@ pub const CAPABILITY_P2P_V2: &str = "p2p-v2";
 /// `LoginResp` (it accepts them). Each side gates on the other's
 /// advertisement, exactly like `health-report-v1`.
 pub const CAPABILITY_P2P_STATUS_V1: &str = "p2p-status-v1";
+
+/// Capability for explicit `ReqDataConn` refusal (#64): the client
+/// advertises it in `Login` (it can send [`ReqDataConnReject`])
+/// and the server advertises it in `LoginResp` (it accepts them
+/// and releases the outstanding claim at once). Each side gates
+/// on the other's advertisement, exactly like `health-report-v1`.
+/// An old client never sends one — the server's claim timeout is
+/// the backstop that keeps its silent drops from wedging the pool.
+pub const CAPABILITY_DATA_CONN_REJECT_V1: &str = "data-conn-reject-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Login {
@@ -288,6 +304,18 @@ pub struct CloseTunnel {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ReqDataConn {}
+
+/// Client → Server: one `ReqDataConn` will not be answered (#64) —
+/// the client is at its data-connection establishment cap or its
+/// total data-connection cap. The server releases one outstanding
+/// claim immediately instead of waiting for the claim timeout.
+/// `reason` is a short machine-readable tag for logs, never
+/// user data.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReqDataConnReject {
+    #[serde(default)]
+    pub reason: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewDataConn {
@@ -591,6 +619,7 @@ pub enum Message {
     NewTunnelResp(NewTunnelResp),
     CloseTunnel(CloseTunnel),
     ReqDataConn(ReqDataConn),
+    ReqDataConnReject(ReqDataConnReject),
     NewDataConn(NewDataConn),
     StartDataConn(StartDataConn),
     Ping(Ping),
@@ -618,6 +647,7 @@ impl Message {
             Self::NewTunnelResp(_) => TYPE_NEW_TUNNEL_RESP,
             Self::CloseTunnel(_) => TYPE_CLOSE_TUNNEL,
             Self::ReqDataConn(_) => TYPE_REQ_DATA_CONN,
+            Self::ReqDataConnReject(_) => TYPE_REQ_DATA_CONN_REJECT,
             Self::NewDataConn(_) => TYPE_NEW_DATA_CONN,
             Self::StartDataConn(_) => TYPE_START_DATA_CONN,
             Self::Ping(_) => TYPE_PING,

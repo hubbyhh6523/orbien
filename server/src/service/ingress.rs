@@ -11,6 +11,13 @@ use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
 
+/// Socket options for an accepted control-port TCP stream (#64).
+/// Split out so the regression test can assert the option is set
+/// on a real accepted stream.
+fn prepare_control_stream(stream: &TcpStream) {
+    orbien_core::net::enable_nodelay(stream);
+}
+
 impl Service {
     /// #15: deny-list check for control listeners. A denied peer is
     /// closed at once and must not consume a pre-login slot, so call
@@ -42,6 +49,13 @@ impl Service {
                     continue;
                 }
             };
+            // #64: small control writes (Challenge, StartDataConn,
+            // Pong) and yamux frames carrying interactive traffic
+            // must not wait on Nagle + delayed ACK — this accept
+            // site was the only one missing TCP_NODELAY, which put
+            // a 40 ms floor under small-packet RTT and serial
+            // connection setup.
+            prepare_control_stream(&stream);
             if self.denied_by_policy(peer).await {
                 drop(stream);
                 continue;
@@ -402,5 +416,23 @@ mod tests {
         assert!(!svc
             .denied_by_policy("127.0.0.2:12345".parse().unwrap())
             .await);
+    }
+
+    /// #64: accepted control streams get TCP_NODELAY. Without it
+    /// Nagle + delayed ACK put a 40 ms floor under small-packet
+    /// RTT (loopback echo measured 41 ms) and serial data-conn
+    /// setup (~23/s).
+    #[tokio::test]
+    async fn accepted_control_stream_has_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (stream, _peer) = listener.accept().await.unwrap();
+        let _client = client.await.unwrap();
+        prepare_control_stream(&stream);
+        assert!(
+            stream.nodelay().unwrap(),
+            "control stream must set TCP_NODELAY"
+        );
     }
 }

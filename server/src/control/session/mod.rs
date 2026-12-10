@@ -15,14 +15,14 @@ use anyhow::{anyhow, Result};
 use orbien_core::config::ServerConfig;
 use orbien_core::msg::{
     self, CloseTunnel, HealthReport, HealthState, KickOut, Message, NewTunnel, NewTunnelResp,
-    P2pStatusReport, Ping, Pong, PushAction, PushTunnel, CAPABILITY_P2P_STATUS_V1,
-    CAPABILITY_PUSH_TUNNEL_V1,
+    P2pStatusReport, Ping, Pong, PushAction, PushTunnel,
+    CAPABILITY_DATA_CONN_REJECT_V1, CAPABILITY_P2P_STATUS_V1, CAPABILITY_PUSH_TUNNEL_V1,
 };
 use orbien_core::transport::DynStream;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
@@ -157,13 +157,32 @@ pub struct Control {
     writer: Mutex<Option<CtrlWrite>>,
     data_tx: mpsc::Sender<(DynStream, Instant)>,
     data_rx: Mutex<mpsc::Receiver<(DynStream, Instant)>>,
-    data_notify: Notify,
     /// Visitors waiting for a data connection, per tunnel name (#13).
     /// std Mutex: the ops are two-line counter bumps, no await inside.
     waiting_visitors: std::sync::Mutex<HashMap<String, usize>>,
-    /// `ReqDataConn` sent but not yet answered by a data connection
-    /// (#13). Capped at `pool_count + burst`; released in push_data_conn.
-    outstanding_data_conns: AtomicUsize,
+    /// `ReqDataConn` sent but not yet answered, as claim
+    /// timestamps, oldest first (#13, #64). Capped at
+    /// `pool_count + burst`; a claim is released when its data
+    /// connection arrives (`push_data_conn`), when the client
+    /// explicitly refuses (`ReqDataConnReject`), or when it
+    /// outlives the claim TTL — before #64 a silently dropped
+    /// request leaked its claim forever and wedged the pool.
+    /// std Mutex: two-line queue ops, no await inside.
+    data_conn_claims: std::sync::Mutex<VecDeque<Instant>>,
+    /// Visitors waiting for a data connection, FIFO (#64). An
+    /// arriving stream is handed straight to the oldest waiter
+    /// instead of queueing in the pool channel (capacity
+    /// `pool_count`), where a burst of arrivals past the pool
+    /// size was closed even though visitors were waiting.
+    data_waiters: std::sync::Mutex<VecDeque<(u64, oneshot::Sender<DynStream>)>>,
+    next_waiter_id: AtomicU64,
+    /// How long an unanswered `ReqDataConn` claim lives before it
+    /// is released as dropped (#64). Establishment is a dial +
+    /// TLS + challenge round trip, so the floor is generous;
+    /// the point is that a dropped request can never wedge the
+    /// pool for longer than this. Milliseconds so tests can
+    /// shorten it.
+    data_conn_claim_ttl_ms: AtomicU64,
     /// Unknown control messages seen on this session (#13): more than
     /// 10 disconnects it. Logs for them go through `log_throttle`.
     unexpected_messages: AtomicUsize,
@@ -272,6 +291,10 @@ impl Control {
         // #11: the data-conn pool holds at most what the server asked the
         // client for (pool_count), not a hardcoded 64.
         let (data_tx, data_rx) = mpsc::channel(pool_count.max(1));
+        let claim_ttl_ms = cfg
+            .work_conn_timeout()
+            .max(Duration::from_secs(10))
+            .as_millis() as u64;
 
         Self {
             session_id,
@@ -287,9 +310,11 @@ impl Control {
             writer: Mutex::new(Some(writer)),
             data_tx,
             data_rx: Mutex::new(data_rx),
-            data_notify: Notify::new(),
             waiting_visitors: std::sync::Mutex::new(HashMap::new()),
-            outstanding_data_conns: AtomicUsize::new(0),
+            data_conn_claims: std::sync::Mutex::new(VecDeque::new()),
+            data_waiters: std::sync::Mutex::new(VecDeque::new()),
+            next_waiter_id: AtomicU64::new(0),
+            data_conn_claim_ttl_ms: AtomicU64::new(claim_ttl_ms),
             unexpected_messages: AtomicUsize::new(0),
             log_throttle: LogThrottle::new(Duration::from_secs(10)),
             shutdown_notify: Notify::new(),
@@ -605,6 +630,15 @@ impl Control {
 
     /// #7 slice 4: whether this client negotiated visitor
     /// status reporting.
+    /// #64: whether this client negotiated explicit `ReqDataConn`
+    /// refusal. A reject from a session that never advertised it
+    /// is a protocol violation, not a claim release.
+    pub fn supports_data_conn_reject(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_DATA_CONN_REJECT_V1)
+    }
+
     pub fn supports_p2p_status(&self) -> bool {
         self.capabilities
             .iter()
@@ -937,6 +971,15 @@ impl Control {
                     .await
                     .map_err(|_| anyhow!("tunnel operation queue closed"))?,
 
+                // #64: the client explicitly refused one
+                // ReqDataConn — release its claim at once instead
+                // of waiting for the claim TTL. Handled inline
+                // (queue pop); a session that never negotiated
+                // the capability gets the unexpected-message path.
+                Message::ReqDataConnReject(r) if self.supports_data_conn_reject() => {
+                    self.handle_req_data_conn_reject(&r);
+                }
+
                 // #7 slice 4: visitor status is a state update,
                 // not an error; handled inline (map insert).
                 Message::P2pStatusReport(r) => self.handle_p2p_status_report(r),
@@ -987,7 +1030,6 @@ impl Control {
         // #10: no push result will arrive on a closing session.
         self.fail_all_pending();
         self.shutdown_notify.notify_waiters();
-        self.data_notify.notify_waiters();
         {
             let mut tm = self.tunnels.lock().await;
             // #4, slice 2: stash the tunnel list before the drain (see
