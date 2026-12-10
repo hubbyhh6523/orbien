@@ -241,3 +241,34 @@ fn quic_old_values_still_overridable() {
     assert_eq!(q.conn_recv_window, 67_108_864);
     assert_eq!(q.send_window, 67_108_864);
 }
+
+#[test]
+fn dashboard_tls_rejects_unknown_fields() {
+    rejects_unknown::<ServerConfig>(
+        "[dashboard.tls]\ncertfile = 'c.pem'",
+        "certfile",
+    );
+}
+
+#[test]
+fn dashboard_tls_half_configured_is_rejected() {
+    // #66: exactly one of certFile/keyFile must fail validation, even
+    // with the dashboard disabled.
+    for text in [
+        "[dashboard.tls]\ncertFile = 'c.pem'",
+        "[dashboard.tls]\nkeyFile = 'k.pem'",
+        "[dashboard]\nport = 8020\nuser = 'a'\npassword = 'secret'\n[dashboard.tls]\ncertFile = 'c.pem'",
+    ] {
+        let cfg: ServerConfig = toml::from_str(text).unwrap();
+        let err = cfg.dashboard.validate().unwrap_err();
+        assert!(err.to_string().contains("dashboard.tls"), "{err}");
+    }
+    // Both set (or neither) validates; file existence is a startup
+    // concern of the dashboard task, not config validation.
+    let cfg: ServerConfig = toml::from_str(
+        "[dashboard]\nport = 8020\nuser = 'a'\npassword = 'secret'\n[dashboard.tls]\ncertFile = 'c.pem'\nkeyFile = 'k.pem'",
+    )
+    .unwrap();
+    cfg.dashboard.validate().unwrap();
+    assert!(cfg.dashboard.tls.enabled());
+}

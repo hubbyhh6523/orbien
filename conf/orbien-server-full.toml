@@ -148,6 +148,14 @@ staticDir = ""
 # flag and the WebAuthn origin (when webauthnOrigin is unset). Empty = use
 # webauthnOrigin.
 #externalUrl = "https://orbien.example.com"
+# Optional (#66): serve the dashboard itself over HTTPS. Set both files
+# (PEM chain + private key, key should be 0600) or neither; exactly one
+# refuses startup, as does a missing/mismatched pair — there is no
+# plain-HTTP fallback on the dashboard port. Session cookies get the
+# Secure flag automatically. Certificate rotation needs a restart.
+#[dashboard.tls]
+#certFile = "./certs/dashboard.crt"
+#keyFile = "./certs/dashboard.key"
 # Optional (#8): enabled login methods. Unset = ["password", "webauthn"]
 # (historical behavior). Removing "password" disables password login and
 # Basic Auth; set ORBIEN_BREAK_GLASS=1 in the server environment to

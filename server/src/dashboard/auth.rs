@@ -813,7 +813,8 @@ pub fn extract_cookie(headers: &axum::http::HeaderMap, name: &str) -> Option<Str
     None
 }
 
-/// #3: the `Secure` cookie flag. `X-Forwarded-Proto` is read only when a
+/// #3: the `Secure` cookie flag. Dashboard TLS (#66) forces it on.
+/// `X-Forwarded-Proto` is read only when a
 /// trusted proxy is configured (a non-empty trusted list); in direct mode
 /// the header is attacker-controlled and ignored, and the configured
 /// origin decides.
@@ -821,7 +822,13 @@ pub fn cookie_secure(
     headers: &axum::http::HeaderMap,
     origin: &str,
     trusted_proxies: &[Cidr],
+    tls_enabled: bool,
 ) -> bool {
+    // #66: the dashboard itself terminates TLS, so the browser-facing
+    // scheme is https regardless of externalUrl / forwarded headers.
+    if tls_enabled {
+        return true;
+    }
     if !trusted_proxies.is_empty() {
         if let Some(proto) = headers
             .get("x-forwarded-proto")
@@ -1078,13 +1085,24 @@ mod tests {
     #[test]
     fn cookie_secure_no_header_http() {
         let h = HeaderMap::new();
-        assert!(!cookie_secure(&h, "http://example.com", &[]));
+        assert!(!cookie_secure(&h, "http://example.com", &[], false));
+    }
+
+    // #66: dashboard TLS forces Secure even with an http:// origin and
+    // a trusted proxy reporting http.
+    #[test]
+    fn cookie_secure_dashboard_tls_forces_secure() {
+        let trusted = vec![Cidr::parse("10.0.0.5").unwrap()];
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-proto", "http".parse().unwrap());
+        assert!(cookie_secure(&h, "http://example.com", &trusted, true));
+        assert!(cookie_secure(&h, "", &[], true));
     }
 
     #[test]
     fn cookie_secure_no_header_https() {
         let h = HeaderMap::new();
-        assert!(cookie_secure(&h, "https://example.com", &[]));
+        assert!(cookie_secure(&h, "https://example.com", &[], false));
     }
 
     // 直连模式：伪造/合法的 x-forwarded-proto 都不影响 Secure 判定
@@ -1092,14 +1110,14 @@ mod tests {
     fn cookie_secure_direct_mode_ignores_forwarded_proto() {
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-proto", "http, https".parse().unwrap());
-        assert!(!cookie_secure(&h, "http://example.com", &[]));
+        assert!(!cookie_secure(&h, "http://example.com", &[], false));
     }
 
     #[test]
     fn cookie_secure_direct_mode_attacker_cannot_upgrade() {
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-proto", "https".parse().unwrap());
-        assert!(!cookie_secure(&h, "http://example.com", &[]));
+        assert!(!cookie_secure(&h, "http://example.com", &[], false));
     }
 
     // #3: 配置了可信代理时 X-Forwarded-Proto 决定 Secure 标记
@@ -1108,9 +1126,9 @@ mod tests {
         let trusted = vec![Cidr::parse("10.0.0.5").unwrap()];
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-proto", "https".parse().unwrap());
-        assert!(cookie_secure(&h, "http://example.com", &trusted));
+        assert!(cookie_secure(&h, "http://example.com", &trusted, false));
         h.insert("x-forwarded-proto", "http".parse().unwrap());
-        assert!(!cookie_secure(&h, "https://example.com", &trusted));
+        assert!(!cookie_secure(&h, "https://example.com", &trusted, false));
     }
 
     // #3: 待处理 WebAuthn 态 120 秒后过期

@@ -757,6 +757,48 @@ pub struct DashboardAuthConfig {
     pub oidc: OidcConfig,
 }
 
+/// Dashboard TLS settings (#66): `[dashboard.tls]` in TOML. Borrowed
+/// from the upstream orbien-org/orbien admin-panel HTTPS feature,
+/// adapted to this fork's fail-closed conventions: both files set =
+/// HTTPS only on the dashboard port (no plain-HTTP fallback), both
+/// empty = plain HTTP (historical behavior), exactly one set is a
+/// startup error. Certificate rotation needs a restart (the whole
+/// `dashboard` bucket is already requiresRestart on reload).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardTlsConfig {
+    /// PEM certificate chain file (leaf first).
+    #[serde(default, rename = "certFile", alias = "cert_file")]
+    pub cert_file: String,
+    /// PEM private key file. Keep it owner-only (0600); startup warns
+    /// when group/others can read it.
+    #[serde(default, rename = "keyFile", alias = "key_file")]
+    pub key_file: String,
+}
+
+impl DashboardTlsConfig {
+    pub fn enabled(&self) -> bool {
+        !self.cert_file.trim().is_empty() && !self.key_file.trim().is_empty()
+    }
+
+    /// Exactly one of certFile/keyFile set is a typo that must fail
+    /// fast, never silently serve plain HTTP (or vice versa).
+    pub fn validate(&self) -> anyhow::Result<()> {
+        match (
+            self.cert_file.trim().is_empty(),
+            self.key_file.trim().is_empty(),
+        ) {
+            (true, true) | (false, false) => Ok(()),
+            (false, true) => anyhow::bail!(
+                "dashboard.tls.certFile is set but dashboard.tls.keyFile is empty; set both or neither"
+            ),
+            (true, false) => anyhow::bail!(
+                "dashboard.tls.keyFile is set but dashboard.tls.certFile is empty; set both or neither"
+            ),
+        }
+    }
+}
+
 /// Dashboard web server configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -820,6 +862,10 @@ pub struct DashboardConfig {
     /// `webauthnOrigin` (historical behavior).
     #[serde(default, rename = "externalUrl", alias = "external_url")]
     pub external_url: String,
+    /// Optional HTTPS for the dashboard itself (#66): `[dashboard.tls]`.
+    /// Empty (default) = plain HTTP, the historical behavior.
+    #[serde(default)]
+    pub tls: DashboardTlsConfig,
 }
 
 impl DashboardConfig {
@@ -890,6 +936,9 @@ impl DashboardConfig {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        // #66: a half-configured [dashboard.tls] is a typo; refuse even
+        // when the dashboard is disabled, like prepared OIDC settings.
+        self.tls.validate()?;
         if !self.enabled() {
             return Ok(());
         }
@@ -1577,6 +1626,9 @@ impl ServerConfig {
             self.dashboard.static_dir =
                 super::resolve_maybe_relative(base, &self.dashboard.static_dir);
         }
+        let dash_tls = &mut self.dashboard.tls;
+        dash_tls.cert_file = super::resolve_maybe_relative(base, &dash_tls.cert_file);
+        dash_tls.key_file = super::resolve_maybe_relative(base, &dash_tls.key_file);
     }
 
     pub fn from_defaults() -> Self {
