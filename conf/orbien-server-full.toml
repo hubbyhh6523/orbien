@@ -197,3 +197,19 @@ staticDir = ""
 #name = "monitoring"
 #key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 #scope = "read"
+
+# Optional (#70): log file sink with size-based rotation. Absent or
+# an empty file = stdout only (the historical behavior). When set,
+# stdout keeps its copy (journald / docker logs unchanged) and the
+# file gets a second, plain-text copy. Rotation: file -> file.1 ->
+# file.2 ...; maxFiles counts the active file too, so the defaults
+# keep at most about 10 MiB x 5. The file is created owner-only
+# (0600), a new parent directory 0700; a relative path resolves
+# against this config file's directory. Level is still RUST_LOG
+# for both sinks. Startup refuses to run if the file cannot be
+# opened; write failures later (disk full) drop file lines only.
+# Changes need a restart. --check-config never creates the file.
+#[log]
+#file = "/var/log/orbien/orbien-server.log"
+#maxSizeMb = 10  # 1..=1024
+#maxFiles = 5    # 1..=100, including the active file

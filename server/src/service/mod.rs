@@ -432,6 +432,12 @@ impl Service {
             changed.push("limits".into());
             requires_restart.push("limits".into());
         }
+        // #70: the log file sink is installed once at startup from
+        // the frozen config; a reload cannot move or resize it.
+        if old.log != new_cfg.log {
+            changed.push("log".into());
+            requires_restart.push("log".into());
+        }
         if old.proxy_addr != new_cfg.proxy_addr {
             changed.push("proxyAddr".into());
             requires_restart.push("proxyAddr".into());

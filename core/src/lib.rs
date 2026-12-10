@@ -2,6 +2,7 @@ pub mod auth;
 pub mod config;
 pub mod io;
 pub mod limit;
+pub mod log_file;
 pub mod msg;
 pub mod net;
 pub mod p2p;

@@ -1,0 +1,4 @@
+# expect-error: unknown field `level`
+[log]
+file = "orbien.log"
+level = "debug"
