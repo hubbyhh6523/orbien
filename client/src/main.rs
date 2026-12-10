@@ -1,7 +1,6 @@
 use anyhow::Result;
 use clap::Parser;
 use orbien_client::ClientHandle;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -28,15 +27,17 @@ struct Args {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
-        .init();
-
     let args = Args::parse();
     let config_path = orbien_client::resolve_client_config_path(args.config.as_deref())?;
-    tracing::info!(config = %config_path.display(), "loading config");
 
+    // #70: the [log] file sink comes from the config, and a tracing
+    // subscriber can only be installed once, so logging starts after
+    // the config loads. Errors up to here return from main and are
+    // printed to stderr by the runtime — still visible.
+    // --check-config never creates the log file.
     let cfg = orbien_client::ClientConfig::load(&config_path)?;
+    orbien_core::log_file::init_tracing(&cfg.log, !args.check_config)?;
+    tracing::info!(config = %config_path.display(), "loading config");
     // #2: the file holds the login token — warn at startup when it is
     // readable by anyone but its owner (expected mode 0600).
     if let Some(w) = orbien_core::config::config_file_permission_warning(&config_path) {

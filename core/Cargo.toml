@@ -14,6 +14,10 @@ toml = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
+# Shared client/server log init (#70): already a workspace dependency
+# of both binaries and the desktop; core hosts it so the stdout +
+# rotating-file layering cannot drift between the two mains.
+tracing-subscriber = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }

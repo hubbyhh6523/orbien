@@ -111,6 +111,14 @@ pub struct ServerConfig {
     /// Read at startup; a config reload does not re-apply it.
     #[serde(default = "default_allow_p2p", rename = "allowP2p", alias = "allow_p2p")]
     pub allow_p2p: bool,
+
+    /// Opt-in log file sink (#70): `[log]`. Absent (the default)
+    /// means stdout only, as before; when `log.file` is set the
+    /// file is a second sink next to stdout, rotated by size.
+    /// Read at startup; a config reload reports it under
+    /// requiresRestart.
+    #[serde(default, skip_serializing_if = "super::LogConfig::is_default")]
+    pub log: super::LogConfig,
 }
 
 fn default_allow_p2p() -> bool {
@@ -1732,6 +1740,7 @@ impl Default for ServerConfig {
             ctrl_heartbeat_timeout_secs: 0,
             limits: LimitsConfig::default(),
             allow_p2p: true,
+            log: super::LogConfig::default(),
         }
     }
 }
@@ -1762,6 +1771,7 @@ impl ServerConfig {
         let dash_tls = &mut self.dashboard.tls;
         dash_tls.cert_file = super::resolve_maybe_relative(base, &dash_tls.cert_file);
         dash_tls.key_file = super::resolve_maybe_relative(base, &dash_tls.key_file);
+        self.log.resolve_relative(base);
     }
 
     pub fn from_defaults() -> Self {
@@ -1890,6 +1900,7 @@ impl ServerConfig {
         }
 
         self.dashboard.validate()?;
+        self.log.validate()?;
 
         validate_tcp_keepalive_ws_path(
             self.transport.tcp_keepalive_idle,

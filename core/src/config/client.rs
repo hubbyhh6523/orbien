@@ -78,6 +78,15 @@ pub struct ClientConfig {
     /// marked tunnel.
     #[serde(default, skip_serializing_if = "P2pConfig::is_default")]
     pub p2p: P2pConfig,
+
+    /// Opt-in log file sink (#70): `[log]`. Absent (the default)
+    /// means stdout only, as before; when `log.file` is set the
+    /// file is a second sink next to stdout, rotated by size.
+    /// Changing it needs a restart — `--watch` only hot-reloads
+    /// `[[tunnels]]`. The desktop app ignores the section but
+    /// preserves it on save.
+    #[serde(default, skip_serializing_if = "super::LogConfig::is_default")]
+    pub log: super::LogConfig,
 }
 
 /// Default STUN servers for P2P public-address discovery (#7).
@@ -1048,6 +1057,7 @@ impl ClientConfig {
                 plugin.key_file = super::resolve_maybe_relative(base, &plugin.key_file);
             }
         }
+        self.log.resolve_relative(base);
     }
 
     pub fn complete(&mut self) {
@@ -1141,6 +1151,7 @@ impl ClientConfig {
                 .map_err(|e| anyhow!("invalid serverTunnelAllowList entry {entry:?}: {e}"))?;
         }
         self.validate_p2p()?;
+        self.log.validate()?;
         if self.transport.heartbeat_timeout > 0
             && self.transport.heartbeat_interval > 0
             && self.transport.heartbeat_timeout < self.transport.heartbeat_interval
@@ -1562,6 +1573,7 @@ mod tests {
             allow_server_tunnels: false,
             server_tunnel_allow_list: Vec::new(),
             p2p: Default::default(),
+            log: Default::default(),
         }
     }
 

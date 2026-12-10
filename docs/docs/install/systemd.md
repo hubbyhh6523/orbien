@@ -139,3 +139,24 @@ journalctl -u orbien-server --since today   # 当天日志
 改配置后：客户端 `--watch` 自动重载；服务端配置可通过 dashboard
 的 reload 接口热重载（`dashboard` 段含 `[dashboard.tls]` 的变更
 需要 `sudo systemctl restart orbien-server`）。
+
+### 可选：日志落盘（`[log]`）
+
+默认只打 stdout，journald 收走即可。裸机排障需要文件时，在服务端
+或客户端配置里加 `[log]` 段（`file` / `maxSizeMb` 默认 10 /
+`maxFiles` 默认 5，含当前文件）：stdout 照常输出，文件另存一份纯
+文本，按大小轮转（`file` → `file.1` → …，超限删最旧），总量上限
+约 `maxSizeMb × maxFiles`。文件以 0600 创建（已有宽权限文件会被
+收紧），新建的父目录 0700；相对路径按配置文件目录解析。级别仍由
+`RUST_LOG` 控制，两个 sink 同级。启动时打不开日志文件会拒绝启动；
+运行中写失败（磁盘满等）只丢文件里的行并限频往 stderr 提示，
+stdout 与数据面不受影响。改 `[log]` 需要重启（服务端 reload 报告
+归入 requiresRestart，客户端 `--watch` 只热更新 tunnels）；
+`--check-config` 只校验、不会创建日志文件。
+
+注意上面的 unit 有 `ProtectSystem=strict`：日志路径必须落在可写
+目录里。给 unit 加 `LogsDirectory=orbien` 后可用
+`file = "/var/log/orbien/orbien-server.log"`（目录由 systemd 以
+服务用户创建），或把 `file` 指到已有的 `StateDirectory`
+（`/var/lib/orbien/`）下；指到其他位置需另加 `ReadWritePaths=`，
+否则启动会因打不开日志文件而失败——这是有意的，不会静默不落盘。

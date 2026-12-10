@@ -10,7 +10,6 @@ mod tunnel;
 use anyhow::Result;
 use clap::Parser;
 use orbien_core::config::ServerConfig;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -28,17 +27,28 @@ struct Args {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
-        .init();
-
     let args = Args::parse();
     if args.check_config
         && args.config.as_deref().is_none_or(|path| path.trim().is_empty())
     {
         anyhow::bail!("--check-config requires a non-empty -c/--config path");
     }
+    // #70: the [log] file sink comes from the config, and a tracing
+    // subscriber can only be installed once, so logging starts after
+    // the config loads. Errors up to here return from main and are
+    // printed to stderr by the runtime — still visible.
+    // --check-config never creates the log file.
     let cfg = load_server_config(&args)?;
+    orbien_core::log_file::init_tracing(&cfg.log, !args.check_config)?;
+    match args
+        .config
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        Some(path) => tracing::info!(config = %path, "loading config"),
+        None => tracing::info!("using built-in defaults"),
+    }
     if args.check_config {
         service::Service::check_config(&cfg)?;
         orbien_core::config::print_config_warnings(&cfg.risk_warnings());
@@ -74,7 +84,6 @@ fn load_server_config(args: &Args) -> Result<ServerConfig> {
         .map(str::trim)
         .filter(|p| !p.is_empty())
     {
-        tracing::info!(config = %path, "loading config");
         let mut cfg = ServerConfig::load(path)?;
         // #2: the file holds secrets — warn at startup when it is
         // readable by anyone but its owner (expected mode 0600).
@@ -89,7 +98,6 @@ fn load_server_config(args: &Args) -> Result<ServerConfig> {
         return Ok(cfg);
     }
 
-    tracing::info!("using built-in defaults");
     let mut cfg = ServerConfig::default();
     cfg.complete();
     cfg.validate()?;

@@ -380,6 +380,9 @@ pub fn load_merge_server_fields(
             allow_server_tunnels: false,
             server_tunnel_allow_list: Vec::new(),
             p2p: Default::default(),
+            // #70: no [log] section in a brand-new desktop config;
+            // an existing file's section is preserved by load-merge.
+            log: Default::default(),
         }
     };
 
@@ -558,6 +561,8 @@ fn build_base(
         // #7: no P2P section in a brand-new desktop config; an
         // existing file's [p2p] is preserved by load-merge above.
         p2p: Default::default(),
+        // #70: same for [log]; the desktop ignores the section.
+        log: Default::default(),
     };
     cfg.auth.auth_type = "token".into();
     cfg.auth.token = token.to_string();

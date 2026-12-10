@@ -1,0 +1,4 @@
+# expect-error: log.maxFiles must be 1..=100
+[log]
+file = "orbien-server.log"
+maxFiles = 0

@@ -177,6 +177,20 @@ def run(bin_dir):
             invoke([binaries[name], "--check-config", "--not-a-real-option"], work, 2, "unexpected argument")
             cli(binaries[name], work / "does-not-exist.toml", work, 1, "not found" if name == "client" else "failed to read config file")
 
+        # #70: --check-config validates [log] but must not create the
+        # log file (or its parent directory) on either binary.
+        for name, field in [("server", "listen"), ("client", "server")]:
+            log_file = work / f"log-{name}" / "orbien.log"
+            config = work / f"log-{name}.toml"
+            config.write_text(
+                f'{field} = "127.0.0.1:9527"\n'
+                f'[log]\nfile = "{log_file.as_posix()}"\nmaxSizeMb = 1\nmaxFiles = 2\n',
+                encoding="utf-8",
+            )
+            cli(binaries[name], config, work)
+            if log_file.exists() or log_file.parent.exists():
+                raise AssertionError("--check-config created the log file")
+
         print(f"checked {len(samples)} unchanged sample configs and {len(bad_files)} known-bad configs")
         for sample in samples:
             print(f"  OK {sample}")
