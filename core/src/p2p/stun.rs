@@ -37,7 +37,11 @@ impl Default for StunQueryOptions {
 /// that you intend to use for hole-punching, use [`query_public_addr_with_socket`]
 /// instead so that the NAT mapping stays consistent.
 pub async fn query_public_addr(server: &str, options: StunQueryOptions) -> Result<SocketAddr> {
-    let server_addr = resolve_stun_server(server).await?;
+    // `options.timeout` bounds resolution + query together
+    // (#62: unbounded DNS behind a dead nameserver hung the
+    // caller far past its budget).
+    let deadline = Instant::now() + options.timeout;
+    let server_addr = resolve_stun_server(server, deadline).await?;
     let bind_addr = match server_addr {
         SocketAddr::V4(_) => "0.0.0.0:0",
         SocketAddr::V6(_) => "[::]:0",
@@ -47,6 +51,10 @@ pub async fn query_public_addr(server: &str, options: StunQueryOptions) -> Resul
         .await
         .with_context(|| format!("bind UDP socket for STUN server {server_addr}"))?;
 
+    let options = StunQueryOptions {
+        timeout: deadline.saturating_duration_since(Instant::now()),
+        ..options
+    };
     query_public_addr_with_socket(&socket, server_addr, options).await
 }
 
@@ -55,10 +63,19 @@ pub async fn query_public_addr(server: &str, options: StunQueryOptions) -> Resul
 /// Failures are silently ignored (logged at `debug` level).  Returns an empty
 /// `Vec` if every server fails.
 pub async fn query_public_addrs(options: StunQueryOptions) -> Vec<SocketAddr> {
-    let mut out: Vec<SocketAddr> = Vec::new();
+    // Concurrent, as documented (#62: this used to run serially,
+    // so one hanging server delayed every later one).
+    let results = futures::future::join_all(
+        options
+            .servers
+            .iter()
+            .map(|server| query_public_addr(server, options.clone())),
+    )
+    .await;
 
-    for server in &options.servers {
-        match query_public_addr(server, options.clone()).await {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for (server, result) in options.servers.iter().zip(results) {
+        match result {
             Ok(addr) if !out.contains(&addr) => out.push(addr),
             Ok(_) => {}
             Err(e) => {
@@ -122,9 +139,10 @@ pub async fn query_public_addr_with_socket(
 // Internal helpers
 // ────────────────────────────────────────────────────────────────────────────
 
-async fn resolve_stun_server(server: &str) -> Result<SocketAddr> {
-    let mut addrs = lookup_host(server)
+async fn resolve_stun_server(server: &str, deadline: Instant) -> Result<SocketAddr> {
+    let mut addrs = timeout_at(deadline, lookup_host(server))
         .await
+        .with_context(|| format!("resolve STUN server {server} timed out"))?
         .with_context(|| format!("resolve STUN server {server}"))?;
 
     addrs
