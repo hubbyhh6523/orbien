@@ -6,7 +6,6 @@ use crate::access::AccessPolicy;
 use crate::dashboard::audit::{self, AuditActor};
 use crate::metrics::{MemMetrics, ServerMetrics};
 use crate::service::ReconnectReason;
-use orbien_core::ratelimit::LogThrottle;
 use crate::tunnel::{
     definition_hash, HealthStore, HttpGw, HttpsGw, TcpMux, TunnelManager, TunnelOrigin,
     TunnelSummary,
@@ -15,9 +14,10 @@ use anyhow::{anyhow, Result};
 use orbien_core::config::ServerConfig;
 use orbien_core::msg::{
     self, CloseTunnel, HealthReport, HealthState, KickOut, Message, NewTunnel, NewTunnelResp,
-    P2pStatusReport, Ping, Pong, PushAction, PushTunnel,
-    CAPABILITY_DATA_CONN_REJECT_V1, CAPABILITY_P2P_STATUS_V1, CAPABILITY_PUSH_TUNNEL_V1,
+    P2pStatusReport, Ping, Pong, PushAction, PushTunnel, CAPABILITY_DATA_CONN_REJECT_V1,
+    CAPABILITY_P2P_STATUS_V1, CAPABILITY_PUSH_TUNNEL_V1,
 };
+use orbien_core::ratelimit::LogThrottle;
 use orbien_core::transport::DynStream;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -279,11 +279,7 @@ impl Control {
     ) -> Self {
         let peer_socket_addr = client_ip
             .parse::<SocketAddr>()
-            .or_else(|_| {
-                client_ip
-                    .parse::<IpAddr>()
-                    .map(|ip| SocketAddr::new(ip, 0))
-            })
+            .or_else(|_| client_ip.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 0)))
             .unwrap_or_else(|_| SocketAddr::from_str("0.0.0.0:0").unwrap());
 
         let (reader, writer) = tokio::io::split(stream);
@@ -422,6 +418,16 @@ impl Control {
         self.capabilities
             .iter()
             .any(|c| c == orbien_core::msg::CAPABILITY_P2P_V2)
+    }
+
+    /// #72: whether this client advertised `socks5-udp-v1` at login.
+    /// A `socks5Udp` registration from a client that did not is
+    /// ignored (no UDP sidecar): such a client cannot serve the
+    /// framed datagram data connection.
+    pub fn supports_socks5_udp(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c == orbien_core::msg::CAPABILITY_SOCKS5_UDP_V1)
     }
 
     /// #10: ask this client to register (`Create`) or replace
@@ -661,12 +667,16 @@ impl Control {
             return;
         }
         let name_ok = |s: &str| {
-            !s.is_empty() && s.len() <= 128 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+            !s.is_empty()
+                && s.len() <= 128
+                && !s.chars().any(|c| c.is_control() || c.is_whitespace())
         };
         if !name_ok(&report.visitor_name)
             || (!report.tunnel_name.is_empty() && !name_ok(&report.tunnel_name))
             || (!report.peer_session_id.is_empty() && !name_ok(&report.peer_session_id))
-            || report.rtt_ms.is_some_and(|r| !r.is_finite() || !(0.0..=600_000.0).contains(&r))
+            || report
+                .rtt_ms
+                .is_some_and(|r| !r.is_finite() || !(0.0..=600_000.0).contains(&r))
         {
             if self.log_throttle.should_log() {
                 tracing::warn!(session_id = %self.session_id, "ignoring malformed P2P status report");
@@ -997,10 +1007,7 @@ impl Control {
                 }
 
                 other => {
-                    let n = self
-                        .unexpected_messages
-                        .fetch_add(1, Ordering::SeqCst)
-                        + 1;
+                    let n = self.unexpected_messages.fetch_add(1, Ordering::SeqCst) + 1;
                     if self.log_throttle.should_log() {
                         tracing::warn!(ty = other.type_byte(), "ignored control message");
                     }
@@ -1301,7 +1308,7 @@ mod tests {
         Arc::get_mut(&mut control)
             .expect("fresh control is uniquely owned")
             .set_capabilities(vec![
-                crate::tunnel::health::CAPABILITY_HEALTH_REPORT_V1.to_string(),
+                crate::tunnel::health::CAPABILITY_HEALTH_REPORT_V1.to_string()
             ]);
         let run = tokio::spawn(Arc::clone(&control).run());
         let port = free_port().await;
@@ -1453,7 +1460,10 @@ mod tests {
         let port = free_port().await;
 
         for (wire, status) in [
-            ("not_allowed: this client has not enabled allowServerTunnels", 403),
+            (
+                "not_allowed: this client has not enabled allowServerTunnels",
+                403,
+            ),
             ("already_exists: tunnel web", 409),
         ] {
             let pusher = {

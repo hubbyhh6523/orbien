@@ -18,7 +18,7 @@ use orbien_core::msg::{
     self, CloseTunnel, HealthReport, Login, Message, MessageReadError, NewDataConn, NewTunnel,
     NewTunnelResp, P2pAddr, P2pInfo, P2pReady, P2pReq, P2pStatusReport, Ping, PushAction,
     PushTunnel, ReqDataConnReject, CAPABILITY_DATA_CONN_REJECT_V1, CAPABILITY_P2P_STATUS_V1,
-    CAPABILITY_P2P_V2, CAPABILITY_PUSH_TUNNEL_V1,
+    CAPABILITY_P2P_V2, CAPABILITY_PUSH_TUNNEL_V1, CAPABILITY_SOCKS5_UDP_V1,
 };
 use orbien_core::p2p::{
     bind_punch_sockets, filter_remote_candidates, gather_candidates, parse_candidates, punch,
@@ -305,6 +305,13 @@ impl Control {
             // #64: can send ReqDataConnReject; only sent when
             // the server advertises the same capability.
             CAPABILITY_DATA_CONN_REJECT_V1.to_string(),
+            // #72: can serve a SOCKS5 UDP sidecar data connection.
+            // Advertised regardless of the per-tunnel opt-in, like
+            // push-tunnel-v1: it means protocol support, and the
+            // server only binds the UDP sidecar for a registration
+            // that asks (`socks5Udp`, set only when the tunnel opted
+            // in with `plugin.udpAssociate`).
+            CAPABILITY_SOCKS5_UDP_V1.to_string(),
         ];
         // #11: prove possession of the previous session's secret when
         // resuming its id. Without a stored secret (or with a wrong one)
@@ -421,6 +428,13 @@ impl Control {
             .capabilities
             .iter()
             .any(|c| c == CAPABILITY_DATA_CONN_REJECT_V1);
+        // #72: without the server's advertisement there is no UDP
+        // listener on the tunnel port, so the SOCKS5 plugin refuses
+        // ASSOCIATE instead of black-holing datagrams.
+        let socks5_udp_supported = resp
+            .capabilities
+            .iter()
+            .any(|c| c == CAPABILITY_SOCKS5_UDP_V1);
         let (health_tx, health_rx) = mpsc::channel::<HealthReport>(32);
         let (p2p_status_tx, p2p_status_rx) = mpsc::channel::<P2pStatusReport>(32);
         let ctl = Arc::new(Control {
@@ -429,7 +443,11 @@ impl Control {
             session_secret: resp.resume_token.clone(),
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
-            tunnels: TunnelManager::from_config(cfg)?,
+            tunnels: {
+                let tunnels = TunnelManager::from_config(cfg)?;
+                tunnels.set_socks5_udp_supported(socks5_udp_supported);
+                tunnels
+            },
             connector,
             cancel: session_cancel.clone(),
             data_tasks: Mutex::new(JoinSet::new()),
@@ -2105,6 +2123,15 @@ fn new_tunnel_msg(p: &orbien_core::config::TunnelConfig) -> Result<Message> {
     // check) to tell an unchanged re-registration from a changed one.
     if let Message::NewTunnel(nt) = &mut msg {
         nt.health_check = p.health_check.clone();
+        // #72: ask for the UDP sidecar only when this tunnel opted
+        // in. Sent regardless of the server's capability: an old
+        // server ignores the unknown field and never binds UDP, and
+        // the plugin refuses ASSOCIATE until the capability was
+        // advertised, so nothing black-holes.
+        nt.socks5_udp = p.protocol == "tcp"
+            && p.plugin.as_ref().is_some_and(|pl| {
+                pl.plugin_type.trim().eq_ignore_ascii_case("socks5") && pl.udp_associate
+            });
     }
     Ok(msg)
 }
@@ -2189,6 +2216,36 @@ mod tests {
     /// establishment cap. Before, the counter covered the whole
     /// join lifetime, so with pool_count=1 the 10th concurrent
     /// visitor was refused no matter how idle the other 9 were.
+    /// #72: `socks5Udp` is requested exactly when the tunnel opted
+    /// in with `plugin.udpAssociate` on a socks5 plugin.
+    #[test]
+    fn new_tunnel_msg_socks5_udp_only_when_opted_in() {
+        use orbien_core::config::PluginConfig;
+        let base = TunnelConfig {
+            name: "proxy".into(),
+            protocol: "tcp".into(),
+            remote_port: 9000,
+            plugin: Some(PluginConfig {
+                plugin_type: "socks5".into(),
+                username: "u".into(),
+                password: "p".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let socks5_udp_of = |cfg: &TunnelConfig| match new_tunnel_msg(cfg).unwrap() {
+            Message::NewTunnel(nt) => nt.socks5_udp,
+            other => panic!("expected NewTunnel, got {other:?}"),
+        };
+        assert!(!socks5_udp_of(&base), "default off");
+        let mut opted = base.clone();
+        opted.plugin.as_mut().unwrap().udp_associate = true;
+        assert!(socks5_udp_of(&opted), "opt-in asks for the sidecar");
+        let mut wrong_plugin = opted.clone();
+        wrong_plugin.plugin.as_mut().unwrap().plugin_type = "tls-term".into();
+        assert!(!socks5_udp_of(&wrong_plugin), "only the socks5 plugin");
+    }
+
     #[test]
     fn held_connections_do_not_block_new_establishments() {
         let establishing = AtomicUsize::new(0);

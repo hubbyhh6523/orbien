@@ -151,7 +151,11 @@ password = "CHANGE_ME_base64"
 # allowPrivateTargets = false
 # authMaxFailures = 5  # 0 disables the lockout
 # authLockoutSecs = 600
-# idleTimeoutSecs = 300  # 0 disables the idle timeout
+# idleTimeoutSecs = 300  # 0 disables the idle timeout (UDP associations still cap at 300s)
+# udpAssociate = false  # #72: opt-in UDP ASSOCIATE; the server then also
+#                       # listens on UDP on remotePort. Only datagrams from
+#                       # authenticated associations are relayed, to targets
+#                       # passing the destination policy above.
 
 # Direct P2P tunnels (#7). Nothing here sends packets until a
 # visitor is configured or a peer pairs with a marked tunnel.

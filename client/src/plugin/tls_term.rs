@@ -164,6 +164,7 @@ mod tests {
             cert_common_name: "localhost".to_owned(),
             server_addrs: vec![],
             max_connections: 0,
+            socks5_udp_supported: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 

@@ -91,6 +91,19 @@ pub const CAPABILITY_P2P_STATUS_V1: &str = "p2p-status-v1";
 /// the backstop that keeps its silent drops from wedging the pool.
 pub const CAPABILITY_DATA_CONN_REJECT_V1: &str = "data-conn-reject-v1";
 
+/// Capability for SOCKS5 UDP ASSOCIATE (#72): the client advertises
+/// it in `Login` (it can serve the UDP data connection marked by
+/// [`StartDataConn::udp`] and only forwards datagrams from
+/// authenticated associations) and the server advertises it in
+/// `LoginResp` (it will bind the UDP sidecar a
+/// [`NewTunnel::socks5_udp`] registration asks for). Each side gates
+/// on the other's advertisement, exactly like `health-report-v1`:
+/// a client that does not see it refuses ASSOCIATE outright instead
+/// of replying success while datagrams black-hole at an old server
+/// with no UDP listener, and a server ignores `socks5Udp` from a
+/// client that did not advertise it.
+pub const CAPABILITY_SOCKS5_UDP_V1: &str = "socks5-udp-v1";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Login {
     #[serde(default)]
@@ -232,7 +245,11 @@ pub struct NewTunnel {
     /// unchanged definition from one with a changed definition.
     /// `None` (old clients, or no `healthCheck` configured) means the
     /// tunnel is never probed and its health stays `unknown`.
-    #[serde(default, rename = "healthCheck", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "healthCheck",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub health_check: Option<crate::config::HealthCheckConfig>,
 
     /// #10: correlates this registration with the server push that
@@ -243,6 +260,20 @@ pub struct NewTunnel {
     /// servers see the exact payload they always did.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub request_id: String,
+
+    /// #72: this TCP tunnel is a SOCKS5 plugin with UDP ASSOCIATE
+    /// opted in (`plugin.udpAssociate`): the server also binds UDP
+    /// on `remote_port` and relays datagrams to the client over a
+    /// dedicated data connection ([`StartDataConn::udp`]). Only
+    /// honoured when the client advertised `socks5-udp-v1`; skipped
+    /// on the wire when false so old servers see the exact payload
+    /// they always did (and simply never open the UDP listener).
+    #[serde(
+        default,
+        rename = "socks5Udp",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub socks5_udp: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -341,6 +372,14 @@ pub struct StartDataConn {
     pub dst_port: u16,
     #[serde(default)]
     pub error: String,
+    /// #72: this data connection carries SOCKS5 UDP datagrams as
+    /// `UdpPacket` frames for the named tunnel's plugin, not a raw
+    /// visitor byte stream. Set only on the sidecar data connection
+    /// of a `socks5Udp` registration; absent (false) on every other
+    /// data connection, including UDP tunnels, whose client dispatch
+    /// is by tunnel protocol.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub udp: bool,
 }
 
 /// Heartbeat, no payload (#12): the old `auth_digest`/`timestamp`
@@ -676,7 +715,11 @@ mod compat_tests {
         let json = r#"{"token":"tok","initiator_candidates":"1.2.3.4:1234",
                        "responder_candidates":"5.6.7.8:5678"}"#;
         let r: P2pReady = serde_json::from_str(json).expect("deserialise P2pReady");
-        assert!(r.tunnel_name.is_empty(), "expected empty tunnel_name, got {:?}", r.tunnel_name);
+        assert!(
+            r.tunnel_name.is_empty(),
+            "expected empty tunnel_name, got {:?}",
+            r.tunnel_name
+        );
     }
 
     /// Old clients omit `tunnel_name` in P2pReq; new server must accept it.
@@ -684,7 +727,11 @@ mod compat_tests {
     fn p2p_req_missing_tunnel_name_deserialises_to_empty() {
         let json = r#"{"peer_session_id":"sess","token":"tok"}"#;
         let r: P2pReq = serde_json::from_str(json).expect("deserialise P2pReq");
-        assert!(r.tunnel_name.is_empty(), "expected empty tunnel_name, got {:?}", r.tunnel_name);
+        assert!(
+            r.tunnel_name.is_empty(),
+            "expected empty tunnel_name, got {:?}",
+            r.tunnel_name
+        );
     }
 
     /// New payload roundtrips correctly.

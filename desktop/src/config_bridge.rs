@@ -496,6 +496,9 @@ fn merge_tunnels(old: &[TunnelConfig], form: Vec<TunnelConfig>) -> Vec<TunnelCon
                     new_pl.auth_max_failures = old_pl.auth_max_failures;
                     new_pl.auth_lockout_secs = old_pl.auth_lockout_secs;
                     new_pl.idle_timeout_secs = old_pl.idle_timeout_secs;
+                    // #72: no desktop UI for UDP ASSOCIATE yet; a
+                    // save must not silently turn the opt-in off.
+                    new_pl.udp_associate = old_pl.udp_associate;
                 }
             }
             t
@@ -957,6 +960,7 @@ mod tests {
                 auth_max_failures: 9,
                 auth_lockout_secs: 123,
                 idle_timeout_secs: 45,
+                udp_associate: true,
                 ..Default::default()
             }),
             ..Default::default()
@@ -966,6 +970,7 @@ mod tests {
         assert_eq!(pl.auth_max_failures, 9);
         assert_eq!(pl.auth_lockout_secs, 123);
         assert_eq!(pl.idle_timeout_secs, 45);
+        assert!(pl.udp_associate, "udpAssociate survives a desktop save (#72)");
     }
 
     #[test]

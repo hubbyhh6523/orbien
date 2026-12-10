@@ -298,6 +298,7 @@ impl Control {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_data_conn(
         &self,
         mut data: DynStream,
@@ -306,6 +307,8 @@ impl Control {
         src_port: u16,
         dst_addr: String,
         dst_port: u16,
+        // #72: framed SOCKS5 UDP datagrams, not a visitor stream.
+        udp: bool,
     ) -> Result<DynStream> {
         msg::write_msg(
             &mut data,
@@ -316,6 +319,7 @@ impl Control {
                 dst_addr,
                 dst_port,
                 error: String::new(),
+                udp,
             }),
         )
         .await?;

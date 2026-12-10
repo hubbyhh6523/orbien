@@ -625,6 +625,15 @@ pub struct PluginConfig {
         alias = "idle_timeout_secs"
     )]
     pub idle_timeout_secs: u64,
+
+    /// SOCKS5 UDP ASSOCIATE (#72). Default false (opt-in): enabling it
+    /// asks the server to also listen on UDP on the tunnel's
+    /// `remotePort` and relay datagrams to this plugin, which only
+    /// forwards datagrams from authenticated associations to targets
+    /// passing the #17 destination policy. Off by default because it
+    /// opens a new public UDP surface on the server.
+    #[serde(default, rename = "udpAssociate", alias = "udp_associate")]
+    pub udp_associate: bool,
 }
 
 impl Default for PluginConfig {
@@ -646,6 +655,7 @@ impl Default for PluginConfig {
             auth_max_failures: default_socks5_auth_max_failures(),
             auth_lockout_secs: default_socks5_auth_lockout_secs(),
             idle_timeout_secs: default_socks5_idle_timeout_secs(),
+            udp_associate: false,
         }
     }
 }
@@ -1521,6 +1531,12 @@ mod tests {
         assert_eq!(pl.auth_lockout_secs, 600);
         assert_eq!(pl.idle_timeout_secs, 300);
         let parsed: PluginConfig = toml::from_str("type = \"socks5\"\n").unwrap();
+        // #72: UDP ASSOCIATE is opt-in; absent means off.
+        assert!(!pl.udp_associate);
+        assert!(!parsed.udp_associate);
+        let parsed: PluginConfig =
+            toml::from_str("type = \"socks5\"\nudpAssociate = true\n").unwrap();
+        assert!(parsed.udp_associate);
         assert_eq!(parsed.auth_max_failures, pl.auth_max_failures);
         assert_eq!(parsed.auth_lockout_secs, pl.auth_lockout_secs);
         assert_eq!(parsed.idle_timeout_secs, pl.idle_timeout_secs);
