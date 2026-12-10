@@ -54,6 +54,8 @@ http = { workspace = true }
 hex = { workspace = true }
 
 [dev-dependencies]
+# #68: assert SO_KEEPALIVE on accepted control streams in tests.
+socket2     = { workspace = true }
 tokio       = { workspace = true }
 serde_json  = { workspace = true }
 tower       = { version = "0.5", features = ["util"] }
