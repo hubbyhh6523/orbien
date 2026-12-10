@@ -232,15 +232,28 @@ mod log_config_tests {
 
     #[test]
     fn relative_file_resolves_against_config_dir() {
+        // Portable paths: a Unix-style "/etc/..." is not absolute on
+        // Windows, so build the expectations from PathBuf joins.
+        let base = std::env::temp_dir().join("orbien-cfg");
         let mut cfg: LogConfig = toml::from_str("file = 'logs/orbien.log'\n").unwrap();
-        cfg.resolve_relative(std::path::Path::new("/etc/orbien"));
-        assert_eq!(cfg.file.as_deref(), Some("/etc/orbien/logs/orbien.log"));
+        cfg.resolve_relative(&base);
+        assert_eq!(
+            cfg.file.as_deref(),
+            Some(base.join("logs/orbien.log").to_string_lossy().as_ref())
+        );
         // Absolute and disabled values pass through untouched.
-        let mut cfg: LogConfig = toml::from_str("file = '/var/log/orbien.log'\n").unwrap();
-        cfg.resolve_relative(std::path::Path::new("/etc/orbien"));
-        assert_eq!(cfg.file.as_deref(), Some("/var/log/orbien.log"));
+        let absolute = std::env::temp_dir().join("orbien-abs.log");
+        let mut cfg = LogConfig {
+            file: Some(absolute.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        cfg.resolve_relative(&base);
+        assert_eq!(
+            cfg.file.as_deref(),
+            Some(absolute.to_string_lossy().as_ref())
+        );
         let mut cfg = LogConfig::default();
-        cfg.resolve_relative(std::path::Path::new("/etc/orbien"));
+        cfg.resolve_relative(&base);
         assert_eq!(cfg.file, None);
     }
 

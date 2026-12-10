@@ -431,12 +431,19 @@ mod tests {
         let path = dir.join("orbien.log");
         let mut writer = RotatingLogWriter::open(&path, 10, 2).unwrap();
         writer.write_all(b"aaaa\n").unwrap();
-        // Remove the whole directory: the next rotation rename and
-        // the reopen both fail. The write must still report success
-        // to the caller and count the drop.
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Block the rotation target with a non-empty directory so
+        // the rename fails on every platform (removing the log
+        // directory itself does not work on Windows while the file
+        // is open). The write must still report success to the
+        // caller, count the failure, and land via the reopen path.
+        let blocker = backup_path(&path, 1);
+        std::fs::create_dir_all(&blocker).unwrap();
+        std::fs::write(blocker.join("keep"), "x").unwrap();
         let written = writer.write(b"bbbbbbbbbb\n").unwrap();
         assert_eq!(written, 11);
-        assert!(writer.dropped() >= 1);
+        assert_eq!(writer.dropped(), 1);
+        drop(writer);
+        assert_eq!(read(&path), "aaaa\nbbbbbbbbbb\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
