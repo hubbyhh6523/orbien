@@ -490,16 +490,51 @@ pub async fn client_enable_tls(
     Ok(boxed_stream(tls))
 }
 
+/// #75: the peer closed (or reset) the connection before sending a
+/// single byte — the shape of a TCP health-check probe (the server
+/// image's Docker HEALTHCHECK opens 9527 and closes at once), an LB
+/// probe, or an empty port-scan connection. No authentication was
+/// attempted and there is nothing actionable, so callers log this at
+/// DEBUG instead of WARN; every failure after the first byte (TLS
+/// handshake, malformed message, auth) keeps its WARN.
+#[derive(Debug)]
+pub struct EmptyConnection;
+
+impl std::fmt::Display for EmptyConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("peer closed before sending any data")
+    }
+}
+
+impl std::error::Error for EmptyConnection {}
+
+/// True when `err` is (or wraps) an [`EmptyConnection`].
+pub fn is_empty_connection(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<EmptyConnection>())
+}
+
+/// Whether a first-byte read failure means "peer went away before
+/// sending anything" rather than a real transport error.
+fn closed_before_first_byte(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        kind,
+        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe
+    )
+}
+
 pub async fn check_and_enable_tls(
     mut stream: DynStream,
     tls_cfg: Arc<ServerConfig>,
     force: bool,
 ) -> Result<DynStream> {
     let mut first = [0u8; 1];
-    stream
-        .read_exact(&mut first)
-        .await
-        .context("peek TLS first byte")?;
+    if let Err(e) = stream.read_exact(&mut first).await {
+        if closed_before_first_byte(e.kind()) {
+            return Err(anyhow::Error::new(EmptyConnection).context("peek TLS first byte"));
+        }
+        return Err(e).context("peek TLS first byte");
+    }
 
     match first[0] {
         TLS_HANDSHAKE_TYPE => {
@@ -570,5 +605,86 @@ impl AsyncWrite for PrefixedByteStream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), std::io::Error>> {
         std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{duplex, AsyncWriteExt};
+
+    fn server_cfg() -> Arc<ServerConfig> {
+        new_server_tls_config("", "", "").expect("server tls config")
+    }
+
+    /// #75: a probe that connects and closes without sending (the
+    /// Docker HEALTHCHECK shape) is classified EmptyConnection so
+    /// the ingress log can drop it to DEBUG.
+    #[tokio::test]
+    async fn empty_connection_is_classified_as_probe() {
+        let (a, b) = duplex(64);
+        drop(b);
+        let err = check_and_enable_tls(boxed_stream(a), server_cfg(), false)
+            .await
+            .err()
+            .expect("empty connection must fail");
+        assert!(is_empty_connection(&err), "got: {err:?}");
+    }
+
+    /// #75 boundary: a peer that sent the TLS handshake byte and
+    /// then vanished is a real handshake failure, not a probe.
+    #[tokio::test]
+    async fn tls_byte_then_close_is_not_a_probe() {
+        let (mut a, b) = duplex(64);
+        a.write_all(&[TLS_HANDSHAKE_TYPE]).await.unwrap();
+        drop(a);
+        let err = check_and_enable_tls(boxed_stream(b), server_cfg(), false)
+            .await
+            .err()
+            .expect("truncated handshake must fail");
+        assert!(!is_empty_connection(&err), "got: {err:?}");
+    }
+
+    /// #75 boundary: plaintext first byte under tls.force is a
+    /// policy rejection, not a probe; without force it passes
+    /// through untouched (real clients unchanged).
+    #[tokio::test]
+    async fn plaintext_first_byte_is_not_a_probe() {
+        let (mut a, b) = duplex(64);
+        a.write_all(b"H").await.unwrap();
+        let err = check_and_enable_tls(boxed_stream(b), server_cfg(), true)
+            .await
+            .err()
+            .expect("force must reject plaintext");
+        assert!(!is_empty_connection(&err), "got: {err:?}");
+
+        let (mut a, b) = duplex(64);
+        a.write_all(b"H").await.unwrap();
+        let mut stream = check_and_enable_tls(boxed_stream(b), server_cfg(), false)
+            .await
+            .expect("plaintext passes when not forced");
+        let mut buf = [0u8; 1];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"H");
+    }
+
+    #[test]
+    fn first_byte_error_kind_classification() {
+        use std::io::ErrorKind::*;
+        for kind in [
+            UnexpectedEof,
+            ConnectionReset,
+            ConnectionAborted,
+            BrokenPipe,
+        ] {
+            assert!(closed_before_first_byte(kind), "{kind:?}");
+        }
+        for kind in [PermissionDenied, InvalidData, TimedOut, Other] {
+            assert!(!closed_before_first_byte(kind), "{kind:?}");
+        }
+        // Unrelated errors (e.g. an auth failure wrapped in
+        // context) are never classified as probes.
+        let auth = anyhow::anyhow!("challenge authentication failed").context("login");
+        assert!(!is_empty_connection(&auth));
     }
 }

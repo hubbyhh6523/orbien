@@ -22,6 +22,27 @@ fn prepare_control_stream(
     orbien_core::net::apply_tcp_keepalive(stream, keepalive);
 }
 
+/// #75: log a failed pre-login connection. A peer that closed
+/// before sending any byte (Docker HEALTHCHECK / LB probe / empty
+/// scan connection — every 30 s for the server image) is DEBUG;
+/// anything that got as far as sending data — TLS handshake
+/// failure, malformed message, auth failure — stays WARN.
+fn log_connection_error(peer: SocketAddr, err: &anyhow::Error, transport_name: &str) {
+    if transport::is_empty_connection(err) {
+        tracing::debug!(
+            %peer,
+            transport = transport_name,
+            "empty connection closed before any data (probe?)"
+        );
+    } else {
+        tracing::warn!(
+            %peer,
+            error = %err,
+            "{transport_name} connection closed with error"
+        );
+    }
+}
+
 impl Service {
     /// #15: deny-list check for control listeners. A denied peer is
     /// closed at once and must not consume a pre-login slot, so call
@@ -74,7 +95,7 @@ impl Service {
             let svc = Arc::clone(&self);
             tokio::spawn(async move {
                 if let Err(e) = svc.handle_tcp_or_websocket(stream, peer, permit).await {
-                    tracing::warn!(%peer, error = %e, "tcp/ws connection closed with error");
+                    log_connection_error(peer, &e, "tcp/ws");
                 }
             });
         }
@@ -215,7 +236,7 @@ impl Service {
                 }
                 .await;
                 if let Err(e) = result {
-                    tracing::warn!(%peer, error = %e, "kcp connection closed with error");
+                    log_connection_error(peer, &e, "kcp");
                 }
             });
         }
