@@ -253,10 +253,18 @@ passkeyStorePath = "/var/lib/orbien/passkeys.json"
 非 root 进程可能写不进去，需要先把属主改给容器内的 `orbien` 用户
 （或删除后让命名卷重新初始化）。
 
-服务端镜像带 `HEALTHCHECK`（探测控制端口 9527），
+服务端镜像带 `HEALTHCHECK`（每 30 秒对控制端口 9527 建连探活），
 `docker ps` / `docker inspect` 可看健康状态；客户端没有固定监听端口，
-不设健康检查。服务端镜像不再声明 `EXPOSE 8020`——dashboard 默认关闭，
-要用时在配置里打开并自行 `-p 8020:8020` 映射（上面的示例即如此）。
+不设健康检查。这类「连上就断、不发数据」的空连接服务端只记 DEBUG，
+默认级别下不会在 `docker logs` 里刷屏（`RUST_LOG=debug` 可见）；
+发了数据再断、TLS 握手失败与鉴权失败仍记 WARN。服务端镜像不再
+声明 `EXPOSE 8020`——dashboard 默认关闭，要用时在配置里打开并自行
+`-p 8020:8020` 映射（上面的示例即如此）。
+
+容器里开启 `[log]` 文件落盘时，`file` 必须写**绝对路径并指向数据卷**，
+例如 `file = "/var/lib/orbien/logs/orbien-server.log"`（客户端同理）。
+相对路径按配置文件目录解析，容器里配置在 `/etc/orbien`（通常是单文件
+挂载），相对路径会写进容器层，容器重建即丢失，也不在数据卷的备份范围内。
 
 非 root 进程绑定 80/443：Docker 默认
 `net.ipv4.ip_unprivileged_port_start=0`，一般可以直接绑；
