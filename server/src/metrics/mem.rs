@@ -41,7 +41,8 @@ pub struct ServerSnapshot {
     /// pre_login_timeout, first_message_too_large, pre_login_cap,
     /// waiting_visitors, idle_timeout, unexpected_message, deny_src_cidrs,
     /// udp_no_visitor, udp_session_cap, udp_rate_limited, udp_channel_full,
-    /// udp_send_error, udp_truncated, udp_recv_reset, and the #9 HTTPS
+    /// udp_send_error, udp_truncated, udp_recv_reset, auth_failed,
+    /// and the #9 HTTPS
     /// gateway failures: https_no_match, https_no_sni, https_invalid_hello,
     /// https_tunnel_unavailable, https_conn_cap.
     pub limit_rejections: HashMap<String, u64>,
@@ -115,6 +116,32 @@ pub(crate) const MAX_LIVE_CONNECTIONS_PER_TUNNEL: usize = 1024;
 /// they sort last). `/metrics` iterates this map, so the cap also
 /// bounds scrape cost.
 pub(crate) const MAX_TUNNEL_METRICS: usize = 4096;
+
+/// The fixed `limit_rejections` reason set (see `ServerSnapshot`);
+/// persisted counters naming anything else are dropped on import.
+pub(crate) const KNOWN_LIMIT_REJECT_REASONS: &[&str] = &[
+    "pre_login_timeout",
+    "first_message_too_large",
+    "pre_login_cap",
+    "waiting_visitors",
+    "idle_timeout",
+    "unexpected_message",
+    "deny_src_cidrs",
+    "auth_failed",
+    "udp_no_visitor",
+    "udp_session_cap",
+    "udp_rate_limited",
+    "udp_channel_full",
+    "udp_send_error",
+    "udp_truncated",
+    "udp_recv_reset",
+    "https_no_match",
+    "https_no_sni",
+    "https_invalid_hello",
+    "https_tunnel_unavailable",
+    "https_conn_cap",
+    "tcp_conn_cap",
+];
 
 struct TunnelStats {
     tunnel_type: String,
@@ -215,7 +242,6 @@ impl MemMetrics {
         })
     }
 
-
     /// #3, slice 3: register one live connection for the dashboard's
     /// connections endpoint. Returns `None` when the per-tunnel cap is
     /// reached — the connection itself is unaffected, it is just not
@@ -226,10 +252,7 @@ impl MemMetrics {
         remote_addr: std::net::SocketAddr,
     ) -> Option<u64> {
         let mut g = self.state.lock().expect("metrics lock");
-        if g.connections
-            .get(tunnel)
-            .map(|e| e.len())
-            .unwrap_or(0)
+        if g.connections.get(tunnel).map(|e| e.len()).unwrap_or(0)
             >= MAX_LIVE_CONNECTIONS_PER_TUNNEL
         {
             return None;
@@ -275,6 +298,71 @@ impl MemMetrics {
     pub fn inc_limit_reject(&self, reason: &'static str) {
         let mut g = self.state.lock().expect("metrics lock");
         *g.limit_rejections.entry(reason).or_insert(0) += 1;
+    }
+
+    /// Snapshot the cumulative counters for persistence (see
+    /// `persist`): server totals, per-tunnel totals, limit
+    /// rejections. Live/bucketed state is deliberately excluded.
+    pub fn export_counters(&self) -> super::persist::PersistedCounters {
+        let g = self.state.lock().expect("metrics lock");
+        super::persist::PersistedCounters {
+            version: 1,
+            total_in: g.total_in.count().max(0) as u64,
+            total_out: g.total_out.count().max(0) as u64,
+            total_connections: g.total_connections.count().max(0) as u64,
+            tunnels: g
+                .tunnels
+                .iter()
+                .map(|(name, p)| {
+                    (
+                        name.clone(),
+                        super::persist::PersistedTunnel {
+                            tunnel_type: p.tunnel_type.clone(),
+                            total_in: p.total_in.count().max(0) as u64,
+                            total_out: p.total_out.count().max(0) as u64,
+                            total_connections: p.total_connections.count().max(0) as u64,
+                        },
+                    )
+                })
+                .collect(),
+            limit_rejections: g
+                .limit_rejections
+                .iter()
+                .map(|(k, v)| (k.to_string(), *v))
+                .collect(),
+        }
+    }
+
+    /// Seed cumulative counters from a persisted snapshot at startup.
+    /// Restored tunnels start closed (no live connections); a later
+    /// re-registration keeps the totals, exactly like an in-process
+    /// re-registration. Unknown rejection reasons are dropped so the
+    /// fixed reason set stays fixed.
+    pub fn import_counters(&self, counters: &super::persist::PersistedCounters) {
+        let mut g = self.state.lock().expect("metrics lock");
+        g.total_in.inc(counters.total_in as i64);
+        g.total_out.inc(counters.total_out as i64);
+        g.total_connections.inc(counters.total_connections as i64);
+        for (reason, n) in &counters.limit_rejections {
+            if let Some(key) = KNOWN_LIMIT_REJECT_REASONS
+                .iter()
+                .find(|known| **known == reason.as_str())
+            {
+                *g.limit_rejections.entry(key).or_insert(0) += n;
+            }
+        }
+        let now_unix = self.clock.now().timestamp();
+        for (name, saved) in &counters.tunnels {
+            if g.tunnels.len() >= MAX_TUNNEL_METRICS {
+                break;
+            }
+            let mut stats = TunnelStats::new(&saved.tunnel_type, "", "", &self.clock);
+            stats.total_in.inc(saved.total_in as i64);
+            stats.total_out.inc(saved.total_out as i64);
+            stats.total_connections.inc(saved.total_connections as i64);
+            stats.last_close_unix = Some(now_unix);
+            g.tunnels.insert(name.clone(), stats);
+        }
     }
 
     pub fn server_snapshot(&self) -> ServerSnapshot {
