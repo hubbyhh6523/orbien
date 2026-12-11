@@ -104,6 +104,11 @@ pub struct Service {
     /// connection arrived" at the default level. Aggregated WARN,
     /// same 10 s pattern as the pre-login throttles above.
     deny_src_log: orbien_core::ratelimit::AggregatedLogThrottle,
+    /// Data-conn rejections (pool full, proof rejected) warned per
+    /// stream; a visitor burst makes the client open data conns in
+    /// bulk, so these aggregate like the throttles above.
+    data_pool_full_log: orbien_core::ratelimit::AggregatedLogThrottle,
+    data_proof_log: orbien_core::ratelimit::AggregatedLogThrottle,
     /// Persisted traffic counters file (next to the config file),
     /// `None` when started without `-c`. See `metrics::persist`.
     counters_path: Option<std::path::PathBuf>,
@@ -243,6 +248,12 @@ impl Service {
             deny_src_log: orbien_core::ratelimit::AggregatedLogThrottle::new(Duration::from_secs(
                 10,
             )),
+            data_pool_full_log: orbien_core::ratelimit::AggregatedLogThrottle::new(
+                Duration::from_secs(10),
+            ),
+            data_proof_log: orbien_core::ratelimit::AggregatedLogThrottle::new(
+                Duration::from_secs(10),
+            ),
             counters_path,
             started_at: std::time::Instant::now(),
         })

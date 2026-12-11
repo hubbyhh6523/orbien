@@ -1,4 +1,5 @@
 use super::pre_login::{new_slot, PreLoginPermit, PreLoginSlot};
+use super::session_registry::AlreadyLoggedRejection;
 use super::Service;
 use crate::accept::AcceptBackoff;
 use anyhow::{anyhow, Result};
@@ -59,6 +60,12 @@ fn log_connection_error(
             transport = transport_name,
             "empty connection closed before any data (probe?)"
         );
+    } else if err
+        .chain()
+        .any(|cause| cause.is::<AlreadyLoggedRejection>())
+    {
+        // Aggregated WARN already emitted at the rejection site.
+        tracing::debug!(%peer, transport = transport_name, error = %err, "connection rejected (already logged)");
     } else if err.chain().any(|cause| cause.is::<PreLoginTimeout>()) {
         if let Some(suppressed) = timeout_log.record() {
             tracing::warn!(
