@@ -2,9 +2,10 @@ mod counter;
 mod date_counter;
 mod hour_counter;
 mod mem;
-mod traits;
 #[cfg(test)]
 mod mem_test;
+pub mod persist;
+mod traits;
 
 pub use mem::{
     ConnRecord, MemMetrics, ServerSnapshot, TrafficWindow, TunnelSnapshot, TunnelTrafficHistory,

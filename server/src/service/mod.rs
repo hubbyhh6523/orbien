@@ -99,6 +99,14 @@ pub struct Service {
     /// timeouts (was one WARN per connection, floodable by a scan).
     pre_login_cap_log: orbien_core::ratelimit::AggregatedLogThrottle,
     pre_login_timeout_log: orbien_core::ratelimit::AggregatedLogThrottle,
+    /// Small-issues batch: denySrcCidrs rejections were DEBUG-only
+    /// (plus a metrics counter), so a denied client looked like "no
+    /// connection arrived" at the default level. Aggregated WARN,
+    /// same 10 s pattern as the pre-login throttles above.
+    deny_src_log: orbien_core::ratelimit::AggregatedLogThrottle,
+    /// Persisted traffic counters file (next to the config file),
+    /// `None` when started without `-c`. See `metrics::persist`.
+    counters_path: Option<std::path::PathBuf>,
     /// #3: process start, for `system/health` uptimeSecs.
     started_at: std::time::Instant,
 }
@@ -202,6 +210,12 @@ impl Service {
             idle_timeout_secs = limits.idle_timeout_secs,
             "pre-login limits"
         );
+        let metrics = MemMetrics::new();
+        let counters_path =
+            crate::metrics::persist::counters_path(cfg.dashboard.config_file.as_deref());
+        if let Some(path) = &counters_path {
+            crate::metrics::persist::load_into(&metrics, path);
+        }
         Ok(Self {
             cfg: cfg.clone(),
             last_applied: RwLock::new(cfg),
@@ -214,7 +228,7 @@ impl Service {
             https_gw,
             tcp_mux,
             tls_config,
-            metrics: MemMetrics::new(),
+            metrics,
             p2p: P2pBroker::new(),
             pre_login: PreLoginGate::new(
                 limits.pre_login_max_conns,
@@ -226,8 +240,32 @@ impl Service {
             pre_login_timeout_log: orbien_core::ratelimit::AggregatedLogThrottle::new(
                 Duration::from_secs(10),
             ),
+            deny_src_log: orbien_core::ratelimit::AggregatedLogThrottle::new(Duration::from_secs(
+                10,
+            )),
+            counters_path,
             started_at: std::time::Instant::now(),
         })
+    }
+
+    /// Save cumulative counters if a path is configured and they
+    /// changed since `last`. Failures warn once per attempt — the
+    /// server keeps running; counters are observability.
+    fn save_counters(&self, last: &mut Option<crate::metrics::persist::PersistedCounters>) {
+        let Some(path) = &self.counters_path else {
+            return;
+        };
+        let counters = self.metrics.export_counters();
+        if last.as_ref() == Some(&counters) {
+            return;
+        }
+        match crate::metrics::persist::save(&counters, path) {
+            Ok(()) => *last = Some(counters),
+            Err(e) => tracing::warn!(
+                path = %path.display(), error = %e,
+                "traffic counters: cannot persist totals"
+            ),
+        }
     }
 
     /// #3: seconds since this `Service` was created.
@@ -306,12 +344,27 @@ impl Service {
         let svc = Arc::clone(&this);
         set.spawn(async move { svc.run_tcp(tcp_listener).await });
 
+        // Persist cumulative counters every 60 s when changed, so a
+        // crash loses at most a minute of totals; the final save
+        // below covers clean shutdown.
+        if this.counters_path.is_some() {
+            let svc = Arc::clone(&this);
+            set.spawn(async move {
+                let mut last = None;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    svc.save_counters(&mut last);
+                }
+            });
+        }
+
         let first = set
             .join_next()
             .await
             .ok_or_else(|| anyhow!("no listener tasks"))?;
         gw_shutdown.notify_waiters();
         set.abort_all();
+        this.save_counters(&mut None);
         while set.join_next().await.is_some() {}
 
         match first {

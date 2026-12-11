@@ -13,6 +13,18 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use uuid::Uuid;
 
+/// Why a Login failed challenge authentication, for the server log.
+/// Only two cases are distinguishable without leaking anything: no
+/// response at all (pre-challenge client) vs a response that matches
+/// no configured token (wrong token, or a tampered bound field).
+fn auth_failure_reason(challenge_response: &str) -> &'static str {
+    if challenge_response.trim().is_empty() {
+        "missing challenge response (pre-challenge client?)"
+    } else {
+        "challenge response matches no configured token (wrong token or tampered login)"
+    }
+}
+
 /// 32 random bytes, hex-encoded: the per-session secret (#11) that resume
 /// and data-connection proofs are HMACed with.
 fn new_session_secret() -> String {
@@ -56,6 +68,21 @@ impl Service {
             &login.version,
             &login.capabilities,
         ) else {
+            // Small-issues batch: say *why* in the log (never the token
+            // or the response). An empty response is a pre-challenge
+            // client; a present-but-unmatched one is a wrong token or
+            // a tampered Login field — indistinguishable by design, and
+            // the client still gets the same generic error either way.
+            let reason = auth_failure_reason(&login.challenge_response);
+            self.metrics.inc_limit_reject("auth_failed");
+            tracing::warn!(
+                %peer,
+                reason,
+                user = %sanitize_for_logging(&login.user),
+                hostname = %sanitize_for_logging(&login.hostname),
+                version = %sanitize_for_logging(&login.version),
+                "login authentication failed; rejecting connection"
+            );
             let mut stream = stream;
             let _ = msg::write_msg(
                 &mut stream,
@@ -70,7 +97,7 @@ impl Service {
                 }),
             )
             .await;
-            return Err(anyhow!("challenge authentication failed"));
+            return Err(anyhow!("challenge authentication failed: {reason}"));
         };
 
         // #11: reject Login strings outside the allowed length or
@@ -405,4 +432,20 @@ impl Service {
 fn short_session_id() -> String {
     let hex = Uuid::new_v4().simple().to_string();
     hex[..16].to_owned()
+}
+
+#[cfg(test)]
+mod auth_reason_tests {
+    use super::auth_failure_reason;
+
+    #[test]
+    fn empty_response_is_missing() {
+        assert!(auth_failure_reason("").contains("missing"));
+        assert!(auth_failure_reason("  ").contains("missing"));
+    }
+
+    #[test]
+    fn unmatched_response_names_wrong_token() {
+        assert!(auth_failure_reason("deadbeef").contains("wrong token"));
+    }
 }

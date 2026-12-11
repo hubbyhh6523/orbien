@@ -89,6 +89,13 @@ impl Service {
         if self.access.read().await.is_denied(peer.ip()) {
             self.metrics.inc_limit_reject("deny_src_cidrs");
             tracing::debug!(%peer, "denied by denySrcCidrs; closing connection");
+            if let Some(suppressed) = self.deny_src_log.record() {
+                tracing::warn!(
+                    %peer,
+                    suppressed,
+                    "denied by denySrcCidrs; closing connection (aggregated, at most one line per 10s)"
+                );
+            }
             true
         } else {
             false
