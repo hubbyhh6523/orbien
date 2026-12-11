@@ -22,18 +22,54 @@ fn prepare_control_stream(
     orbien_core::net::apply_tcp_keepalive(stream, keepalive);
 }
 
+/// #77: the pre-login deadline fired. Typed so the log site can
+/// aggregate these (one WARN per 10 s with a suppressed count)
+/// instead of warning per connection — a scan holding all 512
+/// pre-login slots would otherwise emit ~51 WARN/s.
+#[derive(Debug)]
+struct PreLoginTimeout;
+
+impl std::fmt::Display for PreLoginTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pre-login deadline exceeded")
+    }
+}
+
+impl std::error::Error for PreLoginTimeout {}
+
+fn pre_login_timeout_err() -> anyhow::Error {
+    anyhow::Error::new(PreLoginTimeout)
+}
+
 /// #75: log a failed pre-login connection. A peer that closed
 /// before sending any byte (Docker HEALTHCHECK / LB probe / empty
 /// scan connection — every 30 s for the server image) is DEBUG;
 /// anything that got as far as sending data — TLS handshake
 /// failure, malformed message, auth failure — stays WARN.
-fn log_connection_error(peer: SocketAddr, err: &anyhow::Error, transport_name: &str) {
+/// #77: pre-login timeouts are aggregated through `timeout_log`.
+fn log_connection_error(
+    peer: SocketAddr,
+    err: &anyhow::Error,
+    transport_name: &str,
+    timeout_log: &orbien_core::ratelimit::AggregatedLogThrottle,
+) {
     if transport::is_empty_connection(err) {
         tracing::debug!(
             %peer,
             transport = transport_name,
             "empty connection closed before any data (probe?)"
         );
+    } else if err.chain().any(|cause| cause.is::<PreLoginTimeout>()) {
+        if let Some(suppressed) = timeout_log.record() {
+            tracing::warn!(
+                %peer,
+                transport = transport_name,
+                suppressed,
+                "pre-login deadline exceeded; closing connection (aggregated, at most one line per 10s)"
+            );
+        } else {
+            tracing::debug!(%peer, transport = transport_name, "pre-login deadline exceeded");
+        }
     } else {
         tracing::warn!(
             %peer,
@@ -56,6 +92,27 @@ impl Service {
             true
         } else {
             false
+        }
+    }
+
+    /// #77: record a pre-login cap rejection. Per-connection detail
+    /// stays DEBUG, but an aggregated WARN (at most one per 10 s,
+    /// with the suppressed count) makes rate-limit drops visible at
+    /// the default level — before, they existed only as a dashboard
+    /// metrics counter and looked like "no connection arrived".
+    fn log_pre_login_cap(&self, peer: Option<SocketAddr>) {
+        self.metrics.inc_limit_reject("pre_login_cap");
+        match peer {
+            Some(peer) => tracing::debug!(%peer, "pre-login cap reached; closing connection"),
+            None => tracing::debug!("pre-login cap reached; refusing connection"),
+        }
+        if let Some(suppressed) = self.pre_login_cap_log.record() {
+            tracing::warn!(
+                suppressed,
+                pre_login_max_conns = self.cfg.limits.pre_login_max_conns,
+                pre_login_max_conns_per_ip = self.cfg.limits.pre_login_max_conns_per_ip,
+                "pre-login cap reached; closing unauthenticated connections (aggregated, at most one line per 10s)"
+            );
         }
     }
 
@@ -87,15 +144,15 @@ impl Service {
             }
             let Some(permit) = self.pre_login.try_acquire(peer.ip()) else {
                 // #13: over the pre-login cap — close at once, no task.
-                self.metrics.inc_limit_reject("pre_login_cap");
-                tracing::debug!(%peer, "pre-login cap reached; closing connection");
+                self.log_pre_login_cap(Some(peer));
                 drop(stream);
                 continue;
             };
             let svc = Arc::clone(&self);
             tokio::spawn(async move {
+                let svc_log = Arc::clone(&svc);
                 if let Err(e) = svc.handle_tcp_or_websocket(stream, peer, permit).await {
-                    log_connection_error(peer, &e, "tcp/ws");
+                    log_connection_error(peer, &e, "tcp/ws", &svc_log.pre_login_timeout_log);
                 }
             });
         }
@@ -136,7 +193,7 @@ impl Service {
         .await
         .map_err(|_| {
             self.metrics.inc_limit_reject("pre_login_timeout");
-            anyhow!("pre-login deadline exceeded")
+            pre_login_timeout_err()
         })??;
         self.handle_physical(physical, peer, permit).await
     }
@@ -175,7 +232,7 @@ impl Service {
                 _ = sleep(deadline) => {
                     if slot_w.lock().await.is_some() {
                         self.metrics.inc_limit_reject("pre_login_timeout");
-                        return Err(anyhow!("pre-login deadline exceeded"));
+                        return Err(pre_login_timeout_err());
                     }
                     session.await.map_err(|e| yamux_err(e, peer))
                 }
@@ -210,13 +267,13 @@ impl Service {
                 continue;
             }
             let Some(permit) = self.pre_login.try_acquire(peer.ip()) else {
-                self.metrics.inc_limit_reject("pre_login_cap");
-                tracing::debug!(%peer, "pre-login cap reached; closing connection");
+                self.log_pre_login_cap(Some(peer));
                 drop(stream);
                 continue;
             };
             let svc = Arc::clone(&self);
             tokio::spawn(async move {
+                let svc_log = Arc::clone(&svc);
                 let deadline = svc.cfg.limits.pre_login_timeout();
                 let result = async {
                     let stream = timeout(
@@ -230,13 +287,13 @@ impl Service {
                     .await
                     .map_err(|_| {
                         svc.metrics.inc_limit_reject("pre_login_timeout");
-                        anyhow!("pre-login deadline exceeded")
+                        pre_login_timeout_err()
                     })??;
                     svc.handle_physical(stream, peer, permit).await
                 }
                 .await;
                 if let Err(e) = result {
-                    log_connection_error(peer, &e, "kcp");
+                    log_connection_error(peer, &e, "kcp", &svc_log.pre_login_timeout_log);
                 }
             });
         }
@@ -251,11 +308,11 @@ impl Service {
             // The peer address is only known after the handshake, so the
             // accept-time permit is keyed by the unspecified address and
             // re-keyed to the real peer in handle_quic_connection.
-            let Some(permit) = self.pre_login.try_acquire(std::net::IpAddr::V4(
-                std::net::Ipv4Addr::UNSPECIFIED,
-            )) else {
-                self.metrics.inc_limit_reject("pre_login_cap");
-                tracing::debug!("pre-login cap reached; refusing quic handshake");
+            let Some(permit) = self
+                .pre_login
+                .try_acquire(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+            else {
+                self.log_pre_login_cap(None);
                 continue;
             };
             let svc = Arc::clone(&self);
@@ -291,7 +348,7 @@ impl Service {
             return Err(anyhow!("peer {peer} denied by denySrcCidrs"));
         }
         let Some(real) = self.pre_login.try_acquire(peer.ip()) else {
-            self.metrics.inc_limit_reject("pre_login_cap");
+            self.log_pre_login_cap(Some(peer));
             conn.close(0u32.into(), b"pre-login cap reached");
             return Err(anyhow!("pre-login cap reached for {peer}"));
         };
@@ -402,7 +459,7 @@ impl Service {
             Ok(m) => Ok(m),
             Err(msg::MessageReadError::Timeout(_)) => {
                 self.metrics.inc_limit_reject("pre_login_timeout");
-                Err(anyhow!("pre-login deadline exceeded"))
+                Err(pre_login_timeout_err())
             }
             Err(msg::MessageReadError::TooLarge(_)) => {
                 self.metrics.inc_limit_reject("first_message_too_large");
@@ -440,12 +497,14 @@ mod tests {
         let mut cfg = ServerConfig::default();
         cfg.deny_src_cidrs = vec!["127.0.0.1/32".into()];
         let svc = Arc::new(Service::new(cfg).expect("default config"));
-        assert!(svc
-            .denied_by_policy("127.0.0.1:12345".parse().unwrap())
-            .await);
-        assert!(!svc
-            .denied_by_policy("127.0.0.2:12345".parse().unwrap())
-            .await);
+        assert!(
+            svc.denied_by_policy("127.0.0.1:12345".parse().unwrap())
+                .await
+        );
+        assert!(
+            !svc.denied_by_policy("127.0.0.2:12345".parse().unwrap())
+                .await
+        );
     }
 
     /// #64: accepted control streams get TCP_NODELAY. Without it
