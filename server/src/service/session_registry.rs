@@ -17,6 +17,20 @@ use uuid::Uuid;
 /// Only two cases are distinguishable without leaking anything: no
 /// response at all (pre-challenge client) vs a response that matches
 /// no configured token (wrong token, or a tampered bound field).
+/// Typed marker: this rejection already emitted its aggregated WARN
+/// at the site, so the generic connection-error log must not warn
+/// again per stream (that would defeat the aggregation).
+#[derive(Debug)]
+pub(crate) struct AlreadyLoggedRejection(pub(crate) String);
+
+impl std::fmt::Display for AlreadyLoggedRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AlreadyLoggedRejection {}
+
 fn auth_failure_reason(challenge_response: &str) -> &'static str {
     if challenge_response.trim().is_empty() {
         "missing challenge response (pre-challenge client?)"
@@ -398,30 +412,46 @@ impl Service {
             )
         {
             let token_id = control.token_id();
-            tracing::warn!(
+            tracing::debug!(
                 token_id = %token_id.get(..16).unwrap_or(token_id),
                 session_id = %sanitize_for_logging(&nw.session_id),
                 "data conn proof rejected"
             );
-            return Err(anyhow!(
+            if let Some(suppressed) = self.data_proof_log.record() {
+                tracing::warn!(
+                    token_id = %token_id.get(..16).unwrap_or(token_id),
+                    session_id = %sanitize_for_logging(&nw.session_id),
+                    suppressed,
+                    "data conn proof rejected (aggregated, at most one line per 10s)"
+                );
+            }
+            return Err(anyhow::Error::new(AlreadyLoggedRejection(format!(
                 "data conn proof failed for session_id={}",
                 nw.session_id
-            ));
+            ))));
         }
         // #11: a full pool refuses the stream instead of queueing it, so
         // a flood of forged connections cannot block the real client's
         // data connections. The rejected stream is dropped (closed) here.
         if !control.push_data_conn(stream).await {
             let token_id = control.token_id();
-            tracing::warn!(
+            tracing::debug!(
                 token_id = %token_id.get(..16).unwrap_or(token_id),
                 session_id = %sanitize_for_logging(&nw.session_id),
                 "data conn pool full; closing stream"
             );
-            return Err(anyhow!(
+            if let Some(suppressed) = self.data_pool_full_log.record() {
+                tracing::warn!(
+                    token_id = %token_id.get(..16).unwrap_or(token_id),
+                    session_id = %sanitize_for_logging(&nw.session_id),
+                    suppressed,
+                    "data conn pool full; closing stream (aggregated, at most one line per 10s)"
+                );
+            }
+            return Err(anyhow::Error::new(AlreadyLoggedRejection(format!(
                 "data conn pool full for session_id={}",
                 nw.session_id
-            ));
+            ))));
         }
         // #13: proven data connection — release the pre-login slot.
         pre_login.lock().await.take();
