@@ -94,8 +94,42 @@ pub struct Service {
     p2p: Arc<P2pBroker>,
     /// Pre-login connection gate (#13): caps unauthenticated connections.
     pre_login: Arc<PreLoginGate>,
+    /// #77: aggregated WARN throttles for pre-login cap rejections
+    /// (was DEBUG-only, invisible at the default level) and pre-login
+    /// timeouts (was one WARN per connection, floodable by a scan).
+    pre_login_cap_log: orbien_core::ratelimit::AggregatedLogThrottle,
+    pre_login_timeout_log: orbien_core::ratelimit::AggregatedLogThrottle,
     /// #3: process start, for `system/health` uptimeSecs.
     started_at: std::time::Instant,
+}
+
+/// Bind the control listener with a 1024-deep accept backlog (#77).
+/// `TcpListener::bind` hard-codes 128: a burst faster than the accept
+/// loop (port scan, or every client reconnecting at once after a
+/// restart) is dropped by the kernel before accept, leaving no trace
+/// in the log. The kernel caps this at `net.core.somaxconn`.
+async fn bind_control_listener(addr: &str) -> Result<TcpListener> {
+    let addr = tokio::net::lookup_host(addr)
+        .await?
+        .next()
+        .ok_or_else(|| anyhow!("listen address {addr} did not resolve"))?;
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    // mio sets SO_REUSEADDR on Unix only; on Windows it would let
+    // another process hijack the port.
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    if addr.is_ipv6() {
+        // Match tokio/mio: accept IPv4-mapped peers on a v6 listener.
+        let _ = socket.set_only_v6(false);
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    Ok(TcpListener::from_std(socket.into())?)
 }
 
 impl Service {
@@ -186,6 +220,12 @@ impl Service {
                 limits.pre_login_max_conns,
                 limits.pre_login_max_conns_per_ip,
             ),
+            pre_login_cap_log: orbien_core::ratelimit::AggregatedLogThrottle::new(
+                Duration::from_secs(10),
+            ),
+            pre_login_timeout_log: orbien_core::ratelimit::AggregatedLogThrottle::new(
+                Duration::from_secs(10),
+            ),
             started_at: std::time::Instant::now(),
         })
     }
@@ -199,7 +239,7 @@ impl Service {
         let this = Arc::new(self);
 
         let tcp_addr = this.cfg.listen.clone();
-        let tcp_listener = TcpListener::bind(&tcp_addr).await?;
+        let tcp_listener = bind_control_listener(&tcp_addr).await?;
         tracing::info!(
             %tcp_addr,
             ws_path = %this.cfg.transport.ws_path,

@@ -52,10 +52,10 @@ sha2 = { workspace = true }
 oauth2 = { workspace = true }
 http = { workspace = true }
 hex = { workspace = true }
+# #77: control listener with a 1024 accept backlog (tokio hard-codes 128).
+socket2 = { workspace = true }
 
 [dev-dependencies]
-# #68: assert SO_KEEPALIVE on accepted control streams in tests.
-socket2     = { workspace = true }
 tokio       = { workspace = true }
 serde_json  = { workspace = true }
 tower       = { version = "0.5", features = ["util"] }
