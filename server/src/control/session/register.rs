@@ -961,6 +961,8 @@ mod tests {
                 std::sync::Arc::get_mut(&mut control).expect("fresh control is uniquely owned");
             ctl.set_capabilities(vec![orbien_core::msg::CAPABILITY_SOCKS5_UDP_V1.to_string()]);
             let mut policy = crate::access::AccessPolicy {
+                login_policy_tokens: Vec::new(),
+                restrict_to_token_policies: false,
                 proxy_protocol: false,
                 trusted_proxy_cidrs: vec![],
                 deny_src_cidrs: vec![],

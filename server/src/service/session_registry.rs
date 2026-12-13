@@ -63,12 +63,11 @@ impl Service {
         // Login without a valid response is rejected (hard cut for old
         // clients, which send Login immediately without waiting for the
         // Challenge). The timestamp-only digest is gone.
-        let policy_tokens: Vec<&str> = self
-            .cfg
-            .auth
-            .token_policies
+        let access = self.access_policy().await;
+        let policy_tokens: Vec<&str> = access
+            .login_policy_tokens
             .iter()
-            .map(|p| p.token.as_str())
+            .map(String::as_str)
             .collect();
         let Some((token_id, matched_token)) = auth::match_login_response(
             &self.cfg.auth.token,

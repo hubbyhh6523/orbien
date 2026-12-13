@@ -1,9 +1,10 @@
 use anyhow::{bail, Result};
 use orbien_core::auth;
-use orbien_core::net::{try_consume_proxy_protocol, PpConsume, PROXY_PROTOCOL_MAX_HEADER};
 pub use orbien_core::net::Cidr;
+use orbien_core::net::{try_consume_proxy_protocol, PpConsume, PROXY_PROTOCOL_MAX_HEADER};
 use orbien_core::tls::PrefixedStream;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -25,13 +26,29 @@ pub struct TokenAccessPolicy {
     pub max_connections_per_tunnel: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AccessPolicy {
+    /// Configured policy credentials, intentionally omitted from Debug.
+    pub(crate) login_policy_tokens: Vec<String>,
+    /// Once configured, an empty live policy must stay fail-closed until restart.
+    pub(crate) restrict_to_token_policies: bool,
     pub proxy_protocol: bool,
     pub trusted_proxy_cidrs: Vec<Cidr>,
     pub deny_src_cidrs: Vec<Cidr>,
     pub pp_header_timeout: Duration,
     pub token_policies: HashMap<String, TokenAccessPolicy>,
+}
+
+impl fmt::Debug for AccessPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccessPolicy")
+            .field("proxy_protocol", &self.proxy_protocol)
+            .field("trusted_proxy_cidrs", &self.trusted_proxy_cidrs)
+            .field("deny_src_cidrs", &self.deny_src_cidrs)
+            .field("pp_header_timeout", &self.pp_header_timeout)
+            .field("token_policies", &self.token_policies)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AccessPolicy {
@@ -52,6 +69,16 @@ impl AccessPolicy {
                  PROXY protocol headers are ignored until trusted CIDRs are set"
             );
         }
+        let login_policy_tokens = cfg
+            .auth
+            .token_policies
+            .iter()
+            .filter_map(|policy| {
+                let token = policy.token.trim();
+                (!token.is_empty()).then(|| token.to_string())
+            })
+            .collect();
+        let restrict_to_token_policies = !cfg.auth.token_policies.is_empty();
         let mut token_policies = HashMap::new();
         for policy in &cfg.auth.token_policies {
             let token = policy.token.trim();
@@ -111,6 +138,8 @@ impl AccessPolicy {
         }
 
         Ok(Self {
+            login_policy_tokens,
+            restrict_to_token_policies,
             proxy_protocol: cfg.proxy_protocol,
             trusted_proxy_cidrs: trusted,
             deny_src_cidrs: deny,
@@ -152,12 +181,12 @@ impl AccessPolicy {
         remote_port: Option<u16>,
     ) -> Result<()> {
         let Some(policy) = self.token_policies.get(token) else {
-            // Fail-closed: if token policies are configured but this token
-            // is not listed, deny access to prevent allowlist bypass.
-            if !self.token_policies.is_empty() {
+            // Fail-closed: once token-policy mode is enabled, an unlisted
+            // token stays denied even if a reload empties the live map.
+            if self.restrict_to_token_policies {
                 bail!("token is not authorized for proxy registration");
             }
-            // No policies configured at all — allow (backward compatibility).
+            // Token-policy mode was never enabled — allow for compatibility.
             return Ok(());
         };
 
@@ -189,9 +218,9 @@ impl AccessPolicy {
     ///
     /// `domains` are the final names after `build_domains` expansion, so
     /// subdomain prefixes under `rootDomain` are covered too. Rules:
-    /// - no policy for this token and policies configured at all: deny
+    /// - no policy for this token while token-policy mode is enabled: deny
     ///   (fail-closed, same as `authorize_proxy`);
-    /// - no policies configured, or the policy has empty `allowed_domains`:
+    /// - token-policy mode is disabled, or the policy has empty `allowed_domains`:
     ///   only names under `rootDomain`;
     /// - otherwise every domain must match an exact pattern or a
     ///   `*.suffix` pattern in the policy.
@@ -202,13 +231,12 @@ impl AccessPolicy {
         root_domain: &str,
     ) -> Result<()> {
         let root = root_domain.trim().to_ascii_lowercase();
-        let under_root = |d: &str| {
-            !root.is_empty() && (d == root || d.ends_with(&format!(".{root}")))
-        };
+        let under_root =
+            |d: &str| !root.is_empty() && (d == root || d.ends_with(&format!(".{root}")));
         let policy = self.token_policies.get(token);
         match policy {
             None => {
-                if !self.token_policies.is_empty() {
+                if self.restrict_to_token_policies {
                     bail!("token is not authorized for domain registration");
                 }
                 for d in domains {
@@ -423,6 +451,8 @@ mod tests {
 
     fn base_policy() -> AccessPolicy {
         AccessPolicy {
+            login_policy_tokens: Vec::new(),
+            restrict_to_token_policies: false,
             proxy_protocol: false,
             trusted_proxy_cidrs: vec![],
             deny_src_cidrs: vec![],
@@ -440,7 +470,21 @@ mod tests {
     }
 
     #[test]
-    fn authorize_proxy_allows_unknown_token_when_no_policies_configured() {
+    fn empty_live_policy_keeps_explicit_policy_mode_fail_closed() {
+        let policy = AccessPolicy {
+            restrict_to_token_policies: true,
+            ..base_policy()
+        };
+        assert!(policy
+            .authorize_proxy("unknown", "db", "tcp", Some(3306))
+            .is_err());
+        assert!(policy
+            .authorize_domains("unknown", &domains(&["db.example.com"]), "example.com")
+            .is_err());
+    }
+
+    #[test]
+    fn authorize_proxy_allows_unknown_token_when_policy_mode_disabled() {
         // When no token policies are configured, allow all tokens (backward compatibility)
         let p = base_policy();
         assert!(p.authorize_proxy("tok-x", "db", "tcp", Some(3306)).is_ok());
@@ -453,7 +497,9 @@ mod tests {
             allowed_tunnels: hs_str(&["db"]),
             ..Default::default()
         });
-        assert!(p.authorize_proxy("tok-unknown", "db", "tcp", Some(3306)).is_err());
+        assert!(p
+            .authorize_proxy("tok-unknown", "db", "tcp", Some(3306))
+            .is_err());
     }
 
     #[test]
@@ -641,7 +687,12 @@ mod tests {
                 "pattern {bad:?} must be rejected"
             );
         }
-        for good in ["example.com", "*.example.com", "a-b.example-2.com", "EXAMPLE.COM"] {
+        for good in [
+            "example.com",
+            "*.example.com",
+            "a-b.example-2.com",
+            "EXAMPLE.COM",
+        ] {
             let normalized = super::normalize_domain_pattern(good).unwrap();
             assert_eq!(normalized, good.to_ascii_lowercase());
         }
@@ -650,13 +701,16 @@ mod tests {
     #[test]
     fn from_server_config_keys_policies_by_token_id() {
         use orbien_core::config::ServerConfig;
-        let cfg: ServerConfig = toml::from_str(
-            "[[auth.token_policies]]\ntoken = 'tok-a'\nallowed_tunnels = ['db']\n",
-        )
-        .unwrap();
+        let cfg: ServerConfig =
+            toml::from_str("[[auth.token_policies]]\ntoken = 'tok-a'\nallowed_tunnels = ['db']\n")
+                .unwrap();
         let p = AccessPolicy::from_server_config(&cfg).unwrap();
+        assert_eq!(p.login_policy_tokens, vec!["tok-a".to_string()]);
+        assert!(!format!("{p:?}").contains("tok-a"));
         // Looked up by id, never by raw token.
-        assert!(p.authorize_proxy(&token_id("tok-a"), "db", "tcp", None).is_ok());
+        assert!(p
+            .authorize_proxy(&token_id("tok-a"), "db", "tcp", None)
+            .is_ok());
         assert!(p.authorize_proxy("tok-a", "db", "tcp", None).is_err());
     }
 
@@ -727,10 +781,8 @@ mod tests {
     async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (client, server) = tokio::join!(
-            tokio::net::TcpStream::connect(addr),
-            listener.accept()
-        );
+        let (client, server) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
         (client.unwrap(), server.unwrap().0)
     }
 
@@ -782,8 +834,7 @@ mod tests {
         let peer = server.peer_addr().unwrap();
         let src: SocketAddr = "203.0.113.7:1234".parse().unwrap();
         let dst: SocketAddr = "127.0.0.1:80".parse().unwrap();
-        let hdr =
-            orbien_core::net::build_proxy_protocol_header(src, dst, "v2").unwrap();
+        let hdr = orbien_core::net::build_proxy_protocol_header(src, dst, "v2").unwrap();
         client.write_all(&hdr).await.unwrap();
         client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
         let p = policy_15(&[], true, &["127.0.0.1/32"], Duration::from_secs(1));

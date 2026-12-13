@@ -55,8 +55,8 @@ A client's limit is only a *request*: when the client picks the `client` side, o
 [limits]
 # Global bandwidth cap (Mbps) for all tunnels; 0 = unlimited (default).
 maxBandwidthMbps = 8
-# Concurrent-connection cap per TCP tunnel; 0 = unlimited (default).
-maxTcpConnsPerTcpTunnel = 0
+# Concurrent-connection cap per TCP tunnel; 1024 by default, set 0 to disable.
+maxTcpConnsPerTcpTunnel = 1024
 
 [[auth.token_policies]]
 token = "tok-xxx"

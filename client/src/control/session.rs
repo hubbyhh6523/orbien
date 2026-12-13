@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio::time::{interval, sleep};
@@ -70,6 +70,22 @@ const DATA_CONN_BURST: usize = 8;
 /// stream caps. At ~41 KiB idle per connection this is ~42 MiB
 /// worst case, reached only under a genuine visitor flood.
 const MAX_DATA_CONNS: usize = 1024;
+/// Per-session cap for server-triggered asynchronous control work.
+const MAX_CONTROL_MESSAGE_TASKS: usize = 32;
+
+fn try_acquire_control_task(semaphore: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+    semaphore.clone().try_acquire_owned().ok()
+}
+
+fn drain_control_message_tasks(tasks: &mut JoinSet<()>) {
+    while let Some(result) = tasks.try_join_next() {
+        if let Err(error) = result {
+            if !error.is_cancelled() {
+                tracing::warn!(%error, "control message task failed");
+            }
+        }
+    }
+}
 
 /// Outcome of admitting one `ReqDataConn` (#64).
 enum DataConnAdmission {
@@ -163,6 +179,9 @@ pub struct Control {
     connector: Arc<dyn Connector>,
     cancel: CancellationToken,
     data_tasks: Mutex<JoinSet<()>>,
+    control_message_tasks: Arc<Semaphore>,
+    control_tasks: Mutex<JoinSet<()>>,
+    task_limit_closed: std::sync::atomic::AtomicBool,
     /// Data connections currently being established (#13, #64):
     /// claimed at `ReqDataConn`, released when `StartDataConn`
     /// arrives — NOT held for the join lifetime (that was the
@@ -451,6 +470,9 @@ impl Control {
             connector,
             cancel: session_cancel.clone(),
             data_tasks: Mutex::new(JoinSet::new()),
+            control_message_tasks: Arc::new(Semaphore::new(MAX_CONTROL_MESSAGE_TASKS)),
+            control_tasks: Mutex::new(JoinSet::new()),
+            task_limit_closed: std::sync::atomic::AtomicBool::new(false),
             data_conns_establishing: Arc::new(AtomicUsize::new(0)),
             data_conns_total: Arc::new(AtomicUsize::new(0)),
             data_conn_reject_supported,
@@ -597,6 +619,11 @@ impl Control {
             let _ = writer.shutdown().await;
         }
         let mut tasks = self.data_tasks.lock().await;
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        drop(tasks);
+        self.task_limit_closed.store(true, Ordering::Release);
+        let mut tasks = self.control_tasks.lock().await;
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
@@ -1248,13 +1275,23 @@ impl Control {
                     }
                 }
                 Message::PushTunnel(push) => {
-                    // #10: apply on its own task — it waits for the
-                    // registration result, and the reader loop must
-                    // keep pumping control messages meanwhile (the
-                    // result itself arrives here).
+                    let permit = match try_acquire_control_task(&self.control_message_tasks) {
+                        Some(permit) => permit,
+                        None => {
+                            tracing::debug!("dropping PushTunnel: control task limit reached");
+                            continue;
+                        }
+                    };
+                    // Registration waits for a response received by this reader loop.
                     let ctl = Arc::clone(&self);
                     let cancel = self.cancel.clone();
-                    tokio::spawn(async move {
+                    let mut tasks = self.control_tasks.lock().await;
+                    drain_control_message_tasks(&mut tasks);
+                    if self.task_limit_closed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    tasks.spawn(async move {
+                        let _permit = permit;
                         tokio::select! {
                             _ = cancel.cancelled() => {}
                             _ = ctl.apply_push(push) => {}
@@ -1262,14 +1299,23 @@ impl Control {
                     });
                 }
                 Message::P2pInfo(info) => {
-                    // Own task: candidate gathering queries STUN
-                    // (seconds), and the reader loop must keep
-                    // pumping meanwhile. Ordering is safe — the
-                    // broker sends P2pReady only after both sides'
-                    // P2pAddr, which this task sends.
+                    let permit = match try_acquire_control_task(&self.control_message_tasks) {
+                        Some(permit) => permit,
+                        None => {
+                            tracing::debug!("dropping P2pInfo: control task limit reached");
+                            continue;
+                        }
+                    };
+                    // Candidate gathering may query STUN for seconds; keep the reader pumping.
                     let ctl = Arc::clone(&self);
                     let cancel = self.cancel.clone();
-                    tokio::spawn(async move {
+                    let mut tasks = self.control_tasks.lock().await;
+                    drain_control_message_tasks(&mut tasks);
+                    if self.task_limit_closed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    tasks.spawn(async move {
+                        let _permit = permit;
                         tokio::select! {
                             _ = cancel.cancelled() => {}
                             r = ctl.handle_p2p_info(info) => {
@@ -1281,9 +1327,22 @@ impl Control {
                     });
                 }
                 Message::P2pReady(ready) => {
+                    let permit = match try_acquire_control_task(&self.control_message_tasks) {
+                        Some(permit) => permit,
+                        None => {
+                            tracing::debug!("dropping P2pReady: control task limit reached");
+                            continue;
+                        }
+                    };
                     let ctl = Arc::clone(&self);
                     let cancel = self.cancel.clone();
-                    self.data_tasks.lock().await.spawn(async move {
+                    let mut tasks = self.control_tasks.lock().await;
+                    drain_control_message_tasks(&mut tasks);
+                    if self.task_limit_closed.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    tasks.spawn(async move {
+                        let _permit = permit;
                         run_p2p_task_with_cancel(cancel, ctl.handle_p2p_ready(ready)).await;
                     });
                 }
@@ -2632,6 +2691,28 @@ mod tests {
     /// #7: role comes from the broker's responder flag, so the
     /// two copies of one P2pReady select opposite candidate
     /// lists regardless of session ids / addresses.
+    #[test]
+    fn control_message_task_admission_is_bounded_and_releases_permits() {
+        let semaphore = Arc::new(Semaphore::new(2));
+        let first = try_acquire_control_task(&semaphore).expect("first slot");
+        let second = try_acquire_control_task(&semaphore).expect("second slot");
+        assert!(try_acquire_control_task(&semaphore).is_none());
+        drop(first);
+        let third = try_acquire_control_task(&semaphore).expect("released slot");
+        drop(second);
+        drop(third);
+        assert_eq!(semaphore.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn control_message_task_set_reaps_completed_handles() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async {});
+        tokio::task::yield_now().await;
+        drain_control_message_tasks(&mut tasks);
+        assert!(tasks.is_empty(), "completed tasks must not accumulate");
+    }
+
     #[test]
     fn p2p_roles_select_opposite_candidates() {
         let base = P2pReady {

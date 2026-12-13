@@ -109,7 +109,11 @@ pub struct ServerConfig {
     /// `p2p = { service = true }`, so an idle broker is harmless.
     /// Set false to refuse every P2P pairing request outright.
     /// Read at startup; a config reload does not re-apply it.
-    #[serde(default = "default_allow_p2p", rename = "allowP2p", alias = "allow_p2p")]
+    #[serde(
+        default = "default_allow_p2p",
+        rename = "allowP2p",
+        alias = "allow_p2p"
+    )]
     pub allow_p2p: bool,
 
     /// Opt-in log file sink (#70): `[log]`. Absent (the default)
@@ -310,7 +314,7 @@ pub struct LimitsConfig {
 
     /// Operator cap on concurrent connections per TCP tunnel (#5 slice 2).
     /// The effective cap is the minimum of this, the per-token cap,
-    /// and the client's `maxConnections`. 0 = no operator cap.
+    /// and the client's `maxConnections`. Defaults to 1024; set 0 to disable.
     #[serde(
         default = "default_max_tcp_conns_per_tunnel",
         rename = "maxTcpConnsPerTcpTunnel",
@@ -682,11 +686,7 @@ pub struct OidcConfig {
     /// plain HTTP and/or on a private/loopback address — for a
     /// self-hosted IdP on the LAN. Default false: HTTPS + public
     /// targets only (SSRF guardrail).
-    #[serde(
-        default,
-        rename = "allowPrivateIssuer",
-        alias = "allow_private_issuer"
-    )]
+    #[serde(default, rename = "allowPrivateIssuer", alias = "allow_private_issuer")]
     pub allow_private_issuer: bool,
     /// On dashboard logout, also send the browser to the provider's
     /// end-session endpoint (the logout response carries the URL for
@@ -1059,7 +1059,9 @@ impl DashboardConfig {
         // fails fast at startup instead of silently disabling the feature.
         for entry in &self.trusted_proxies {
             crate::net::Cidr::parse(entry).map_err(|e| {
-                anyhow::anyhow!("dashboard.trustedProxies entry {entry:?} is not an IP or CIDR: {e}")
+                anyhow::anyhow!(
+                    "dashboard.trustedProxies entry {entry:?} is not an IP or CIDR: {e}"
+                )
             })?;
         }
         // #3, slice 2: API keys are validated here so a bad key fails
@@ -1097,7 +1099,9 @@ impl DashboardConfig {
                 );
             }
             if oidc.client_id.trim().is_empty() {
-                anyhow::bail!("dashboard.auth.oidc.clientId is required when oidc login is enabled");
+                anyhow::bail!(
+                    "dashboard.auth.oidc.clientId is required when oidc login is enabled"
+                );
             }
             if oidc.client_secret.is_empty() {
                 anyhow::bail!(
@@ -1117,14 +1121,15 @@ impl DashboardConfig {
             if parts.query.is_some() {
                 anyhow::bail!("dashboard.auth.oidc.issuer must not contain a query string");
             }
-            oidc_url_guard(issuer, oidc.allow_private_issuer).map_err(|e| {
-                anyhow::anyhow!("dashboard.auth.oidc.issuer rejected: {e}")
-            })?;
+            oidc_url_guard(issuer, oidc.allow_private_issuer)
+                .map_err(|e| anyhow::anyhow!("dashboard.auth.oidc.issuer rejected: {e}"))?;
         }
         let redirect = oidc.redirect_url.trim();
         if !redirect.is_empty() {
             let parts = parse_http_url(redirect).map_err(|e| {
-                anyhow::anyhow!("dashboard.auth.oidc.redirectUrl {redirect:?} is not a valid URL: {e}")
+                anyhow::anyhow!(
+                    "dashboard.auth.oidc.redirectUrl {redirect:?} is not a valid URL: {e}"
+                )
             })?;
             if parts.path != OIDC_CALLBACK_PATH {
                 anyhow::bail!(
@@ -1163,7 +1168,9 @@ impl DashboardConfig {
                 anyhow::bail!("dashboard.auth.oidc.allowedSubjects contains an empty subject");
             }
             if !subs.insert(sub.to_string()) {
-                anyhow::bail!("dashboard.auth.oidc.allowedSubjects contains duplicate subject {sub:?}");
+                anyhow::bail!(
+                    "dashboard.auth.oidc.allowedSubjects contains duplicate subject {sub:?}"
+                );
             }
         }
         if !(60..=7 * 24 * 3600).contains(&oidc.session_ttl_secs) {
@@ -1193,9 +1200,7 @@ pub fn valid_email_domain(domain: &str) -> bool {
             && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
-            && label
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     })
 }
 
@@ -1655,7 +1660,7 @@ fn default_max_bandwidth() -> f64 {
 }
 
 fn default_max_tcp_conns_per_tunnel() -> usize {
-    0
+    1024
 }
 
 fn default_udp_packet_size() -> usize {
@@ -2013,7 +2018,7 @@ fn is_unspecified_bind(addr: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::dashboard_addr_is_loopback;
-    use super::{ApiKeyConfig, ApiKeyScope, AuthMethod, DashboardConfig};
+    use super::{ApiKeyConfig, ApiKeyScope, AuthMethod, DashboardConfig, LimitsConfig};
 
     fn enabled_dash(api_keys: Vec<ApiKeyConfig>) -> DashboardConfig {
         DashboardConfig {
@@ -2034,6 +2039,13 @@ mod tests {
     }
 
     const LONG_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn tcp_tunnel_connection_cap_defaults_to_bounded_value() {
+        assert_eq!(LimitsConfig::default().max_tcp_conns_per_tcp_tunnel, 1024);
+        let unlimited: LimitsConfig = toml::from_str("maxTcpConnsPerTcpTunnel = 0").unwrap();
+        assert_eq!(unlimited.max_tcp_conns_per_tcp_tunnel, 0);
+    }
 
     #[test]
     fn loopback_detection() {
@@ -2160,7 +2172,8 @@ mod tests {
         .unwrap()
     }
 
-    const OIDC_OK: &str = "issuer = 'https://idp.example.com'\nclientId = 'orbien'\nclientSecret = 's3cret'\n";
+    const OIDC_OK: &str =
+        "issuer = 'https://idp.example.com'\nclientId = 'orbien'\nclientSecret = 's3cret'\n";
 
     #[test]
     fn oidc_config_parses_and_derives_redirect() {
@@ -2191,8 +2204,14 @@ mod tests {
     fn oidc_enabled_requires_complete_config() {
         for (toml_oidc, label) in [
             ("clientId = 'x'\nclientSecret = 'y'\n", "no issuer"),
-            ("issuer = 'https://idp.example.com'\nclientSecret = 'y'\n", "no clientId"),
-            ("issuer = 'https://idp.example.com'\nclientId = 'x'\n", "no clientSecret"),
+            (
+                "issuer = 'https://idp.example.com'\nclientSecret = 'y'\n",
+                "no clientId",
+            ),
+            (
+                "issuer = 'https://idp.example.com'\nclientId = 'x'\n",
+                "no clientSecret",
+            ),
         ] {
             assert!(oidc_dash(toml_oidc).validate().is_err(), "{label}");
         }
@@ -2286,13 +2305,30 @@ mod tests {
     fn host_is_private_matrix() {
         use super::host_is_private;
         for h in [
-            "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.1.1",
-            "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1",
-            "localhost", "foo.localhost", "nas.local", "keycloak",
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "localhost",
+            "foo.localhost",
+            "nas.local",
+            "keycloak",
         ] {
             assert!(host_is_private(h), "{h}");
         }
-        for h in ["8.8.8.8", "1.1.1.1", "idp.example.com", "accounts.google.com"] {
+        for h in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "idp.example.com",
+            "accounts.google.com",
+        ] {
             assert!(!host_is_private(h), "{h}");
         }
     }

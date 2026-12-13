@@ -67,12 +67,11 @@ pub struct ReloadReport {
 
 pub struct Service {
     cfg: ServerConfig,
-    /// #2: the config the last successful reload was diffed against.
-    /// `cfg` is the startup snapshot and is never updated — it is read
-    /// live at runtime for limits, `root_domain`, `proxy_addr` and the
-    /// login token, so swapping it would silently apply more than the
-    /// access policy. Only this baseline moves, on each successful reload.
+    /// #2: last successfully-applied config baseline. Limits,
+    /// `root_domain`, `proxy_addr`, global login token, and auth type
+    /// remain startup-only; policy tokens live in the swappable policy.
     last_applied: RwLock<ServerConfig>,
+    reload_lock: Mutex<()>,
     access: Arc<RwLock<Arc<AccessPolicy>>>,
     /// #3, slice 2: live dashboard API-key store (hash-only), swapped by
     /// config reload like the access policy — `cfg.dashboard.api_keys` is
@@ -224,6 +223,7 @@ impl Service {
         Ok(Self {
             cfg: cfg.clone(),
             last_applied: RwLock::new(cfg),
+            reload_lock: Mutex::new(()),
             access,
             api_keys,
             controls: Arc::new(Mutex::new(HashMap::new())),
@@ -401,7 +401,6 @@ impl Service {
         &self.metrics
     }
 
-    #[allow(dead_code)]
     pub async fn access_policy(&self) -> Arc<AccessPolicy> {
         Arc::clone(&*self.access.read().await)
     }
@@ -458,7 +457,8 @@ impl Service {
     }
 
     pub async fn reload_access_policy(&self, new_cfg: &ServerConfig) -> Result<ReloadReport> {
-        let (new_policy, _) = Self::prepare_config(new_cfg)?;
+        let _reload_guard = self.reload_lock.lock().await;
+        let (mut new_policy, _) = Self::prepare_config(new_cfg)?;
         orbien_core::config::print_config_warnings(&new_cfg.risk_warnings());
 
         let old = self.last_applied.read().await;
@@ -473,13 +473,9 @@ impl Service {
             changed.push("listen".into());
             requires_restart.push("listen".into());
         }
-        // #2: `auth` splits in two. Token policies live in the swapped
-        // `AccessPolicy` and take effect for new registrations; the
-        // shared login token is read from the frozen startup config at
-        // each login (`session_registry`), so changing it (or the auth
-        // type) needs a restart. A mixed change reports `auth` under
-        // `requiresRestart` only — the policy half still took effect,
-        // but the headline is that auth is not fully applied.
+        // #2: policy tokens are swapped with the access policy and affect
+        // new logins immediately; the global login token and auth type
+        // remain startup-only.
         let policies_changed = old.auth.token_policies != new_cfg.auth.token_policies;
         let secret_changed =
             old.auth.auth_type != new_cfg.auth.auth_type || old.auth.token != new_cfg.auth.token;
@@ -572,6 +568,8 @@ impl Service {
         }
         drop(old);
 
+        new_policy.restrict_to_token_policies |=
+            self.access.read().await.restrict_to_token_policies;
         *self.access.write().await = Arc::new(new_policy);
         // #3, slice 2: swap the API-key store with the same reload, so a
         // key added to or removed from the file takes effect immediately.

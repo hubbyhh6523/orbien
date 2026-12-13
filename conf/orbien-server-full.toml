@@ -130,9 +130,10 @@ maxIncomingStreams = 1000
 # Operator bandwidth and TCP connection caps (#5 slice 2). The
 # effective rate is the minimum of maxBandwidthMbps, the per-token
 # cap, and the client's server-side value; a client can never raise
-# it. 0 = no operator cap (default). These apply at startup only.
+# it. 0 = no operator cap (default). Global limits apply at startup only;
+# maxTcpConnsPerTcpTunnel defaults to 1024 (set 0 to disable).
 #maxBandwidthMbps = 8
-#maxTcpConnsPerTcpTunnel = 0
+#maxTcpConnsPerTcpTunnel = 1024
 
 [transport.tls]
 force = true

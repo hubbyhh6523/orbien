@@ -12,8 +12,9 @@ pub fn check_quic_client_crypto(cfg: rustls::ClientConfig) -> anyhow::Result<()>
         .map_err(|e| anyhow::anyhow!("QuicClientConfig: {e}"))
 }
 #[cfg(test)]
-mod yamux_mux_test;
 mod tofu_test;
+#[cfg(test)]
+mod yamux_mux_test;
 
 pub use kcp::{
     accept_kcp, bind_kcp_listener, default_kcp_config, dial_kcp, tune_udp_socket_buffers,
@@ -22,10 +23,9 @@ pub use quic::{build_client_endpoint, build_server_endpoint, quic_bi, QuicBiStre
 pub use stream::{boxed_stream, AsyncStream, DynStream};
 pub use tls::{
     check_and_enable_tls, client_crypto_from_tls_files, client_crypto_insecure, client_enable_tls,
-    is_empty_connection,
-    generate_self_signed_cert, install_ring_provider, load_pem_cert_key,
-    new_client_tls_config, new_client_tls_config_tofu,
-    new_server_tls_config, server_crypto, server_crypto_from_tls_files, ALPN_ORBIEN,
+    generate_self_signed_cert, install_ring_provider, is_empty_connection, load_pem_cert_key,
+    new_client_tls_config, new_client_tls_config_tofu, new_server_tls_config, server_crypto,
+    server_crypto_from_tls_files, ALPN_ORBIEN,
 };
 pub use websocket::{
     accept_websocket, accept_websocket_stream, dial_websocket, dial_websocket_over,

@@ -55,8 +55,8 @@ transport.bandwidthLimitSide = "server"
 [limits]
 # 全局带宽上限（Mbps），所有隧道共用此上限；0 = 不限速（默认）。
 maxBandwidthMbps = 8
-# 每条 TCP 隧道的并发连接上限；0 = 不限（默认）。
-maxTcpConnsPerTcpTunnel = 0
+# 每条 TCP 隧道的并发连接上限；默认 1024，设为 0 可关闭此上限。
+maxTcpConnsPerTcpTunnel = 1024
 
 [[auth.token_policies]]
 token = "tok-xxx"

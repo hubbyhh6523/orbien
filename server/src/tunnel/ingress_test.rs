@@ -78,6 +78,8 @@ fn drain_peer(mut peer: DuplexStream) {
 
 fn access_policy(deny: &[&str]) -> AccessPolicy {
     AccessPolicy {
+        login_policy_tokens: Vec::new(),
+        restrict_to_token_policies: false,
         proxy_protocol: false,
         trusted_proxy_cidrs: vec![],
         deny_src_cidrs: deny.iter().map(|s| Cidr::parse(s).unwrap()).collect(),

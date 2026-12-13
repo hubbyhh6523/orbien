@@ -20,7 +20,8 @@ impl ConfigFile {
         let dir = loop {
             let dir = std::env::temp_dir().join(format!(
                 "orbien-step3-{}-{}",
-                std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             match std::fs::create_dir(&dir) {
                 Ok(()) => break dir,
@@ -102,9 +103,16 @@ async fn assert_unchanged(state: &Arc<DashState>, text: &str, reason: &str) {
     assert!(result["msg"].as_str().unwrap().contains(reason), "{result}");
     let after = state.svc.access_policy().await;
     assert!(Arc::ptr_eq(&before, &after));
-    assert_eq!(config_before, serde_json::to_value(state.svc.cfg()).unwrap());
-    assert!(after.authorize_proxy(&token_id("stable-token"), "db", "tcp", Some(3306)).is_ok());
-    assert!(after.authorize_proxy(&token_id("replacement-token"), "db", "tcp", Some(5432)).is_err());
+    assert_eq!(
+        config_before,
+        serde_json::to_value(state.svc.cfg()).unwrap()
+    );
+    assert!(after
+        .authorize_proxy(&token_id("stable-token"), "db", "tcp", Some(3306))
+        .is_ok());
+    assert!(after
+        .authorize_proxy(&token_id("replacement-token"), "db", "tcp", Some(5432))
+        .is_err());
 }
 
 #[tokio::test]
@@ -124,11 +132,23 @@ async fn reload_api_semantic_policy_and_tls_errors_are_atomic() {
     let (state, _file) = state();
     for (text, reason) in [
         ("httpGwPort = 9527", "must not share a TCP listen"),
-        ("[dashboard]\nport = 8020", "dashboard.user and dashboard.password"),
+        (
+            "[dashboard]\nport = 8020",
+            "dashboard.user and dashboard.password",
+        ),
         ("denySrcCidrs = ['10.0.0.0/99']", "access policy preflight"),
-        ("[transport.tls]\ncertFile = 'missing-cert.pem'\nkeyFile = 'missing-key.pem'", "transport.tls preflight"),
-        ("[[auth.token_policies]]\ntoken = 'x'\nallowed_domains = ['bad_*.com']", "invalid allowed_domains pattern"),
-        ("[[auth.token_policies]]\ntoken = 'dup'\n[[auth.token_policies]]\ntoken = 'dup'", "duplicate token in token_policies"),
+        (
+            "[transport.tls]\ncertFile = 'missing-cert.pem'\nkeyFile = 'missing-key.pem'",
+            "transport.tls preflight",
+        ),
+        (
+            "[[auth.token_policies]]\ntoken = 'x'\nallowed_domains = ['bad_*.com']",
+            "invalid allowed_domains pattern",
+        ),
+        (
+            "[[auth.token_policies]]\ntoken = 'dup'\n[[auth.token_policies]]\ntoken = 'dup'",
+            "duplicate token in token_policies",
+        ),
     ] {
         assert_unchanged(&state, text, reason).await;
     }
@@ -142,11 +162,19 @@ async fn reload_api_missing_file_and_missing_env_are_atomic() {
     let (status, result) = reload(Arc::clone(&state)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
     assert_eq!(result["code"], 422);
-    assert!(result["msg"].as_str().unwrap().contains("failed to read config file"));
+    assert!(result["msg"]
+        .as_str()
+        .unwrap()
+        .contains("failed to read config file"));
     assert!(Arc::ptr_eq(&before, &state.svc.access_policy().await));
     let key = format!("ORBIEN_ISSUE20_UNSET_{}_7C01", std::process::id());
     assert!(std::env::var_os(&key).is_none());
-    assert_unchanged(&state, &format!("rootDomain = '{{{{env.{key}}}}}'"), "is not set").await;
+    assert_unchanged(
+        &state,
+        &format!("rootDomain = '{{{{env.{key}}}}}'"),
+        "is not set",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -172,14 +200,22 @@ allowed_remote_ports = [5432]
     .unwrap();
     let certificate = orbien_core::transport::generate_self_signed_cert("localhost").unwrap();
     let encoder = base64::engine::general_purpose::STANDARD;
-    std::fs::write(dir.join("fixture.crt"), format!(
-        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-        encoder.encode(certificate.certs[0].as_ref())
-    )).unwrap();
-    std::fs::write(dir.join("fixture.key"), format!(
-        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-        encoder.encode(certificate.key.secret_pkcs8_der())
-    )).unwrap();
+    std::fs::write(
+        dir.join("fixture.crt"),
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            encoder.encode(certificate.certs[0].as_ref())
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("fixture.key"),
+        format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            encoder.encode(certificate.key.secret_pkcs8_der())
+        ),
+    )
+    .unwrap();
     let loaded = ServerConfig::load(&file.0).unwrap();
     assert!(loaded.transport.tls.force);
     assert!(std::path::Path::new(&loaded.transport.tls.cert_file).is_absolute());
@@ -187,8 +223,14 @@ allowed_remote_ports = [5432]
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["code"], 200, "{result}");
     let policy = state.svc.access_policy().await;
-    assert!(policy.authorize_proxy(&token_id("next-token"), "db", "tcp", Some(5432)).is_ok());
-    assert!(policy.authorize_proxy(&token_id("stable-token"), "db", "tcp", Some(3306)).is_err());
+    assert!(policy.restrict_to_token_policies);
+    assert_eq!(policy.login_policy_tokens, vec!["next-token".to_string()]);
+    assert!(policy
+        .authorize_proxy(&token_id("next-token"), "db", "tcp", Some(5432))
+        .is_ok());
+    assert!(policy
+        .authorize_proxy(&token_id("stable-token"), "db", "tcp", Some(3306))
+        .is_err());
 }
 
 #[tokio::test]
@@ -214,14 +256,47 @@ async fn reload_api_allowed_domains_accepted() {
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["code"], 200, "{result}");
     let policy = state.svc.access_policy().await;
+    assert!(policy.restrict_to_token_policies);
+    assert_eq!(policy.login_policy_tokens, vec!["dom-token".to_string()]);
     assert!(policy
-        .authorize_domains(&token_id("dom-token"), &["app.example.com".to_string()], "other.test")
+        .authorize_domains(
+            &token_id("dom-token"),
+            &["app.example.com".to_string()],
+            "other.test"
+        )
         .is_ok());
     assert!(policy
-        .authorize_domains(&token_id("dom-token"), &["a.example.org".to_string()], "other.test")
+        .authorize_domains(
+            &token_id("dom-token"),
+            &["a.example.org".to_string()],
+            "other.test"
+        )
         .is_ok());
     assert!(policy
-        .authorize_domains(&token_id("dom-token"), &["evil.com".to_string()], "other.test")
+        .authorize_domains(
+            &token_id("dom-token"),
+            &["evil.com".to_string()],
+            "other.test"
+        )
+        .is_err());
+}
+
+#[tokio::test]
+async fn reload_empty_token_policy_list_remains_fail_closed() {
+    let (state, file) = state();
+    assert!(state.svc.access_policy().await.restrict_to_token_policies);
+    std::fs::write(&file.0, "listen = '127.0.0.1:9527'\n").unwrap();
+    let (status, result) = reload(Arc::clone(&state)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result["data"]["applied"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("auth")));
+    let after = state.svc.access_policy().await;
+    assert!(after.restrict_to_token_policies);
+    assert!(after.login_policy_tokens.is_empty());
+    assert!(after
+        .authorize_proxy(&token_id("stable-token"), "db", "tcp", Some(3306))
         .is_err());
 }
 
@@ -325,10 +400,11 @@ async fn call_bearer(state: Arc<DashState>, req: Request<Body>) -> (StatusCode, 
     let router = routes::router(Arc::clone(&state))
         .layer(middleware::from_fn_with_state(state, auth::auth_middleware));
     let mut req = req;
-    req.extensions_mut().insert(ConnectInfo(std::net::SocketAddr::from((
-        [127, 0, 0, 1],
-        12345,
-    ))));
+    req.extensions_mut()
+        .insert(ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            12345,
+        ))));
     let response = router.oneshot(req).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -397,7 +473,10 @@ async fn reload_api_keys_add_and_remove() {
     // others keep working.
     std::fs::write(
         &file.0,
-        keys_toml(&[("rw", WRITE_KEY, "read-write"), ("extra", EXTRA_KEY, "read")]),
+        keys_toml(&[
+            ("rw", WRITE_KEY, "read-write"),
+            ("extra", EXTRA_KEY, "read"),
+        ]),
     )
     .unwrap();
     let (status, result) = reload_as(state.clone(), WRITE_KEY).await;
@@ -423,7 +502,10 @@ async fn reload_api_keys_bad_key_is_atomic() {
     .unwrap();
     let (status, result) = reload_as(state.clone(), WRITE_KEY).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
-    assert!(result["msg"].as_str().unwrap().contains("too short"), "{result}");
+    assert!(
+        result["msg"].as_str().unwrap().contains("too short"),
+        "{result}"
+    );
     assert_eq!(result["data"]["changed"], json!([]));
     assert_eq!(
         get_as(state.clone(), "/api/v1/system/info", READ_KEY).await,
