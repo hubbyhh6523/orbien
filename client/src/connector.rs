@@ -2,8 +2,8 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use orbien_core::config::ClientConfig;
 use orbien_core::transport::{
-    boxed_stream, client_enable_tls, dial_kcp, dial_websocket, new_client_tls_config_tofu,
-    DynStream, Protocol, QuicSession, YamuxClient, MAX_NUM_STREAMS,
+    boxed_stream, client_enable_tls, dial_kcp, dial_websocket, dial_websocket_over,
+    new_client_tls_config_tofu, DynStream, Protocol, QuicSession, YamuxClient, MAX_NUM_STREAMS,
 };
 use rustls::ClientConfig as RustlsClientConfig;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -137,9 +137,7 @@ pub async fn build_connector(cfg: &ClientConfig) -> Result<Arc<dyn Connector>> {
                 )))
             } else {
                 Ok(Arc::new(WebsocketConnector {
-                    endpoint: cfg.server_endpoint(),
-                    ws_path: cfg.transport.ws_path.clone(),
-                    keepalive: cfg.transport.tcp_keepalive(),
+                    cfg: cfg.clone(),
                     tls,
                 }))
             }
@@ -202,6 +200,14 @@ async fn dial_tcp_tls(cfg: &ClientConfig, tls: &TlsDialOpts) -> Result<DynStream
 }
 
 async fn dial_ws_tls(cfg: &ClientConfig, tls: &TlsDialOpts) -> Result<DynStream> {
+    if cfg.transport.ws_tls {
+        // wss: TLS first, upgrade inside — passes HTTPS ingresses.
+        let stream = TcpStream::connect(cfg.server_endpoint()).await?;
+        orbien_core::net::enable_nodelay(&stream);
+        orbien_core::net::apply_tcp_keepalive(&stream, cfg.transport.tcp_keepalive());
+        let stream = tls.maybe_wrap(boxed_stream(stream)).await?;
+        return dial_websocket_over(stream, &cfg.server_endpoint(), &cfg.transport.ws_path).await;
+    }
     let stream = dial_websocket(
         &cfg.server_endpoint(),
         &cfg.transport.ws_path,
@@ -313,17 +319,14 @@ impl Connector for TcpConnector {
 }
 
 struct WebsocketConnector {
-    endpoint: String,
-    ws_path: String,
-    keepalive: Option<orbien_core::net::TcpKeepaliveSettings>,
+    cfg: ClientConfig,
     tls: TlsDialOpts,
 }
 
 #[async_trait]
 impl Connector for WebsocketConnector {
     async fn open(&self) -> Result<DynStream> {
-        let stream = dial_websocket(&self.endpoint, &self.ws_path, self.keepalive).await?;
-        self.tls.maybe_wrap(stream).await
+        dial_ws_tls(&self.cfg, &self.tls).await
     }
 }
 

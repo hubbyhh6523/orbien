@@ -28,8 +28,8 @@ pub use tls::{
     new_server_tls_config, server_crypto, server_crypto_from_tls_files, ALPN_ORBIEN,
 };
 pub use websocket::{
-    accept_websocket, dial_websocket, is_websocket_http_request, WsByteStream,
-    ORBIEN_WEBSOCKET_PATH,
+    accept_websocket, accept_websocket_stream, dial_websocket, dial_websocket_over,
+    is_websocket_http_request, maybe_upgrade_websocket, WsByteStream, ORBIEN_WEBSOCKET_PATH,
 };
 pub use yamux_mux::{client_session, serve_yamux_session, YamuxClient, MAX_NUM_STREAMS};
 
