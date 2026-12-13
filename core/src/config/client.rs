@@ -352,6 +352,14 @@ pub struct TransportConfig {
     #[serde(default = "default_ws_path", rename = "wsPath", alias = "ws_path")]
     pub ws_path: String,
 
+    /// wss order: TLS first, then the WebSocket upgrade inside
+    /// it — the shape HTTPS/PaaS ingresses (and Cloudflare
+    /// orange-cloud) speak. Default false keeps the historical
+    /// order (plain WS upgrade, TLS inside). Requires
+    /// `transport.tls.enable = true`.
+    #[serde(default, rename = "wsTls", alias = "ws_tls")]
+    pub ws_tls: bool,
+
     #[serde(default)]
     pub quic: QuicOptions,
 
@@ -382,6 +390,7 @@ impl Default for TransportConfig {
             tcp_keepalive_idle: default_tcp_keepalive_idle(),
             tcp_keepalive_interval: default_tcp_keepalive_interval(),
             ws_path: default_ws_path(),
+            ws_tls: false,
             quic: QuicOptions::default(),
             tls: ClientTlsConfig::default(),
             max_yamux_streams: None,
@@ -1136,6 +1145,11 @@ impl ClientConfig {
             self.transport.tcp_keepalive_interval,
             &self.transport.ws_path,
         )?;
+        if self.transport.ws_tls && !self.transport.tls.enable {
+            return Err(anyhow!(
+                "transport.wsTls=true requires transport.tls.enable=true"
+            ));
+        }
         if self.udp_packet_size == 0 || self.udp_packet_size > 65535 {
             return Err(anyhow!(
                 "udpPacketSize out of range: {}",

@@ -197,12 +197,16 @@ impl Service {
                 tracing::debug!(%peer, transport = "tcp", "incoming connection");
                 boxed_stream(stream)
             };
-            transport::check_and_enable_tls(
+            let physical = transport::check_and_enable_tls(
                 physical,
                 Arc::clone(&self.tls_config),
                 self.cfg.transport.tls.force,
             )
-            .await
+            .await?;
+            // wss order (TLS first, upgrade inside) for HTTPS
+            // ingresses; wire-shape negotiation, old orders pass
+            // through with peeked bytes restored.
+            transport::maybe_upgrade_websocket(physical, &self.cfg.transport.ws_path).await
         })
         .await
         .map_err(|_| {
