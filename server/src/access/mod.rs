@@ -463,6 +463,7 @@ mod tests {
 
     fn policy(token_policy: TokenAccessPolicy) -> AccessPolicy {
         let mut policy = base_policy();
+        policy.restrict_to_token_policies = true;
         policy
             .token_policies
             .insert("tok-a".to_string(), token_policy);
