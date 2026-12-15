@@ -220,13 +220,15 @@ fn quic_window_aliases_parse_and_zero_fails_validation() {
 
 #[test]
 fn quic_defaults_are_the_approved_values() {
-    // #13: lowered from 100_000 streams / 32+64+64 MiB windows.
+    // #13: lowered from 100_000 streams / 32+64+64 MiB windows; stream
+    // window later raised 1 -> 4 MiB and conn/send 8 -> 16 MiB so a single
+    // stream is not capped at ~56 Mbps on a 150 ms RTT path.
     let cfg: ServerConfig = toml::from_str("").unwrap();
     let q = &cfg.transport.quic;
     assert_eq!(q.max_incoming_streams, 1_000);
-    assert_eq!(q.stream_recv_window, 1_048_576);
-    assert_eq!(q.conn_recv_window, 8_388_608);
-    assert_eq!(q.send_window, 8_388_608);
+    assert_eq!(q.stream_recv_window, 4_194_304);
+    assert_eq!(q.conn_recv_window, 16_777_216);
+    assert_eq!(q.send_window, 16_777_216);
 }
 
 #[test]

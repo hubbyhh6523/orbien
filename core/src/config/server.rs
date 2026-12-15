@@ -1576,14 +1576,23 @@ fn default_quic_idle() -> u64 {
 fn default_quic_streams() -> u32 {
     1_000
 }
+// QUIC flow-control window defaults. Single-stream throughput is capped at
+// window / RTT, so the previous 1 MiB stream window limited one stream to
+// ~56 Mbps at 150 ms RTT; 4 MiB raises that cap to ~224 Mbps and matches
+// yamux's autotuned per-stream window. The connection window is the total
+// receive budget across streams (16 MiB keeps four full-rate streams fed),
+// and the send window mirrors it. Windows are caps, not preallocations:
+// quinn only buffers data that actually arrives, so the worst case is a
+// peer filling the connection window while the local reader stalls
+// (16 MiB per connection). Lower them in config on memory-tight hosts.
 fn default_quic_stream_recv_window() -> u32 {
-    1024 * 1024
+    4 * 1024 * 1024
 }
 fn default_quic_conn_recv_window() -> u32 {
-    8 * 1024 * 1024
+    16 * 1024 * 1024
 }
 fn default_quic_send_window() -> u64 {
-    8 * 1024 * 1024
+    16 * 1024 * 1024
 }
 fn default_pre_login_timeout() -> u64 {
     10

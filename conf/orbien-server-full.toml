@@ -82,12 +82,13 @@ tcpKeepaliveInterval = 10
 keepalivePeriod = 10
 maxIdleTimeout = 30
 maxIncomingStreams = 1000
-# QUIC flow-control windows in bytes (#13). Lower values bound how much
-# memory one unauthenticated peer can make the server reserve; raise them
-# again for high-bandwidth, high-latency links.
-#streamRecvWindow = 1048576
-#connRecvWindow = 8388608
-#sendWindow = 8388608
+# QUIC flow-control windows in bytes. Single-stream throughput is capped
+# at window / RTT (4 MiB is ~224 Mbps at 150 ms RTT); lower values bound
+# how much memory one peer can make the server buffer on memory-tight
+# hosts. Values below are the defaults; uncomment to override.
+#streamRecvWindow = 4194304
+#connRecvWindow = 16777216
+#sendWindow = 16777216
 
 # Pre-login and visitor resource limits (#13). All values below are the
 # defaults; uncomment to override.

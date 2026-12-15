@@ -120,8 +120,11 @@ keys are rejected. A commented example with these defaults lives in
 
 QUIC defaults changed with the same release: `maxIncomingStreams` 1000
 (was 100000), stream receive window 1 MiB (was 32 MiB), connection receive
-window 8 MiB (was 64 MiB), send window 8 MiB (was 64 MiB). The old values
-are still reachable through `[transport.quic]`. QUIC address validation
+window 8 MiB (was 64 MiB), send window 8 MiB (was 64 MiB). The stream
+window was later raised to 4 MiB and the connection/send windows to
+16 MiB: single-stream throughput is capped at window / RTT, and 1 MiB
+limited one stream to ~56 Mbps at 150 ms RTT. All values are still
+reachable through `[transport.quic]`. QUIC address validation
 (Retry) is not enabled: quinn 0.11 exposes no public switch for it.
 
 Supervisor behavior change: an accept failure (for example EMFILE) no
