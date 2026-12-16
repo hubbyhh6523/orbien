@@ -1,11 +1,12 @@
 use super::counting::{ByteCounter, CountingStream};
 use std::time::{Duration, Instant};
-use tokio::io::{copy_bidirectional_with_sizes, AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::sleep;
 
-// Increased from 256KB to 512KB for better throughput on high-bandwidth links.
-// Each active connection uses 2 × JOIN_BUF bytes; scale down if memory is tight.
-const JOIN_BUF: usize = 512 * 1024;
+// Start small for quiet flows, double after every full read, and retain the
+// previous ceiling for continuously busy flows.
+const JOIN_BUF_INITIAL: usize = 32 * 1024;
+const JOIN_BUF_MAX: usize = 512 * 1024;
 
 /// Bidirectional copy that returns `(a_to_b, b_to_a)` on success, or
 /// propagates the first I/O error encountered.
@@ -73,7 +74,13 @@ where
     let mut a = CountingStream::new(a, ca.clone());
     let mut b = CountingStream::new(b, cb.clone());
 
-    let copy = copy_bidirectional_with_sizes(&mut a, &mut b, JOIN_BUF, JOIN_BUF);
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+    let copy = async {
+        let ab = adaptive_copy(&mut ar, &mut bw);
+        let ba = adaptive_copy(&mut br, &mut aw);
+        tokio::try_join!(ab, ba)
+    };
     tokio::pin!(copy);
     let err = match idle_timeout {
         None => copy.await.err(),
@@ -84,15 +91,11 @@ where
                 tokio::select! {
                     r = &mut copy => break r.err(),
                     _ = sleep(Duration::from_secs(1)) => {
-                        // Every byte is read once from its source side,
-                        // so read counters alone cover both directions.
                         let total = ca.read() + cb.read();
                         if total != last_total {
                             last_total = total;
                             last_progress = Instant::now();
                         } else if last_progress.elapsed() >= idle {
-                            // Dropping `copy` (and the counting streams
-                            // with it) closes both sides.
                             break Some(std::io::Error::new(
                                 std::io::ErrorKind::TimedOut,
                                 "idle timeout",
@@ -104,15 +107,59 @@ where
         }
     };
 
-    let a_to_b = ca.read();
-    let b_to_a = cb.read();
-    (a_to_b, b_to_a, err)
+    (ca.read(), cb.read(), err)
+}
+
+async fn adaptive_copy<R, W>(reader: &mut R, writer: &mut W) -> std::io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut size = JOIN_BUF_INITIAL;
+    let mut buffer = vec![0u8; size];
+    let mut copied = 0u64;
+    loop {
+        let n = reader.read(&mut buffer).await?;
+        if n == 0 {
+            writer.shutdown().await?;
+            return Ok(copied);
+        }
+        writer.write_all(&buffer[..n]).await?;
+        copied += n as u64;
+        if n == size && size < JOIN_BUF_MAX {
+            size = (size * 2).min(JOIN_BUF_MAX);
+            buffer.resize(size, 0);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{duplex, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[tokio::test]
+    async fn adaptive_copy_grows_and_preserves_half_close_and_counts() {
+        let (mut a, mut a_peer) = duplex(64 * 1024);
+        let (mut b, mut b_peer) = duplex(64 * 1024);
+        let joined = tokio::spawn(async move { join(a, b).await });
+        let payload = vec![42u8; 256 * 1024];
+        let expected = payload.clone();
+        let writer = tokio::spawn(async move {
+            a_peer.write_all(&payload).await.unwrap();
+            a_peer.shutdown().await.unwrap();
+        });
+        let mut received = Vec::new();
+        b_peer.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, expected);
+        b_peer.write_all(b"reply").await.unwrap();
+        b_peer.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        a_peer.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"reply");
+        writer.await.unwrap();
+        assert_eq!(joined.await.unwrap().unwrap(), (256 * 1024, 5));
+    }
 
     /// No bytes for the idle window: the join aborts with TimedOut.
     /// The 1 s watchdog tick means the abort lands up to 1 s late.
@@ -120,8 +167,7 @@ mod tests {
     async fn idle_join_aborts_after_silence() {
         let (a, b) = duplex(64);
         let t0 = Instant::now();
-        let (sent, received, err) =
-            join_counted_idle(a, b, Duration::from_millis(300)).await;
+        let (sent, received, err) = join_counted_idle(a, b, Duration::from_millis(300)).await;
         let elapsed = t0.elapsed();
         assert_eq!(sent, 0);
         assert_eq!(received, 0);
@@ -136,9 +182,8 @@ mod tests {
     async fn idle_join_survives_steady_traffic() {
         let (a, mut a_peer) = duplex(64);
         let (b, mut b_peer) = duplex(64);
-        let joined = tokio::spawn(async move {
-            join_counted_idle(a, b, Duration::from_millis(300)).await
-        });
+        let joined =
+            tokio::spawn(async move { join_counted_idle(a, b, Duration::from_millis(300)).await });
         let writer = tokio::spawn(async move {
             for _ in 0..5 {
                 a_peer.write_all(b"x").await.unwrap();

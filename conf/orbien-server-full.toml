@@ -85,9 +85,9 @@ maxIncomingStreams = 1000
 # QUIC flow-control windows in bytes (#13). Lower values bound how much
 # memory one unauthenticated peer can make the server reserve; raise them
 # again for high-bandwidth, high-latency links.
-#streamRecvWindow = 1048576
-#connRecvWindow = 8388608
-#sendWindow = 8388608
+#streamRecvWindow = 4194304
+#connRecvWindow = 16777216
+#sendWindow = 16777216
 
 # Pre-login and visitor resource limits (#13). All values below are the
 # defaults; uncomment to override.
@@ -97,8 +97,8 @@ maxIncomingStreams = 1000
 #firstMessageMaxBytes = 4096
 #preLoginMaxConns = 512
 #preLoginMaxConnsPerIp = 32
-#maxWaitingVisitorsPerTunnel = 32
-#maxOutstandingDataConns = 8
+#maxWaitingVisitorsPerTunnel = 256
+#maxOutstandingDataConns = 32
 #poolIdleTtlSecs = 300
 # UDP visitor caps and packet rate limits (#14). maxUdpVisitorsPerTunnel
 # is the operator cap per tunnel; a client's maxConnections can only

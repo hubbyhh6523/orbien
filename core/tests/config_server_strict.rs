@@ -144,8 +144,8 @@ fn limits_defaults_are_the_approved_values() {
     assert_eq!(l.first_message_max_bytes, 4096);
     assert_eq!(l.pre_login_max_conns, 512);
     assert_eq!(l.pre_login_max_conns_per_ip, 32);
-    assert_eq!(l.max_waiting_visitors_per_tunnel, 32);
-    assert_eq!(l.max_outstanding_data_conns, 8);
+    assert_eq!(l.max_waiting_visitors_per_tunnel, 256);
+    assert_eq!(l.max_outstanding_data_conns, 32);
     assert_eq!(l.pool_idle_ttl_secs, 300);
     assert_eq!(l.max_udp_visitors_per_tunnel, 1024);
     assert_eq!(l.udp_packets_per_sec_per_source, 1000);
@@ -220,13 +220,13 @@ fn quic_window_aliases_parse_and_zero_fails_validation() {
 
 #[test]
 fn quic_defaults_are_the_approved_values() {
-    // #13: lowered from 100_000 streams / 32+64+64 MiB windows.
+    // #13: bounded defaults with a 4 MiB per-stream BDP ceiling.
     let cfg: ServerConfig = toml::from_str("").unwrap();
     let q = &cfg.transport.quic;
     assert_eq!(q.max_incoming_streams, 1_000);
-    assert_eq!(q.stream_recv_window, 1_048_576);
-    assert_eq!(q.conn_recv_window, 8_388_608);
-    assert_eq!(q.send_window, 8_388_608);
+    assert_eq!(q.stream_recv_window, 4_194_304);
+    assert_eq!(q.conn_recv_window, 16_777_216);
+    assert_eq!(q.send_window, 16_777_216);
 }
 
 #[test]
