@@ -59,7 +59,7 @@ use crate::handle::OnTunnelRemote;
 /// whole join lifetime, so the default pool_count=1 locked the
 /// session to 9 concurrent visitors no matter how idle they
 /// were (yamux capacity 256, 3.5% utilised).
-const DATA_CONN_BURST: usize = 8;
+const DATA_CONN_BURST: usize = 32;
 
 /// Hard cap on data connections in existence per session (#64):
 /// pooled idle + visitor-held. The establishment cap alone

@@ -109,20 +109,27 @@ keys are rejected. A commented example with these defaults lives in
   not-yet-logged-in connections the server holds, globally and per client
   IP. Over the cap the connection is closed at once. A successful login
   releases the slot.
-- `maxWaitingVisitorsPerTunnel` (default 32, must be > 0): visitors
+- `maxWaitingVisitorsPerTunnel` (default 256, must be > 0): visitors
   waiting for a data connection on one tunnel. Over the cap a visitor is
-  refused immediately instead of queueing up to 10 s.
-- `maxOutstandingDataConns` (default 8, may be 0): how many `ReqDataConn`
+  refused immediately instead of queueing up to 10 s. Each waiting
+  visitor uses a socket and task; join buffers are allocated only after
+  a data connection is assigned. Deployments with tight memory budgets
+  may configure a lower cap (for example, 128).
+- `maxOutstandingDataConns` (default 32, may be 0): how many `ReqDataConn`
   requests may be outstanding per session above `poolCount`. The client
-  likewise ignores `ReqDataConn` above `poolCount + 8`.
+  likewise ignores `ReqDataConn` above `poolCount + 32`.
 - `poolIdleTtlSecs` (default 300, must be > 0): a pooled data stream idle
   longer than this is dropped instead of being handed to a visitor.
 
-QUIC defaults changed with the same release: `maxIncomingStreams` 1000
-(was 100000), stream receive window 1 MiB (was 32 MiB), connection receive
-window 8 MiB (was 64 MiB), send window 8 MiB (was 64 MiB). The old values
-are still reachable through `[transport.quic]`. QUIC address validation
-(Retry) is not enabled: quinn 0.11 exposes no public switch for it.
+QUIC defaults: `maxIncomingStreams` 1000 (was 100000), stream receive
+window 4 MiB (was 1 MiB), connection receive window 16 MiB (was 8 MiB),
+and send window 16 MiB (was 8 MiB). The larger stream window raises the
+single-stream bandwidth-delay-product ceiling; connection and send windows
+are increased to keep multi-stream transfers from hitting the connection
+cap. These are flow-control maxima, not preallocated buffers, but a stalled
+peer can use more memory. All values remain configurable through
+`[transport.quic]`. QUIC address validation (Retry) is not enabled: quinn
+0.11 exposes no public switch for it.
 
 Supervisor behavior change: an accept failure (for example EMFILE) no
 longer exits the server. The listener logs at most once per 10 s, backs

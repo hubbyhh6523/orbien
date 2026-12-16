@@ -1577,13 +1577,13 @@ fn default_quic_streams() -> u32 {
     1_000
 }
 fn default_quic_stream_recv_window() -> u32 {
-    1024 * 1024
+    4 * 1024 * 1024
 }
 fn default_quic_conn_recv_window() -> u32 {
-    8 * 1024 * 1024
+    16 * 1024 * 1024
 }
 fn default_quic_send_window() -> u64 {
-    8 * 1024 * 1024
+    16 * 1024 * 1024
 }
 fn default_pre_login_timeout() -> u64 {
     10
@@ -1601,10 +1601,10 @@ fn default_pre_login_max_conns_per_ip() -> usize {
     32
 }
 fn default_max_waiting_visitors() -> usize {
-    32
+    256
 }
 fn default_max_outstanding_data_conns() -> usize {
-    8
+    32
 }
 fn default_pool_idle_ttl() -> u64 {
     300
