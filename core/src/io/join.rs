@@ -71,8 +71,8 @@ where
 {
     let ca = ByteCounter::new();
     let cb = ByteCounter::new();
-    let mut a = CountingStream::new(a, ca.clone());
-    let mut b = CountingStream::new(b, cb.clone());
+    let a = CountingStream::new(a, ca.clone());
+    let b = CountingStream::new(b, cb.clone());
 
     let (mut ar, mut aw) = tokio::io::split(a);
     let (mut br, mut bw) = tokio::io::split(b);
