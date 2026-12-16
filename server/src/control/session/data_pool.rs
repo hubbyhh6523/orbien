@@ -1,9 +1,9 @@
 use super::Control;
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use orbien_core::msg::{self, Message, ReqDataConn, ReqDataConnReject, StartDataConn};
 use orbien_core::transport::DynStream;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::time::sleep;
@@ -422,16 +422,16 @@ mod tests {
             .push_data_conn(orbien_core::transport::boxed_stream(duplex(64).0))
             .await;
         let _ = ctl.try_pop_data().await;
-        // The default cap is 32; spawn 33 waiters and assert the count
-        // stops at 32 and the 33rd fails at once instead of waiting 10 s.
+        // The default cap is 256; spawn 257 waiters and assert the count
+        // stops at 256 and the 257th fails at once instead of waiting 10 s.
         let mut handles = Vec::new();
-        for _ in 0..33 {
+        for _ in 0..257 {
             let c = Arc::clone(&ctl);
             handles.push(tokio::spawn(
                 async move { c.get_data_conn("tun").await.is_ok() },
             ));
         }
-        // Poll until all 32 guards registered (spawn scheduling jitter).
+        // Poll until all 256 guards registered (spawn scheduling jitter).
         let mut waiting_n = 0;
         for _ in 0..50 {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -442,11 +442,11 @@ mod tests {
                 .get("tun")
                 .copied()
                 .unwrap_or(0);
-            if waiting_n == 32 {
+            if waiting_n == 256 {
                 break;
             }
         }
-        assert_eq!(waiting_n, 32, "waiting count must stop at the cap");
+        assert_eq!(waiting_n, 256, "waiting count must stop at the cap");
         ctl.shutdown().await;
         let mut oks = 0;
         for h in handles {
@@ -465,20 +465,20 @@ mod tests {
     #[tokio::test]
     async fn request_data_conn_dedup_sends_once() {
         let (ctl, _peer) = test_control(2);
-        // Cap is pool(2) + burst(8) = 10: 12 requests claim at most 10.
-        for _ in 0..12 {
+        // Cap is pool(2) + burst(32) = 34: 36 requests claim at most 34.
+        for _ in 0..36 {
             let _ = ctl.request_data_conn().await;
         }
         assert_eq!(
             ctl.outstanding_claims(),
-            10,
+            34,
             "outstanding requests stop at pool_count + burst"
         );
         // One arrival releases one claim.
         let _ = ctl
             .push_data_conn(orbien_core::transport::boxed_stream(duplex(64).0))
             .await;
-        assert_eq!(ctl.outstanding_claims(), 9);
+        assert_eq!(ctl.outstanding_claims(), 33);
     }
 
     // #24: the visitor wait honors workConnTimeoutSecs instead of
@@ -509,13 +509,13 @@ mod tests {
     async fn dropped_request_claim_expires_and_pool_recovers() {
         let (ctl, mut peer) = test_control(1);
         ctl.data_conn_claim_ttl_ms.store(200, Ordering::SeqCst);
-        // Fill the cap: pool(1) + burst(8) = 9 unanswered claims.
-        for _ in 0..12 {
+        // Fill the cap: pool(1) + burst(32) = 33 unanswered claims.
+        for _ in 0..36 {
             let _ = ctl.request_data_conn().await;
         }
-        assert_eq!(ctl.outstanding_claims(), 9);
-        // Drain the 9 frames the client would have received.
-        for _ in 0..9 {
+        assert_eq!(ctl.outstanding_claims(), 33);
+        // Drain the 33 frames the client would have received.
+        for _ in 0..33 {
             let m = msg::read_msg(&mut peer).await.unwrap();
             assert!(matches!(m, Message::ReqDataConn(_)));
         }
@@ -600,13 +600,13 @@ mod tests {
     async fn wedged_pool_recovers_for_waiting_visitor() {
         let (ctl, mut peer) = test_control(1);
         ctl.data_conn_claim_ttl_ms.store(200, Ordering::SeqCst);
-        for _ in 0..9 {
+        for _ in 0..33 {
             let _ = ctl.request_data_conn().await;
         }
-        for _ in 0..9 {
+        for _ in 0..33 {
             let _ = msg::read_msg(&mut peer).await.unwrap();
         }
-        assert_eq!(ctl.outstanding_claims(), 9, "pool wedged at cap");
+        assert_eq!(ctl.outstanding_claims(), 33, "pool wedged at cap");
         let c = Arc::clone(&ctl);
         let visitor = tokio::spawn(async move { c.get_data_conn("tun").await.is_ok() });
         // The visitor's re-request arrives after claim expiry +
