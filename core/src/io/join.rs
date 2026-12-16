@@ -140,24 +140,24 @@ mod tests {
 
     #[tokio::test]
     async fn adaptive_copy_grows_and_preserves_half_close_and_counts() {
-        let (mut a, mut a_peer) = duplex(64 * 1024);
-        let (mut b, mut b_peer) = duplex(64 * 1024);
+        let (a, mut a_peer) = duplex(64 * 1024);
+        let (b, mut b_peer) = duplex(64 * 1024);
         let joined = tokio::spawn(async move { join(a, b).await });
         let payload = vec![42u8; 256 * 1024];
         let expected = payload.clone();
         let writer = tokio::spawn(async move {
             a_peer.write_all(&payload).await.unwrap();
             a_peer.shutdown().await.unwrap();
+            let mut reply = Vec::new();
+            a_peer.read_to_end(&mut reply).await.unwrap();
+            reply
         });
         let mut received = Vec::new();
         b_peer.read_to_end(&mut received).await.unwrap();
         assert_eq!(received, expected);
         b_peer.write_all(b"reply").await.unwrap();
         b_peer.shutdown().await.unwrap();
-        let mut reply = Vec::new();
-        a_peer.read_to_end(&mut reply).await.unwrap();
-        assert_eq!(reply, b"reply");
-        writer.await.unwrap();
+        assert_eq!(writer.await.unwrap(), b"reply");
         assert_eq!(joined.await.unwrap().unwrap(), (256 * 1024, 5));
     }
 
