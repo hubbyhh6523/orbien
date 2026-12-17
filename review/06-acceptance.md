@@ -42,3 +42,46 @@ done
 - 服务端：同 P2 的 7 项 `udp_forward_*` 测试报 `PermissionDenied`，在 `237d39e` 已复现。不能把所有 14 项归结为同一个原因。
 
 本次未观察到新增失败，但不符合全绿发布条件。请在允许所需网络操作的隔离测试环境复跑未通过的测试，核对完整 Maven 构建、Java 互通及远程 Actions；不能用独立契约测试替代这些步骤。离线脚本还验证了 10 个 JAR 的摘要，模拟损坏缓存时非零退出。未做全套 E2E、生产负载测试或发布。
+
+## 14 项失败复核（`18359f3`，Linux x86_64）
+
+按上面的单线程命令复测两轮（`CARGO_PROFILE_TEST_DEBUG=0 CARGO_NET_OFFLINE=true`），失败名单一致，每轮 693 通过、14 失败、0 忽略，退出码 101。**8 项直接报权限错误，另 6 项的调用路径和回环实验与同一环境限制吻合**。后者不是测试直接返回的权限错误。未改业务代码、断言或超时；仍需在允许 UDP 回环 `send_to` 的主机运行原命令，才能验证这些功能。
+
+独立复现（不依赖 Orbien）：IPv4 和 IPv6 均可绑定，已连接的 `send` 能投递 `ping`，但回显端指定目的地址的 `sendto` 均报 `EPERM`（OS 1）。两端都只用本机回环。
+
+```bash
+python3 - <<'PY'
+import socket
+for family, host in [(socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')]:
+    with socket.socket(family, socket.SOCK_DGRAM) as echo, socket.socket(family, socket.SOCK_DGRAM) as client:
+        echo.bind((host, 0))
+        echo.settimeout(1)
+        client.connect(echo.getsockname())
+        client.send(b'ping')
+        data, peer = echo.recvfrom(16)
+        print(host, 'received', data)
+        try:
+            print('reply bytes:', echo.sendto(data, peer))
+        except OSError as err:
+            print('echo.sendto:', err)
+PY
+```
+
+| 包 | 测试 | 失败点及环境归因 |
+|---|---|---|
+| core | `forged_source_response_is_ignored` | STUN Binding 请求发送即报 `EPERM`，尚未验证响应来源。 |
+| core | `punch_accepts_kcp_segment_from_candidate` | 探针通过 `send_to` 发送；对端须先收到探针才回 KCP 段，5 秒后结果为 `None`。 |
+| core | `punch_loopback_pair` | 双端都依赖探针；`hole_punch.rs:474` 为尝试其他候选而忽略单次发送错误，最终未能双向打通。 |
+| core | `forwarder_caps_sockets_per_visitor` | 已观察到恰好两个来源，失败在回复数 0/2，不是套接字上限。回显端忽略 `send_to` 错误。 |
+| core | `forwarder_works_with_ipv6_local_service` | `::1` 绑定成功，等待回显超时；独立 IPv6 实验复现回包被拒。 |
+| client | `tcp_streams_reach_backend_concurrently` | TCP 流建立前，底层 UDP/KCP 上的握手读取超时，未到并发断言。 |
+| client | `udp_datagrams_exact_and_boundaries_preserved` | 同一 `channel_pair` 握手读取超时，尚未发送边界测试载荷。 |
+| server | `udp_forward_denied_datagram_dropped` | `ingress_test.rs:724` 首包 `EPERM`，未到拒绝规则。 |
+| server | `udp_forward_allowed_datagram_reaches_send_tx` | `:740` 首包 `EPERM`，未到允许转发。 |
+| server | `udp_forward_known_visitor_reply_delivered` | `:836` 访客首包 `EPERM`，未建立访客记录。 |
+| server | `udp_forward_session_cap_enforced` | `:878` 首个访客发送即 `EPERM`，未到会话上限。 |
+| server | `udp_forward_send_error_does_not_kill_writer` | `:910` 正常首包 `EPERM`，并非预期的超大回包错误。 |
+| server | `udp_forward_truncated_datagram_dropped_and_counted` | `:952` 发送 2000 字节测试包即 `EPERM`，未到截断计数。 |
+| server | `udp_forward_rate_limited` | `:979` 首包 `EPERM`，未触发限流。 |
+
+客户端两项均在 `client/tests/p2p_udp_integration.rs:70` 失败。`client/src/control/p2p.rs` 使用 `kcp-tokio 0.7.0` 的 `UdpTransport`；其 `kcp/transport.rs` 调用 `socket.send_to`，`kcp/actor.rs` 只以 trace 记录发送错误，因此上层可能只看到握手超时。
