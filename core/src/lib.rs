@@ -8,6 +8,7 @@ pub mod net;
 pub mod p2p;
 pub mod private_file;
 pub mod ratelimit;
+pub mod timing;
 pub mod tls;
 pub mod transport;
 pub mod udp;

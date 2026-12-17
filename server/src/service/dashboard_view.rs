@@ -18,13 +18,18 @@ pub struct DashboardSnapshot {
 
 impl Service {
     pub async fn dashboard_snapshot(&self) -> DashboardSnapshot {
-        self.build_dashboard(self.metrics.as_ref()).await
+        orbien_core::timing::measure(
+            "dashboard_total",
+            self.build_dashboard(self.metrics.as_ref()),
+        )
+        .await
     }
 
     async fn build_dashboard(&self, metrics: &impl MetricsReader) -> DashboardSnapshot {
         // Freeze membership, not live metrics. Keep only shared references so
         // reading session details never holds either global table lock.
-        let (controls, offline) = self.sessions.snapshot().await;
+        let (controls, offline) =
+            orbien_core::timing::measure("dashboard_members", self.sessions.snapshot()).await;
         // #4, slice 2: reconnect totals per client, for the badge.
         let reconnect_totals = self.reconnect_totals().await;
         let mut clients = Vec::with_capacity(controls.len() + offline.len());

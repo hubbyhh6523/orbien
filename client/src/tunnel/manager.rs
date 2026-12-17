@@ -346,14 +346,16 @@ impl TunnelManager {
                 entry.cfg.name
             ));
         }
-        let local = dial_local(entry, &local_addr).await.map_err(|e| {
-            anyhow!(
-                "dial local {} for tunnel {}: {}",
-                local_addr,
-                entry.cfg.name,
-                e
-            )
-        })?;
+        let local = orbien_core::timing::measure("local_dial", dial_local(entry, &local_addr))
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "dial local {} for tunnel {}: {}",
+                    local_addr,
+                    entry.cfg.name,
+                    e
+                )
+            })?;
         orbien_core::net::enable_nodelay(&local);
         let mut local = local;
 

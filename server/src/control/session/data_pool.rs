@@ -1,9 +1,9 @@
 use super::Control;
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use orbien_core::msg::{self, Message, ReqDataConn, ReqDataConnReject, StartDataConn};
 use orbien_core::transport::DynStream;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::time::sleep;
@@ -135,6 +135,10 @@ impl Control {
     }
 
     pub async fn get_data_conn(self: &Arc<Self>, tunnel_name: &str) -> Result<DynStream> {
+        orbien_core::timing::measure("pool_acquire", self.acquire_data_conn(tunnel_name)).await
+    }
+
+    async fn acquire_data_conn(self: &Arc<Self>, tunnel_name: &str) -> Result<DynStream> {
         if let Some(conn) = self.try_pop_data().await {
             self.spawn_refill().await;
             return Ok(conn);
@@ -310,17 +314,20 @@ impl Control {
         // #72: framed SOCKS5 UDP datagrams, not a visitor stream.
         udp: bool,
     ) -> Result<DynStream> {
-        msg::write_msg(
-            &mut data,
-            &Message::StartDataConn(StartDataConn {
-                tunnel_name: tunnel_name.to_string(),
-                src_addr,
-                src_port,
-                dst_addr,
-                dst_port,
-                error: String::new(),
-                udp,
-            }),
+        orbien_core::timing::measure(
+            "start_data_write",
+            msg::write_msg(
+                &mut data,
+                &Message::StartDataConn(StartDataConn {
+                    tunnel_name: tunnel_name.to_string(),
+                    src_addr,
+                    src_port,
+                    dst_addr,
+                    dst_port,
+                    error: String::new(),
+                    udp,
+                }),
+            ),
         )
         .await?;
         Ok(data)
