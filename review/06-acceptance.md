@@ -49,22 +49,10 @@ done
 
 独立复现（不依赖 Orbien）：IPv4 和 IPv6 均可绑定，已连接的 `send` 能投递 `ping`，但回显端指定目的地址的 `sendto` 均报 `EPERM`（OS 1）。两端都只用本机回环。
 
+在仓库根目录执行下列命令（Python 3、Cargo）。脚本先独立探测回环，再精确复测下表 14 项；探针失败不会跳过 Rust 测试。仅当双栈探针、Cargo 和全部 14 项都通过时退出码为 0。测试改名或平台条件导致缺项也不会误报全绿。此入口不替代上面的全量测试。
+
 ```bash
-python3 - <<'PY'
-import socket
-for family, host in [(socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')]:
-    with socket.socket(family, socket.SOCK_DGRAM) as echo, socket.socket(family, socket.SOCK_DGRAM) as client:
-        echo.bind((host, 0))
-        echo.settimeout(1)
-        client.connect(echo.getsockname())
-        client.send(b'ping')
-        data, peer = echo.recvfrom(16)
-        print(host, 'received', data)
-        try:
-            print('reply bytes:', echo.sendto(data, peer))
-        except OSError as err:
-            print('echo.sendto:', err)
-PY
+python3 scripts/test-udp.py
 ```
 
 | 包 | 测试 | 失败点及环境归因 |
