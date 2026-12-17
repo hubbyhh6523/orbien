@@ -73,3 +73,9 @@ python3 scripts/test-udp.py
 | server | `udp_forward_rate_limited` | `:979` 首包 `EPERM`，未触发限流。 |
 
 客户端两项均在 `client/tests/p2p_udp_integration.rs:70` 失败。`client/src/control/p2p.rs` 使用 `kcp-tokio 0.7.0` 的 `UdpTransport`；其 `kcp/transport.rs` 调用 `socket.send_to`，`kcp/actor.rs` 只以 trace 记录发送错误，因此上层可能只看到握手超时。
+
+### GitHub Actions 交叉验证（`18359f3`）
+
+[CI 首轮](https://github.com/hubbyhh6523/orbien/actions/runs/49998937720/attempts/1) 的 [Ubuntu 任务](https://github.com/hubbyhh6523/orbien/actions/runs/49998937720/job/154120254398) 执行 `cargo test --workspace --locked`：707 通过、0 失败、0 忽略。用本地 `scripts/test-udp.py` 的清单逐名核对任务日志，上表 14 项全部为 `ok`。该提交与本地复核版本的 Rust 代码相同；CI 没有运行本地新增脚本。
+
+这不是跨平台全绿。首轮 [Windows](https://github.com/hubbyhh6523/orbien/actions/runs/49998937720/job/154120254617) 的 `tcp_streams_reach_backend_concurrently` 已完成握手，在 `client/tests/p2p_udp_integration.rs:108` 等待流 2 的数据超时，不同于本机第 70 行的握手失败。[macOS](https://github.com/hubbyhh6523/orbien/actions/runs/49998937720/job/154120254406) 的 `real_tcp_prefetched_and_streamed_pipeline_boundaries` 在 `core/tests/http_forward_tcp.rs:112` 读取响应时遇到 `ConnectionReset`，不属于上述 14 项。
