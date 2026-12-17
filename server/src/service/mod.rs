@@ -4,7 +4,10 @@ mod ingress;
 mod p2p_broker;
 mod pre_login;
 mod reconnects;
+mod runtime_config;
 mod session_registry;
+use runtime_config::RuntimeConfig;
+use session_registry::SessionRegistry;
 
 pub(crate) use reconnects::{ReconnectEvent, ReconnectReason};
 
@@ -23,7 +26,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinSet;
 
 #[allow(unused_imports)]
@@ -67,18 +70,8 @@ pub struct ReloadReport {
 
 pub struct Service {
     cfg: ServerConfig,
-    /// #2: last successfully-applied config baseline. Limits,
-    /// `root_domain`, `proxy_addr`, global login token, and auth type
-    /// remain startup-only; policy tokens live in the swappable policy.
-    last_applied: RwLock<ServerConfig>,
-    reload_lock: Mutex<()>,
-    access: Arc<RwLock<Arc<AccessPolicy>>>,
-    /// #3, slice 2: live dashboard API-key store (hash-only), swapped by
-    /// config reload like the access policy — `cfg.dashboard.api_keys` is
-    /// the startup snapshot, this is the live truth.
-    api_keys: Arc<RwLock<Arc<ApiKeyStore>>>,
-    controls: Arc<Mutex<HashMap<String, Arc<Control>>>>,
-    offline_clients: Arc<Mutex<HashMap<String, OfflineClientRecord>>>,
+    runtime: RuntimeConfig,
+    sessions: SessionRegistry,
     /// #4, slice 2: per-client reconnect history (last 100 events each).
     reconnects: Arc<Mutex<reconnects::ReconnectHistory>>,
     http_gw: Option<Arc<HttpGw>>,
@@ -161,11 +154,7 @@ impl Service {
             proxy_protocol_trusted_cidrs = policy.trusted_proxy_cidrs.len(),
             "access policy: denySrcCidrs applies to tcp/udp/tcpmux tunnels, the control port and the http/https gateways; PROXY protocol applies to the tcp/tcpmux/http/https gateways only (not the control port, not udp); the dashboard keeps its own auth"
         );
-        let access = Arc::new(RwLock::new(Arc::new(policy)));
-        // #3, slice 2: hash-only API-key store, live-swapped by reload.
-        let api_keys = Arc::new(RwLock::new(Arc::new(ApiKeyStore::from_config(
-            &cfg.dashboard.api_keys,
-        ))));
+        let runtime = RuntimeConfig::new(&cfg, policy);
         if !cfg.dashboard.api_keys.is_empty() {
             tracing::info!(
                 api_keys = cfg.dashboard.api_keys.len(),
@@ -198,7 +187,7 @@ impl Service {
         // not re-apply them (same as the HTTP gateway).
         let tcp_mux = Arc::new(TcpMux::new(
             cfg.proxy_addr.clone(),
-            Arc::clone(&access),
+            runtime.shared_access(),
             &cfg.limits,
         ));
         let tls = &cfg.transport.tls;
@@ -221,13 +210,9 @@ impl Service {
             crate::metrics::persist::load_into(&metrics, path);
         }
         Ok(Self {
-            cfg: cfg.clone(),
-            last_applied: RwLock::new(cfg),
-            reload_lock: Mutex::new(()),
-            access,
-            api_keys,
-            controls: Arc::new(Mutex::new(HashMap::new())),
-            offline_clients: Arc::new(Mutex::new(HashMap::new())),
+            cfg,
+            runtime,
+            sessions: SessionRegistry::default(),
             reconnects: Arc::new(Mutex::new(reconnects::ReconnectHistory::new())),
             http_gw,
             https_gw,
@@ -303,7 +288,7 @@ impl Service {
             let bind = this.cfg.proxy_addr.clone();
             let port = this.cfg.http_gw_port;
             let gw = Arc::clone(gw);
-            let access = Arc::clone(&this.access);
+            let access = this.runtime.shared_access();
             let shutdown = Arc::clone(&gw_shutdown);
             set.spawn(async move { run_http_gw_listener(bind, port, gw, access, shutdown).await });
         }
@@ -312,7 +297,7 @@ impl Service {
             let bind = this.cfg.proxy_addr.clone();
             let port = this.cfg.https_gw_port;
             let gw = Arc::clone(gw);
-            let access = Arc::clone(&this.access);
+            let access = this.runtime.shared_access();
             let shutdown = Arc::clone(&gw_shutdown);
             let metrics = Arc::clone(&this.metrics);
             set.spawn(async move {
@@ -402,12 +387,12 @@ impl Service {
     }
 
     pub async fn access_policy(&self) -> Arc<AccessPolicy> {
-        Arc::clone(&*self.access.read().await)
+        self.runtime.access_policy().await
     }
 
     /// #3, slice 2: current dashboard API-key store (hash-only).
     pub async fn api_key_store(&self) -> Arc<ApiKeyStore> {
-        Arc::clone(&*self.api_keys.read().await)
+        self.runtime.api_key_store().await
     }
 
     fn transport_bind_addr(cfg: &ServerConfig, port: u16) -> Result<SocketAddr> {
@@ -457,165 +442,11 @@ impl Service {
     }
 
     pub async fn reload_access_policy(&self, new_cfg: &ServerConfig) -> Result<ReloadReport> {
-        let _reload_guard = self.reload_lock.lock().await;
-        let (mut new_policy, _) = Self::prepare_config(new_cfg)?;
-        orbien_core::config::print_config_warnings(&new_cfg.risk_warnings());
-
-        let old = self.last_applied.read().await;
-        let mut changed: Vec<String> = Vec::new();
-        let mut applied: Vec<String> = Vec::new();
-        let mut requires_restart: Vec<String> = Vec::new();
-        // #2: one bucket per top-level key, in a fixed order so the
-        // response is stable. `applied` is only what the live swap
-        // actually changes; everything else needs a restart to take
-        // effect and must not be claimed as applied.
-        if old.listen != new_cfg.listen {
-            changed.push("listen".into());
-            requires_restart.push("listen".into());
-        }
-        // #2: policy tokens are swapped with the access policy and affect
-        // new logins immediately; the global login token and auth type
-        // remain startup-only.
-        let policies_changed = old.auth.token_policies != new_cfg.auth.token_policies;
-        let secret_changed =
-            old.auth.auth_type != new_cfg.auth.auth_type || old.auth.token != new_cfg.auth.token;
-        if policies_changed || secret_changed {
-            changed.push("auth".into());
-            if secret_changed {
-                requires_restart.push("auth".into());
-            } else {
-                applied.push("auth".into());
-            }
-        }
-        // #2: the deny/PROXY settings live in the swapped `AccessPolicy`
-        // too, but were never reported at all — a reload changing only
-        // `denySrcCidrs` used to answer `changed: []`.
-        if old.deny_src_cidrs != new_cfg.deny_src_cidrs
-            || old.proxy_protocol != new_cfg.proxy_protocol
-            || old.proxy_protocol_trusted_cidrs != new_cfg.proxy_protocol_trusted_cidrs
-            || old.proxy_protocol_timeout_secs != new_cfg.proxy_protocol_timeout_secs
-        {
-            changed.push("accessPolicy".into());
-            applied.push("accessPolicy".into());
-        }
-        if old.http_gw_port != new_cfg.http_gw_port
-            || old.https_gw_port != new_cfg.https_gw_port
-            || old.http_gw_enabled() != new_cfg.http_gw_enabled()
-        {
-            changed.push("gateway".into());
-            requires_restart.push("gateway".into());
-        }
-        if old.root_domain != new_cfg.root_domain {
-            changed.push("root_domain".into());
-            requires_restart.push("root_domain".into());
-        }
-        if old.quic_port != new_cfg.quic_port || old.kcp_port != new_cfg.kcp_port {
-            changed.push("transport_ports".into());
-            requires_restart.push("transport_ports".into());
-        }
-        // #2: dashboard settings other than the API keys are not
-        // live-swapped (compare with the keys blanked out so a
-        // keys-only change does not also report `dashboard`).
-        let mut old_dash = old.dashboard.clone();
-        old_dash.api_keys.clear();
-        let mut new_dash = new_cfg.dashboard.clone();
-        new_dash.api_keys.clear();
-        if old_dash != new_dash {
-            changed.push("dashboard".into());
-            requires_restart.push("dashboard".into());
-        }
-        if old.transport != new_cfg.transport {
-            changed.push("transport".into());
-            requires_restart.push("transport".into());
-        }
-        if old.limits != new_cfg.limits {
-            changed.push("limits".into());
-            requires_restart.push("limits".into());
-        }
-        // #70: the log file sink is installed once at startup from
-        // the frozen config; a reload cannot move or resize it.
-        if old.log != new_cfg.log {
-            changed.push("log".into());
-            requires_restart.push("log".into());
-        }
-        if old.proxy_addr != new_cfg.proxy_addr {
-            changed.push("proxyAddr".into());
-            requires_restart.push("proxyAddr".into());
-        }
-        if old.udp_packet_size != new_cfg.udp_packet_size {
-            changed.push("udpPacketSize".into());
-            requires_restart.push("udpPacketSize".into());
-        }
-        if old.single_client_per_user != new_cfg.single_client_per_user {
-            changed.push("singleClientPerUser".into());
-            requires_restart.push("singleClientPerUser".into());
-        }
-        if old.ctrl_heartbeat_interval_secs != new_cfg.ctrl_heartbeat_interval_secs {
-            changed.push("ctrlHeartbeatIntervalSecs".into());
-            requires_restart.push("ctrlHeartbeatIntervalSecs".into());
-        }
-        if old.ctrl_heartbeat_timeout_secs != new_cfg.ctrl_heartbeat_timeout_secs {
-            changed.push("ctrlHeartbeatTimeoutSecs".into());
-            requires_restart.push("ctrlHeartbeatTimeoutSecs".into());
-        }
-        if old.udp_work_read_secs != new_cfg.udp_work_read_secs {
-            changed.push("udpWorkReadSecs".into());
-            requires_restart.push("udpWorkReadSecs".into());
-        }
-        if old.work_conn_timeout_secs != new_cfg.work_conn_timeout_secs {
-            changed.push("workConnTimeoutSecs".into());
-            requires_restart.push("workConnTimeoutSecs".into());
-        }
-        drop(old);
-
-        new_policy.restrict_to_token_policies |=
-            self.access.read().await.restrict_to_token_policies;
-        *self.access.write().await = Arc::new(new_policy);
-        // #3, slice 2: swap the API-key store with the same reload, so a
-        // key added to or removed from the file takes effect immediately.
-        // Validation already ran in `prepare_config`, so a bad key fails
-        // the whole reload before either store is touched.
-        let new_keys = Arc::new(ApiKeyStore::from_config(&new_cfg.dashboard.api_keys));
-        if self.api_key_store().await.fingerprint() != new_keys.fingerprint() {
-            changed.push("apiKeys".into());
-            applied.push("apiKeys".into());
-        }
-        *self.api_keys.write().await = new_keys;
-        // #2: the baseline moves only on success, so two reloads in a
-        // row compare against the last applied config, not the startup
-        // one — and a failed reload leaves it (and the live policy)
-        // untouched.
-        *self.last_applied.write().await = new_cfg.clone();
-        tracing::info!(changed = ?changed, "access policy reloaded");
-        Ok(ReloadReport {
-            changed,
-            applied,
-            requires_restart,
-        })
+        self.runtime.reload(new_cfg).await
     }
 
-    /// Offline client records are capped and expire (#11): at most
-    /// `MAX_TRACKED_CLIENTS` records, each kept for `OFFLINE_TTL`.
-    /// Expired and oldest records are dropped on insert; there is no
-    /// background cleanup task.
     pub(crate) async fn record_offline(&self, record: OfflineClientRecord) {
-        let mut offline = self.offline_clients.lock().await;
-        let now = SystemTime::now();
-        offline.retain(|_, r| {
-            now.duration_since(r.disconnected_at)
-                .unwrap_or(Duration::ZERO)
-                < OFFLINE_TTL
-        });
-        if offline.len() >= MAX_TRACKED_CLIENTS {
-            if let Some(oldest) = offline
-                .iter()
-                .min_by_key(|(_, r)| r.disconnected_at)
-                .map(|(k, _)| k.clone())
-            {
-                offline.remove(&oldest);
-            }
-        }
-        offline.insert(record.session_id.clone(), record);
+        self.sessions.record_offline(record).await;
     }
 
     /// #4, slice 2: record one ended session in the reconnect history.
@@ -655,18 +486,11 @@ impl Service {
     /// online now, or retained as an offline record? The reconnects
     /// endpoint 404s for anything else, like `get_client`.
     pub(crate) async fn client_known(&self, session_id: &str) -> bool {
-        if self.controls.lock().await.contains_key(session_id) {
-            return true;
-        }
-        self.offline_clients.lock().await.contains_key(session_id)
+        self.sessions.known(session_id).await
     }
 
     pub async fn kick_client(&self, session_id: &str) -> Result<()> {
-        let control = {
-            let mut map = self.controls.lock().await;
-            map.remove(session_id)
-        };
-        match control {
+        match self.sessions.take(session_id).await {
             Some(c) => {
                 // #4: capture the tunnel list before the kick ends the
                 // session and drains its manager.
@@ -707,11 +531,7 @@ impl Service {
         &self,
         proxy_name: &str,
     ) -> Result<(String, crate::tunnel::TunnelOrigin)> {
-        let controls: Vec<Arc<Control>> = {
-            let map = self.controls.lock().await;
-            map.values().cloned().collect()
-        };
-        for ctrl in controls {
+        for ctrl in self.sessions.online_snapshot().await {
             if let Some(origin) = ctrl.tunnel_origin(proxy_name).await {
                 if ctrl.kick_tunnel(proxy_name).await {
                     return Ok((ctrl.session_id.clone(), origin));
@@ -743,7 +563,7 @@ impl Service {
     /// Look up a live `Control` by session ID.  Returns `None` if the session
     /// is not currently connected.
     pub(crate) async fn control_by_session(&self, session_id: &str) -> Option<Arc<Control>> {
-        self.controls.lock().await.get(session_id).cloned()
+        self.sessions.get(session_id).await
     }
 
     /// Handle an incoming `P2pReq` from `initiator_ctrl`.
@@ -817,6 +637,26 @@ impl Service {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn reload_baseline_advances_only_on_success_without_changing_startup() {
+        let svc = Service::new(ServerConfig::default()).unwrap();
+        let startup = svc.cfg().listen.clone();
+        let mut candidate = svc.cfg().clone();
+        candidate.listen = "127.0.0.1:39123".into();
+        let report = svc.reload_access_policy(&candidate).await.unwrap();
+        assert_eq!(report.requires_restart, ["listen"]);
+        assert!(report.applied.is_empty());
+        let mut invalid = candidate.clone();
+        invalid.listen = startup.clone();
+        invalid.deny_src_cidrs = vec!["not-a-cidr".into()];
+        assert!(svc.reload_access_policy(&invalid).await.is_err());
+        assert_eq!(
+            svc.reload_access_policy(&candidate).await.unwrap(),
+            ReloadReport::default()
+        );
+        assert_eq!(svc.cfg().listen, startup);
+    }
+
     fn record(id: &str) -> OfflineClientRecord {
         OfflineClientRecord {
             session_id: id.into(),
@@ -832,6 +672,63 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn dashboard_releases_client_tables_before_reading_reconnects() {
+        let svc = Service::new(ServerConfig::default()).unwrap();
+        svc.record_offline(record("before")).await;
+        let history = svc.reconnects.lock().await;
+        let snapshot = svc.dashboard_snapshot();
+        tokio::pin!(snapshot);
+        // Poll up to the blocked history read without sleeping or spawning.
+        tokio::select! {
+            biased;
+            _ = &mut snapshot => panic!("history is still locked"),
+            _ = std::future::ready(()) => {}
+        }
+        // A single poll must suffice: neither table may still be locked.
+        let (after, _peer) = crate::control::test_control("before");
+        tokio::select! {
+            biased;
+            old = svc.sessions.install(after) => assert!(old.is_none()),
+            _ = std::future::ready(()) => panic!("client table held"),
+        }
+        drop(history);
+        let view = snapshot.await;
+        assert_eq!(view.total_client_counts, 1);
+        assert_eq!(view.clients[0].session_id, "before");
+        assert_eq!(view.clients[0].status, "offline");
+        assert_eq!(svc.dashboard_snapshot().await.clients[0].status, "online");
+    }
+
+    #[tokio::test]
+    async fn replaced_session_cannot_retire_its_successor() {
+        let sessions = SessionRegistry::default();
+        let (old, _first) = crate::control::test_control("same");
+        let (new, _second) = crate::control::test_control("same");
+        assert!(sessions.install(old.clone()).await.is_none());
+        let replaced = sessions.install(new.clone()).await.unwrap();
+        assert!(Arc::ptr_eq(&replaced, &old));
+        assert!(!sessions.retire(&old).await);
+        assert!(Arc::ptr_eq(&sessions.get("same").await.unwrap(), &new));
+        assert!(sessions.retire(&new).await);
+        assert!(!sessions.known("same").await);
+    }
+
+    #[tokio::test]
+    async fn dashboard_prefers_online_session_over_late_offline_record() {
+        let svc = Service::new(ServerConfig::default()).unwrap();
+        let (current, _peer) = crate::control::test_control("same");
+        svc.sessions.install(current).await;
+        svc.record_offline(record("same")).await;
+        svc.record_offline(record("other")).await;
+        let view = svc.dashboard_snapshot().await;
+        assert_eq!(view.clients.len(), 2);
+        assert_eq!(view.clients[0].session_id, "same");
+        assert_eq!(view.clients[0].status, "online");
+        assert_eq!(view.clients[1].session_id, "other");
+        assert_eq!(view.clients[1].status, "offline");
+    }
+
     /// Step 5: offline records are capped at 1000 (oldest dropped) and
     /// records older than 24h expire on insert.
     #[tokio::test]
@@ -843,16 +740,15 @@ mod tests {
         for i in 0..(MAX_TRACKED_CLIENTS + 1) {
             svc.record_offline(record(&format!("s{i:04}"))).await;
         }
-        let offline = svc.offline_clients.lock().await;
+        let (_, offline) = svc.sessions.snapshot().await;
+        let offline: std::collections::HashSet<_> =
+            offline.iter().map(|r| r.session_id.as_str()).collect();
         assert_eq!(offline.len(), MAX_TRACKED_CLIENTS);
+        assert!(!offline.contains("stale"), "expired record must be gone");
         assert!(
-            !offline.contains_key("stale"),
-            "expired record must be gone"
-        );
-        assert!(
-            !offline.contains_key("s0000"),
+            !offline.contains("s0000"),
             "oldest record must be dropped at the cap"
         );
-        assert!(offline.contains_key(&format!("s{MAX_TRACKED_CLIENTS:04}")));
+        assert!(offline.contains(format!("s{MAX_TRACKED_CLIENTS:04}").as_str()));
     }
 }

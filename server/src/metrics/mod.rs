@@ -10,6 +10,7 @@ mod traits;
 pub use mem::{
     ConnRecord, MemMetrics, ServerSnapshot, TrafficWindow, TunnelSnapshot, TunnelTrafficHistory,
 };
+pub(crate) use traits::MetricsReader;
 pub use traits::ServerMetrics;
 
 /// Clock used by the metrics registry (#5). Production code reads

@@ -1,4 +1,5 @@
 use super::{pre_login::PreLoginSlot, OfflineClientRecord, ReconnectReason, Service};
+use super::{MAX_TRACKED_CLIENTS, OFFLINE_TTL};
 use crate::control::{validate, Control, P2pHandler};
 use crate::metrics::ServerMetrics;
 use crate::sanitize::sanitize_for_logging;
@@ -8,10 +9,96 @@ use orbien_core::msg::{self, Login, LoginResp, Message, NewDataConn};
 use orbien_core::transport::DynStream;
 use orbien_core::VERSION;
 use rand::RngExt;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+use tokio::sync::Mutex;
 use uuid::Uuid;
+
+/// Owns client membership only. Session I/O and shutdown stay outside these locks.
+#[derive(Default)]
+pub(super) struct SessionRegistry {
+    online: Mutex<HashMap<String, Arc<Control>>>,
+    offline: Mutex<HashMap<String, Arc<OfflineClientRecord>>>,
+}
+
+impl SessionRegistry {
+    pub(super) async fn install(&self, control: Arc<Control>) -> Option<Arc<Control>> {
+        let id = control.session_id.clone();
+        self.offline.lock().await.remove(&id);
+        self.online.lock().await.insert(id, control)
+    }
+
+    /// Return whether the caller should record an offline summary. A kick may
+    /// already have removed the entry; never remove a replacement instance.
+    pub(super) async fn retire(&self, control: &Arc<Control>) -> bool {
+        let mut online = self.online.lock().await;
+        let id = &control.session_id;
+        if online
+            .get(id)
+            .is_some_and(|current| !Arc::ptr_eq(current, control))
+        {
+            return false;
+        }
+        online.remove(id);
+        true
+    }
+
+    pub(super) async fn get(&self, id: &str) -> Option<Arc<Control>> {
+        self.online.lock().await.get(id).cloned()
+    }
+
+    pub(super) async fn take(&self, id: &str) -> Option<Arc<Control>> {
+        self.online.lock().await.remove(id)
+    }
+
+    pub(super) async fn known(&self, id: &str) -> bool {
+        if self.online.lock().await.contains_key(id) {
+            return true;
+        }
+        self.offline.lock().await.contains_key(id)
+    }
+
+    pub(super) async fn online_snapshot(&self) -> Vec<Arc<Control>> {
+        self.online.lock().await.values().cloned().collect()
+    }
+
+    pub(super) async fn snapshot(&self) -> (Vec<Arc<Control>>, Vec<Arc<OfflineClientRecord>>) {
+        let online = self.online.lock().await;
+        let offline = self.offline.lock().await;
+        let disconnected = offline
+            .iter()
+            .filter(|(id, _)| !online.contains_key(*id))
+            .map(|(_, record)| Arc::clone(record))
+            .collect();
+        (online.values().cloned().collect(), disconnected)
+    }
+
+    /// Offline client records are capped and expire (#11): at most
+    /// `MAX_TRACKED_CLIENTS` records, each kept for `OFFLINE_TTL`.
+    /// Expired and oldest records are dropped on insert; there is no
+    /// background cleanup task.
+    pub(super) async fn record_offline(&self, record: OfflineClientRecord) {
+        let mut offline = self.offline.lock().await;
+        let now = SystemTime::now();
+        offline.retain(|_, r| {
+            now.duration_since(r.disconnected_at)
+                .unwrap_or(Duration::ZERO)
+                < OFFLINE_TTL
+        });
+        if offline.len() >= MAX_TRACKED_CLIENTS {
+            if let Some(oldest) = offline
+                .iter()
+                .min_by_key(|(_, r)| r.disconnected_at)
+                .map(|(k, _)| k.clone())
+            {
+                offline.remove(&oldest);
+            }
+        }
+        offline.insert(record.session_id.clone(), Arc::new(record));
+    }
+}
 
 /// Why a Login failed challenge authentication, for the server log.
 /// Only two cases are distinguishable without leaking anything: no
@@ -236,7 +323,7 @@ impl Service {
             self.http_gw.clone(),
             self.https_gw.clone(),
             Arc::clone(&self.tcp_mux),
-            Arc::clone(&self.access),
+            self.runtime.shared_access(),
             login.user.clone(),
             login.hostname.clone(),
             login.os.clone(),
@@ -282,16 +369,7 @@ impl Service {
 
         let control = Arc::new(control);
 
-        {
-            let mut offline = self.offline_clients.lock().await;
-            offline.remove(&session_id);
-        }
-
-        let old = {
-            let mut map = self.controls.lock().await;
-            map.insert(session_id.clone(), Arc::clone(&control))
-        };
-
+        let old = self.sessions.install(Arc::clone(&control)).await;
         if let Some(old) = old {
             // #4, slice 2: this login replaces a live session — note
             // the reason on the old control before shutting it down,
@@ -309,7 +387,6 @@ impl Service {
         // empty slot and stands down.
         pre_login.lock().await.take();
 
-        let controls = Arc::clone(&self.controls);
         let metrics = Arc::clone(&self.metrics);
         let rid = session_id.clone();
         let result = Arc::clone(&control).run().await;
@@ -345,16 +422,7 @@ impl Service {
         control.shutdown().await;
         metrics.close_client();
 
-        let mut map = controls.lock().await;
-        if map
-            .get(&rid)
-            .map(|c| Arc::ptr_eq(c, &control))
-            .unwrap_or(false)
-        {
-            map.remove(&rid);
-        }
-        if !map.contains_key(&rid) {
-            drop(map);
+        if self.sessions.retire(&control).await {
             self.record_offline(OfflineClientRecord {
                 session_id: rid,
                 user: control.user.clone(),
@@ -385,10 +453,7 @@ impl Service {
         if nw.session_id.trim().is_empty() {
             return Err(anyhow!("empty session_id for data conn"));
         }
-        let control = {
-            let map = self.controls.lock().await;
-            map.get(&nw.session_id).cloned()
-        };
+        let control = self.sessions.get(&nw.session_id).await;
         let Some(control) = control else {
             return Err(anyhow!(
                 "unknown session_id for data conn: {}",

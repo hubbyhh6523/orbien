@@ -93,7 +93,7 @@ impl Service {
     /// permit re-key (QUIC, where the peer is known only after the
     /// handshake).
     async fn denied_by_policy(&self, peer: SocketAddr) -> bool {
-        if self.access.read().await.is_denied(peer.ip()) {
+        if self.access_policy().await.is_denied(peer.ip()) {
             self.metrics.inc_limit_reject("deny_src_cidrs");
             tracing::debug!(%peer, "denied by denySrcCidrs; closing connection");
             if let Some(suppressed) = self.deny_src_log.record() {

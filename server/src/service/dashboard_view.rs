@@ -1,4 +1,7 @@
 use super::Service;
+use crate::dashboard::model::{ClientInfo, TunnelInfo};
+use crate::metrics::{MetricsReader, TunnelSnapshot};
+use crate::tunnel::TunnelSummary;
 use std::collections::BTreeMap;
 
 pub struct DashboardSnapshot {
@@ -15,22 +18,22 @@ pub struct DashboardSnapshot {
 
 impl Service {
     pub async fn dashboard_snapshot(&self) -> DashboardSnapshot {
-        use crate::dashboard::model::{ClientInfo, TunnelInfo};
+        self.build_dashboard(self.metrics.as_ref()).await
+    }
 
-        let controls = self.controls.lock().await;
-        let offline = self.offline_clients.lock().await;
+    async fn build_dashboard(&self, metrics: &impl MetricsReader) -> DashboardSnapshot {
+        // Freeze membership, not live metrics. Keep only shared references so
+        // reading session details never holds either global table lock.
+        let (controls, offline) = self.sessions.snapshot().await;
         // #4, slice 2: reconnect totals per client, for the badge.
         let reconnect_totals = self.reconnect_totals().await;
         let mut clients = Vec::with_capacity(controls.len() + offline.len());
         let mut tunnels = Vec::new();
         let mut tunnel_type_count: BTreeMap<String, usize> = BTreeMap::new();
-        let mut online_ids = std::collections::HashSet::new();
 
-        for ctrl in controls.values() {
+        for ctrl in controls {
             let tunnel_count = ctrl.tunnel_count().await;
-            online_ids.insert(ctrl.session_id.clone());
             let mut active_connections = 0usize;
-            let mut client_tunnels = Vec::new();
             // #4: the health states this client last reported, by
             // tunnel name. A tunnel with no entry never reported and
             // stays `unknown`.
@@ -41,32 +44,19 @@ impl Service {
                 .collect();
             for s in ctrl.tunnel_summaries().await {
                 *tunnel_type_count.entry(s.tunnel_type.clone()).or_default() += 1;
-                let traffic = self.metrics.tunnel_snapshot(&s.name);
-                let tunnel_conns = traffic.as_ref().map(|t| t.active_connections).unwrap_or(0);
-                active_connections += tunnel_conns;
-                client_tunnels.push(TunnelInfo {
-                    name: s.name.clone(),
-                    tunnel_type: s.tunnel_type,
-                    remote_addr: s.remote_addr,
-                    local_addr: s.local_addr,
-                    session_id: ctrl.session_id.clone(),
-                    status: s.status,
-                    origin: s.origin,
-                    health: health_by_name
-                        .get(s.name.as_str())
-                        .copied()
-                        .unwrap_or("unknown")
-                        .to_string(),
-                    today_traffic_in: traffic.as_ref().map(|t| t.today_traffic_in).unwrap_or(0),
-                    today_traffic_out: traffic.as_ref().map(|t| t.today_traffic_out).unwrap_or(0),
-                    total_traffic_in: traffic.as_ref().map(|t| t.total_traffic_in).unwrap_or(0),
-                    total_traffic_out: traffic.as_ref().map(|t| t.total_traffic_out).unwrap_or(0),
-                    connections_total: traffic.as_ref().map(|t| t.connections_total).unwrap_or(0),
-                    active_connections: tunnel_conns,
-                    last_start_time: traffic
-                        .as_ref()
-                        .and_then(|t| format_tunnel_time(t.last_start_at)),
-                });
+                let health = health_by_name
+                    .get(s.name.as_str())
+                    .copied()
+                    .unwrap_or("unknown");
+                let traffic = metrics.tunnel_snapshot(&s.name);
+                let info = tunnel_info(
+                    s,
+                    &ctrl.session_id,
+                    Presence::Online(health),
+                    traffic.as_ref(),
+                );
+                active_connections += info.active_connections;
+                tunnels.push(info);
             }
             clients.push(ClientInfo {
                 session_id: ctrl.session_id.clone(),
@@ -80,19 +70,12 @@ impl Service {
                 active_connections,
                 connected_secs: ctrl.connected_at.elapsed().as_secs(),
                 status: "online".into(),
-                reconnect_count: reconnect_totals
-                    .get(&ctrl.session_id)
-                    .copied()
-                    .unwrap_or(0),
+                reconnect_count: reconnect_totals.get(&ctrl.session_id).copied().unwrap_or(0),
                 p2p_visitors: ctrl.p2p_visitor_snapshot(),
             });
-            tunnels.extend(client_tunnels);
         }
 
-        for (id, rec) in offline.iter() {
-            if online_ids.contains(id) {
-                continue;
-            }
+        for rec in offline {
             clients.push(ClientInfo {
                 session_id: rec.session_id.clone(),
                 user: rec.user.clone(),
@@ -105,10 +88,7 @@ impl Service {
                 active_connections: 0,
                 connected_secs: rec.disconnected_at.elapsed().unwrap_or_default().as_secs(),
                 status: "offline".into(),
-                reconnect_count: reconnect_totals
-                    .get(&rec.session_id)
-                    .copied()
-                    .unwrap_or(0),
+                reconnect_count: reconnect_totals.get(&rec.session_id).copied().unwrap_or(0),
                 // #7 slice 4: status dies with the session; an
                 // offline client shows no zombie Direct.
                 p2p_visitors: Vec::new(),
@@ -119,27 +99,13 @@ impl Service {
             // `tunnel_type_count`, which still counts online tunnels
             // only (Monitor's tunnelTotal is unchanged).
             for s in &rec.tunnels {
-                // #5: the metrics entry survives the disconnect, so
-                // the cumulative totals are still shown; today's
-                // traffic stays 0 here, as before (no live traffic).
-                let traffic = self.metrics.tunnel_snapshot(&s.name);
-                tunnels.push(TunnelInfo {
-                    name: s.name.clone(),
-                    tunnel_type: s.tunnel_type.clone(),
-                    remote_addr: s.remote_addr.clone(),
-                    local_addr: s.local_addr.clone(),
-                    session_id: rec.session_id.clone(),
-                    status: "offline".into(),
-                    origin: s.origin.clone(),
-                    health: "offline".into(),
-                    today_traffic_in: 0,
-                    today_traffic_out: 0,
-                    total_traffic_in: traffic.as_ref().map(|t| t.total_traffic_in).unwrap_or(0),
-                    total_traffic_out: traffic.as_ref().map(|t| t.total_traffic_out).unwrap_or(0),
-                    connections_total: traffic.as_ref().map(|t| t.connections_total).unwrap_or(0),
-                    active_connections: 0,
-                    last_start_time: None,
-                });
+                let traffic = metrics.tunnel_snapshot(&s.name);
+                tunnels.push(tunnel_info(
+                    s.clone(),
+                    &rec.session_id,
+                    Presence::Offline,
+                    traffic.as_ref(),
+                ));
             }
         }
 
@@ -150,7 +116,7 @@ impl Service {
         });
         tunnels.sort_by(|a, b| a.name.cmp(&b.name).then(a.session_id.cmp(&b.session_id)));
 
-        let server_stats = self.metrics.server_snapshot();
+        let server_stats = metrics.server_snapshot();
         let total_clients = clients.len();
 
         DashboardSnapshot {
@@ -166,6 +132,42 @@ impl Service {
     }
 }
 
+enum Presence<'a> {
+    Online(&'a str),
+    Offline,
+}
+
+fn tunnel_info(
+    summary: TunnelSummary,
+    session_id: &str,
+    presence: Presence<'_>,
+    traffic: Option<&TunnelSnapshot>,
+) -> TunnelInfo {
+    // Cumulative counters follow the tunnel name, even after disconnect.
+    // Live fields must not leak into an offline row when that name is reused.
+    let (status, health, live) = match presence {
+        Presence::Online(health) => (summary.status, health, traffic),
+        Presence::Offline => ("offline".into(), "offline", None),
+    };
+    TunnelInfo {
+        name: summary.name,
+        tunnel_type: summary.tunnel_type,
+        remote_addr: summary.remote_addr,
+        local_addr: summary.local_addr,
+        session_id: session_id.into(),
+        status,
+        origin: summary.origin,
+        health: health.into(),
+        today_traffic_in: live.map_or(0, |t| t.today_traffic_in),
+        today_traffic_out: live.map_or(0, |t| t.today_traffic_out),
+        total_traffic_in: traffic.map_or(0, |t| t.total_traffic_in),
+        total_traffic_out: traffic.map_or(0, |t| t.total_traffic_out),
+        connections_total: traffic.map_or(0, |t| t.connections_total),
+        active_connections: live.map_or(0, |t| t.active_connections),
+        last_start_time: live.and_then(|t| format_tunnel_time(t.last_start_at)),
+    }
+}
+
 fn format_tunnel_time(unix: Option<i64>) -> Option<String> {
     let ts = unix?;
     let dt = chrono::DateTime::from_timestamp(ts, 0)?;
@@ -174,4 +176,94 @@ fn format_tunnel_time(unix: Option<i64>) -> Option<String> {
             .format("%m-%d %H:%M:%S")
             .to_string(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary() -> TunnelSummary {
+        TunnelSummary {
+            name: "demo".into(),
+            tunnel_type: "tcp".into(),
+            remote_addr: "remote".into(),
+            local_addr: "local".into(),
+            status: "running".into(),
+            origin: "config".into(),
+        }
+    }
+
+    #[test]
+    fn offline_keeps_totals_but_not_live_fields_for_reused_name() {
+        let counters = TunnelSnapshot {
+            name: "demo".into(),
+            tunnel_type: "tcp".into(),
+            user: "user".into(),
+            session_id: "new".into(),
+            today_traffic_in: 11,
+            today_traffic_out: 12,
+            total_traffic_in: 101,
+            total_traffic_out: 102,
+            connections_total: 7,
+            active_connections: 2,
+            last_start_at: Some(1700000000),
+            last_close_at: None,
+        };
+        let online = tunnel_info(
+            summary(),
+            "new",
+            Presence::Online("healthy"),
+            Some(&counters),
+        );
+        let offline = tunnel_info(summary(), "old", Presence::Offline, Some(&counters));
+        for row in [&online, &offline] {
+            assert_eq!(
+                (
+                    row.total_traffic_in,
+                    row.total_traffic_out,
+                    row.connections_total
+                ),
+                (101, 102, 7)
+            );
+        }
+        assert_eq!(
+            (
+                online.today_traffic_in,
+                online.today_traffic_out,
+                online.active_connections
+            ),
+            (11, 12, 2)
+        );
+        assert_eq!(online.health, "healthy");
+        assert!(online.last_start_time.is_some());
+        assert_eq!(
+            (
+                offline.today_traffic_in,
+                offline.today_traffic_out,
+                offline.active_connections
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(offline.session_id, "old");
+        assert_eq!(offline.health, "offline");
+        assert_eq!(offline.status, "offline");
+        assert!(offline.last_start_time.is_none());
+    }
+
+    #[test]
+    fn missing_metrics_keep_online_metadata_and_zero_counters() {
+        let row = tunnel_info(summary(), "new", Presence::Online("unknown"), None);
+        assert_eq!(row.status, "running");
+        assert_eq!(row.health, "unknown");
+        assert_eq!(
+            (
+                row.total_traffic_in,
+                row.total_traffic_out,
+                row.connections_total,
+                row.active_connections
+            ),
+            (0, 0, 0, 0)
+        );
+        assert!(row.last_start_time.is_none());
+    }
 }
