@@ -36,13 +36,20 @@ jobs:
         working-directory: server-ui
         run: npm ci
 
-      - name: Typecheck web UI
-        working-directory: server-ui
-        run: npm run typecheck
-
+      # The build script runs vue-tsc before Vite.
       - name: Build web assets
         working-directory: server-ui
         run: npm run build
+
+      - name: Upload web assets for release build
+        if: inputs.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: orbien-web-assets
+          path: server/assets/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
 
       - name: Unit tests (vitest)
         working-directory: server-ui
@@ -142,7 +149,7 @@ jobs:
             | /tmp/prometheus-${PROM_VERSION}.linux-amd64/promtool check metrics
 
       - name: cargo test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: cargo clippy
         run: cargo clippy --workspace --locked -- -D warnings

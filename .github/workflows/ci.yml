@@ -49,23 +49,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      # Use the tested Vite output from this run, not a cross-run cache.
+      - name: Download web assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: server-ui/package-lock.json
+          name: orbien-web-assets
+          path: server/assets
 
-      - name: Install web dependencies
-        working-directory: server-ui
-        run: npm ci
-
-      - name: Typecheck web UI
-        working-directory: server-ui
-        run: npm run typecheck
-
-      - name: Build web assets
-        working-directory: server-ui
-        run: npm run build
+      - name: Check dashboard entry point before embedding
+        run: test -s server/assets/index.html
 
       # Pinned to commit SHA to prevent supply-chain attacks via mutable ref
       - uses: dtolnay/rust-toolchain@21dc36fb71dd22e3317045c0c31a3f4249868b17
