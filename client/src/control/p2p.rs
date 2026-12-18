@@ -166,6 +166,20 @@ fn parse_hello(payload: &[u8]) -> Result<(String, String)> {
     }
 }
 
+fn hello_ack(hello: &Frame, tunnel_name: &str, protocol: &str) -> Result<Frame> {
+    if hello.kind != KIND_HELLO {
+        bail!("P2P peer did not send hello");
+    }
+    let (visitor_proto, tunnel) = parse_hello(&hello.payload)?;
+    if tunnel != tunnel_name {
+        bail!("P2P hello names a different tunnel");
+    }
+    if (visitor_proto == "udp") != (protocol == "udp") {
+        bail!("P2P visitor protocol {visitor_proto} does not match tunnel protocol {protocol}");
+    }
+    Ok(Frame::new(0, KIND_HELLO, hello_payload(&visitor_proto, tunnel_name)))
+}
+
 // ───────────────────────────────────────────────────────────────────
 // Noise handshake + encrypted record layer (#7 slice 3)
 // ───────────────────────────────────────────────────────────────────
@@ -806,18 +820,8 @@ pub async fn serve_responder(
     let hello = timeout_at(deadline, read_frame(&mut stream))
         .await
         .map_err(|_| anyhow!("P2P hello read timed out"))??;
-    if hello.kind != KIND_HELLO {
-        bail!("P2P peer did not send hello");
-    }
-    let (visitor_proto, tunnel) = parse_hello(&hello.payload)?;
-    if tunnel != tunnel_name {
-        bail!("P2P hello names a different tunnel");
-    }
+    let ack = hello_ack(&hello, tunnel_name, protocol)?;
     let want_udp = protocol == "udp";
-    if (visitor_proto == "udp") != want_udp {
-        bail!("P2P visitor protocol {visitor_proto} does not match tunnel protocol {protocol}");
-    }
-    let ack = Frame::new(0, KIND_HELLO, hello_payload(&visitor_proto, tunnel_name));
     timeout_at(deadline, write_hello(&mut stream, &ack))
         .await
         .map_err(|_| anyhow!("P2P hello ack write timed out"))??;
@@ -1508,6 +1512,16 @@ mod tests {
     }
 
     #[test]
+    fn hello_requires_matching_protocol() {
+        let hello = Frame::new(0, KIND_HELLO, hello_payload("tcp", "svc"));
+        assert_eq!(hello_ack(&hello, "svc", "tcp").unwrap(), hello);
+        assert_eq!(
+            hello_ack(&hello, "svc", "udp").unwrap_err().to_string(),
+            "P2P visitor protocol tcp does not match tunnel protocol udp"
+        );
+    }
+
+    #[test]
     fn backoff_grows_and_caps() {
         assert_eq!(negotiate_backoff(1), Duration::from_secs(1));
         assert_eq!(negotiate_backoff(2), Duration::from_secs(2));
@@ -1594,21 +1608,30 @@ mod tests {
         framed.extend_from_slice(&hello);
         a.write_all(&framed).await.unwrap();
         let hs = P2pHandshake::responder(&[3u8; 32], "svc").unwrap();
-        assert!(noise_handshake(&mut b, hs, false, deadline).await.is_err());
+        let rejection = noise_handshake(&mut b, hs, false, deadline)
+            .await
+            .err()
+            .expect("plaintext handshake accepted");
+        assert_eq!(
+            rejection.to_string(),
+            "noise handshake failed (wrong secretKey or tampered peer)"
+        );
 
         // Wrong key.
         let (mut a, mut b) = tokio::io::duplex(4096);
         let (ra, rb) = tokio::join!(
-            async {
+            async move {
                 let hs = P2pHandshake::initiator(&[1u8; 32], "svc").unwrap();
                 noise_handshake(&mut a, hs, true, deadline).await
             },
-            async {
+            async move {
                 let hs = P2pHandshake::responder(&[2u8; 32], "svc").unwrap();
                 noise_handshake(&mut b, hs, false, deadline).await
             },
         );
-        assert!(ra.is_err() && rb.is_err());
+        assert!(ra.is_err());
+        let wrong_key = rb.err().expect("wrong key accepted");
+        assert_eq!(wrong_key.to_string(), rejection.to_string());
     }
 
     /// Mux over an in-memory duplex: several streams, data

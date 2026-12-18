@@ -202,7 +202,15 @@ async fn protocol_mismatch_refused() {
     .await
     .expect("connect timed out");
     assert!(result.is_err(), "mismatched visitor must not connect");
-    let _ = timeout(Duration::from_secs(2), responder).await;
+    let rejection = timeout(Duration::from_secs(2), responder)
+        .await
+        .expect("responder did not finish hello validation")
+        .expect("responder task panicked")
+        .expect_err("responder accepted mismatched protocol");
+    assert_eq!(
+        rejection.to_string(),
+        "P2P visitor protocol tcp does not match tunnel protocol udp"
+    );
     cancel.cancel();
 }
 
@@ -241,10 +249,14 @@ async fn wrong_secret_key_refused() {
     .await
     .expect("connect timed out");
     assert!(result.is_err(), "wrong key must not establish a channel");
-    let responder_result = timeout(Duration::from_secs(2), responder)
+    let rejection = timeout(Duration::from_secs(2), responder)
         .await
         .expect("responder should exit after handshake failure")
-        .expect("responder task panicked");
-    assert!(responder_result.is_err(), "responder must refuse");
+        .expect("responder task panicked")
+        .expect_err("responder accepted wrong key");
+    assert_eq!(
+        rejection.to_string(),
+        "noise handshake failed (wrong secretKey or tampered peer)"
+    );
     cancel.cancel();
 }
