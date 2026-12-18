@@ -1,8 +1,7 @@
 //! #14: the client's UDP forwarder must cap its sockets/tasks and must
 //! work with an IPv6 local service.
 //!
-//! CI-only: this VM blocks UDP sendto (even loopback), so these tests
-//! fail locally with no packets delivered and are verified by CI.
+//! Requires loopback UDP sendto for the echo replies.
 
 use orbien_core::msg::{Message, UdpPacket};
 use orbien_core::udp::forwarder;
@@ -63,34 +62,44 @@ async fn forwarder_caps_sockets_per_visitor() {
     let (send_tx, mut send_rx) = mpsc::channel::<Message>(64);
     let task = tokio::spawn(forwarder(echo.addr, read_rx, send_tx, 1500, None, 2));
     // Three distinct visitors; the cap is two sockets.
-    for i in 0..3u16 {
-        let remote: SocketAddr = format!("127.0.0.1:{}", 40000 + i).parse().unwrap();
+    let visitors = [40000, 40001, 40002].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+    for remote in visitors {
         read_tx
-            .send(UdpPacket::new(b"ping".to_vec(), Some(remote)))
+            .send(UdpPacket::new(
+                remote.port().to_be_bytes().to_vec(),
+                Some(remote),
+            ))
             .await
             .unwrap();
     }
-    // The echo server must see exactly two distinct forwarder sockets.
-    let mut count = 0;
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        count = echo.source_count().await;
-        if count >= 2 {
-            break;
-        }
-    }
-    assert_eq!(count, 2, "forwarder must open at most its cap of sockets");
-    // The two allowed visitors get echo replies back.
-    let mut replies = 0;
+    // Replies may arrive in either order, but must match both allowed visitors.
+    let mut expected = HashSet::from([visitors[0], visitors[1]]);
     for _ in 0..2 {
-        if tokio::time::timeout(Duration::from_secs(2), send_rx.recv())
+        let msg = tokio::time::timeout(Duration::from_secs(2), send_rx.recv())
             .await
-            .is_ok()
-        {
-            replies += 1;
-        }
+            .expect("missing UDP reply")
+            .expect("reply channel closed");
+        let Message::UdpPacket(pkt) = msg else {
+            panic!("expected a UDP reply");
+        };
+        let remote = pkt.remote_addr.unwrap().to_std().unwrap();
+        assert!(
+            expected.remove(&remote),
+            "unexpected or duplicate reply: {remote}"
+        );
+        assert_eq!(pkt.content, remote.port().to_be_bytes());
     }
-    assert_eq!(replies, 2);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), send_rx.recv())
+            .await
+            .is_err(),
+        "expected no further replies and an open channel"
+    );
+    assert_eq!(
+        echo.source_count().await,
+        2,
+        "expected two forwarder sockets"
+    );
     drop(read_tx);
     task.abort();
 }
