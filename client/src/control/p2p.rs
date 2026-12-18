@@ -148,6 +148,11 @@ fn hello_payload(protocol: &str, tunnel_name: &str) -> Vec<u8> {
     format!("orbien-p2p/1 {protocol} {tunnel_name}").into_bytes()
 }
 
+async fn write_hello<S: AsyncWrite + Unpin>(stream: &mut S, frame: &Frame) -> std::io::Result<()> {
+    stream.write_all(&frame.encode()).await?;
+    stream.flush().await
+}
+
 fn parse_hello(payload: &[u8]) -> Result<(String, String)> {
     let text = std::str::from_utf8(payload).map_err(|_| anyhow!("P2P hello is not UTF-8"))?;
     let mut parts = text.splitn(3, ' ');
@@ -369,10 +374,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NoiseStream<S> {
         self.out_buf
             .extend_from_slice(&(record.len() as u16).to_be_bytes());
         self.out_buf.extend_from_slice(&record);
-        // Best-effort flush; leftover stays buffered and the
-        // next poll_write/poll_flush retries (inner registered
-        // the waker if it pended).
-        let _ = self.as_mut().poll_flush(cx);
+        // The frame writer flushes before waiting for more work.
         Poll::Ready(Ok(chunk.len()))
     }
 
@@ -583,16 +585,20 @@ where
         let alive = Arc::clone(&alive);
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    frame = frame_rx.recv() => {
-                        let Some(frame) = frame else { break };
-                        if writer.write_all(&frame.encode()).await.is_err() {
-                            break;
-                        }
+            let write_frames = async {
+                while let Some(frame) = frame_rx.recv().await {
+                    writer.write_all(&frame.encode()).await?;
+                    // Flush the last buffered ciphertext before waiting for
+                    // more work, rather than relying on the next heartbeat.
+                    if frame_rx.is_empty() {
+                        writer.flush().await?;
                     }
                 }
+                Ok::<_, std::io::Error>(())
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = write_frames => {}
             }
             alive.store(false, Ordering::SeqCst);
             let _ = writer.shutdown().await;
@@ -738,7 +744,7 @@ pub async fn connect_initiator(
         })?;
     let mut stream = NoiseStream::new(stream, transport);
     let hello = Frame::new(0, KIND_HELLO, hello_payload(protocol, tunnel_name));
-    timeout_at(deadline, stream.write_all(&hello.encode()))
+    timeout_at(deadline, write_hello(&mut stream, &hello))
         .await
         .map_err(|_| anyhow!("P2P hello write timed out"))??;
     let ack = timeout_at(deadline, read_frame(&mut stream))
@@ -812,7 +818,7 @@ pub async fn serve_responder(
         bail!("P2P visitor protocol {visitor_proto} does not match tunnel protocol {protocol}");
     }
     let ack = Frame::new(0, KIND_HELLO, hello_payload(&visitor_proto, tunnel_name));
-    timeout_at(deadline, stream.write_all(&ack.encode()))
+    timeout_at(deadline, write_hello(&mut stream, &ack))
         .await
         .map_err(|_| anyhow!("P2P hello ack write timed out"))??;
 
@@ -1510,15 +1516,16 @@ mod tests {
         assert_eq!(negotiate_backoff(20), Duration::from_secs(30));
     }
 
-    /// Handshake + record layer over an in-memory duplex:
-    /// bytes roundtrip both ways, large writes chunk into
-    /// records, and the wire never carries the plaintext.
-    #[tokio::test]
-    async fn noise_stream_encrypts_and_chunks() {
-        let (a, b) = tokio::io::duplex(64 * 1024);
+    async fn noise_pair(
+        capacity: usize,
+    ) -> (
+        NoiseStream<tokio::io::DuplexStream>,
+        NoiseStream<tokio::io::DuplexStream>,
+    ) {
+        let (a, b) = tokio::io::duplex(capacity);
         let key = [3u8; 32];
         let deadline = Instant::now() + Duration::from_secs(5);
-        let (mut a, mut b) = tokio::join!(
+        tokio::join!(
             async {
                 let mut a = a;
                 let hs = P2pHandshake::initiator(&key, "svc").unwrap();
@@ -1531,7 +1538,32 @@ mod tests {
                 let t = noise_handshake(&mut b, hs, false, deadline).await.unwrap();
                 NoiseStream::new(b, t)
             },
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn encrypted_channel_flushes_last_frame_under_backpressure() {
+        // The record cannot fit in the pipe. No further write or ping
+        // should be needed to deliver its tail.
+        let (a, mut b) = noise_pair(64).await;
+        let cancel = CancellationToken::new();
+        let channel = spawn_channel(a, cancel.clone(), Arc::new(|_, _, _| unreachable!()));
+        let frame = Frame::new(1, KIND_DATA, vec![42; 1024]);
+        assert!(channel.send(frame.clone()).await);
+        let received = tokio::time::timeout(Duration::from_secs(1), read_frame(&mut b))
+            .await
+            .expect("last frame stalled before the next ping")
+            .unwrap();
+        assert_eq!(received, frame);
+        cancel.cancel();
+    }
+
+    /// Handshake + record layer over an in-memory duplex:
+    /// bytes roundtrip both ways, large writes chunk into
+    /// records, and the wire never carries the plaintext.
+    #[tokio::test]
+    async fn noise_stream_encrypts_and_chunks() {
+        let (mut a, mut b) = noise_pair(64 * 1024).await;
         // Larger than one record (16KiB) and one mux frame cap.
         let payload = vec![0x5Au8; 100_000];
         let writer = tokio::spawn(async move {
