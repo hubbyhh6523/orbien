@@ -45,7 +45,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -57,6 +57,9 @@ const TCP_CHUNK: usize = 32 * 1024;
 const MAX_STREAMS: usize = 256;
 const FRAME_QUEUE: usize = 64;
 const STREAM_QUEUE: usize = 32;
+// Shared by all inbound stream queues. Excludes one frame being decoded,
+// frames already handed to consumers, and the separate bounded writer queue.
+const QUEUED_PAYLOAD_BYTES: usize = MAX_STREAMS * MAX_FRAME_PAYLOAD; // 16 MiB
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// No frame (data or pong) for this long = channel dead (NAT
 /// mapping gone, peer vanished): visitor re-negotiates.
@@ -436,7 +439,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NoiseStream<S> {
 // Channel
 // ───────────────────────────────────────────────────────────────────
 
-type StreamMap = Arc<Mutex<HashMap<u32, mpsc::Sender<Frame>>>>;
+// Dropping a queued item (including on stream teardown) returns its budget.
+type QueuedFrame = (Frame, OwnedSemaphorePermit);
+type StreamMap = Arc<Mutex<HashMap<u32, mpsc::Sender<QueuedFrame>>>>;
+
+async fn enqueue_frame(
+    tx: &mpsc::Sender<QueuedFrame>,
+    budget: &Arc<Semaphore>,
+    frame: Frame,
+) -> bool {
+    let Ok(permit) = budget.clone().acquire_many_owned(frame.payload.len() as u32).await else {
+        return false;
+    };
+    tx.send((frame, permit)).await.is_ok()
+}
 
 /// One established direct channel. Cheap to clone; streams are
 /// opened by the initiator side only.
@@ -520,7 +536,7 @@ pub enum MuxEvent {
 /// One application stream over a [`P2pChannel`] (initiator side).
 pub struct MuxStream {
     id: u32,
-    rx: mpsc::Receiver<Frame>,
+    rx: mpsc::Receiver<QueuedFrame>,
     channel: P2pChannel,
 }
 
@@ -545,7 +561,7 @@ impl MuxStream {
     }
     pub async fn recv(&mut self) -> Option<MuxEvent> {
         loop {
-            let frame = self.rx.recv().await?;
+            let (frame, _) = self.rx.recv().await?;
             match frame.kind {
                 KIND_DATA => return Some(MuxEvent::Data(frame.payload)),
                 KIND_SHUTDOWN_WRITE => return Some(MuxEvent::ShutdownWrite),
@@ -576,7 +592,7 @@ impl MuxStream {
 fn spawn_channel<S>(
     stream: S,
     cancel: CancellationToken,
-    on_open: Arc<dyn Fn(u32, mpsc::Receiver<Frame>, P2pChannel) + Send + Sync>,
+    on_open: Arc<dyn Fn(u32, mpsc::Receiver<QueuedFrame>, P2pChannel) + Send + Sync>,
 ) -> P2pChannel
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
@@ -632,6 +648,7 @@ where
         let channel = channel.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
+            let budget = Arc::new(Semaphore::new(QUEUED_PAYLOAD_BYTES));
             loop {
                 let frame = tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -689,10 +706,11 @@ where
                             // blocking between streams.
                             // ponytail: per-stream flow control if a
                             // slow stream ever starves the others.
-                            let Some(sent) = cancel.run_until_cancelled(tx.send(frame)).await else {
+                            let send = enqueue_frame(&tx, &budget, frame);
+                            let Some(sent) = cancel.run_until_cancelled(send).await else {
                                 break;
                             };
-                            if sent.is_err() {
+                            if !sent {
                                 channel.forget_stream(id).await;
                                 continue;
                             }
@@ -877,7 +895,7 @@ pub async fn serve_responder(
 /// half-close preserved.
 async fn serve_tcp_stream(
     id: u32,
-    mut rx: mpsc::Receiver<Frame>,
+    mut rx: mpsc::Receiver<QueuedFrame>,
     channel: &P2pChannel,
     service: &str,
 ) -> Result<()> {
@@ -888,7 +906,7 @@ async fn serve_tcp_stream(
     let (mut backend_rx, mut backend_tx) = backend.into_split();
     let channel = channel.clone();
     let to_backend = async move {
-        while let Some(frame) = rx.recv().await {
+        while let Some((frame, _)) = rx.recv().await {
             match frame.kind {
                 KIND_DATA => {
                     if backend_tx.write_all(&frame.payload).await.is_err() {
@@ -932,7 +950,7 @@ async fn serve_tcp_stream(
 /// to the backend (the hello was consumed by the channel).
 async fn serve_udp_stream(
     id: u32,
-    mut rx: mpsc::Receiver<Frame>,
+    mut rx: mpsc::Receiver<QueuedFrame>,
     channel: &P2pChannel,
     service: &str,
 ) -> Result<()> {
@@ -950,7 +968,7 @@ async fn serve_udp_stream(
     let to_backend = {
         let sock = Arc::clone(&sock);
         async move {
-            while let Some(frame) = rx.recv().await {
+            while let Some((frame, _)) = rx.recv().await {
                 match frame.kind {
                     KIND_DATA => {
                         if sock.send(&frame.payload).await.is_err() {
@@ -1645,6 +1663,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_payload_budget_returns_on_dequeue_drop_and_cancel() {
+        let budget = Arc::new(Semaphore::new(10));
+        let (a, mut rx_a) = mpsc::channel(1);
+        let (b, rx_b) = mpsc::channel(1);
+        let data = |id, n| Frame::new(id, KIND_DATA, vec![1; n]);
+        assert!(enqueue_frame(&a, &budget, data(1, 7)).await);
+        assert_eq!(budget.available_permits(), 3);
+        let send = enqueue_frame(&b, &budget, data(2, 4));
+        tokio::pin!(send);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(send.as_mut(), cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        drop(rx_a.recv().await.unwrap());
+        assert!(send.await);
+        assert_eq!(budget.available_permits(), 6);
+        // b is full: cancelling while waiting for its slot must refund 6 bytes.
+        {
+            let blocked = enqueue_frame(&b, &budget, data(2, 6));
+            tokio::pin!(blocked);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(blocked.as_mut(), cx).is_pending());
+                Poll::Ready(())
+            }).await;
+            assert_eq!(budget.available_permits(), 0);
+        }
+        assert_eq!(budget.available_permits(), 6);
+        drop(rx_b);
+        assert_eq!(budget.available_permits(), 10);
+    }
+
+    #[tokio::test]
     async fn mux_eof_stops_writer_without_cancelling_parent() {
         let (a, mut peer) = tokio::io::duplex(64);
         let parent = CancellationToken::new();
@@ -1704,7 +1754,7 @@ mod tests {
             cancel.clone(),
             Arc::new(|id, mut rx, channel| {
                 tokio::spawn(async move {
-                    while let Some(frame) = rx.recv().await {
+                    while let Some((frame, _)) = rx.recv().await {
                         if frame.kind == KIND_DATA {
                             let _ = channel.send(Frame::new(id, KIND_DATA, frame.payload)).await;
                         } else if frame.kind == KIND_CLOSE {
