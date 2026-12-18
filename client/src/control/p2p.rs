@@ -114,12 +114,17 @@ impl Frame {
         }
     }
     fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(9 + self.payload.len());
+        let mut buf = Vec::new();
+        self.encode_into(&mut buf);
+        buf
+    }
+    fn encode_into(&self, buf: &mut Vec<u8>) {
+        buf.clear();
+        buf.reserve(9 + self.payload.len());
         buf.extend_from_slice(&self.stream.to_be_bytes());
         buf.push(self.kind);
         buf.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
         buf.extend_from_slice(&self.payload);
-        buf
     }
 }
 
@@ -600,8 +605,10 @@ where
         let cancel = cancel.clone();
         tokio::spawn(async move {
             let write_frames = async {
+                let mut encoded = Vec::new();
                 while let Some(frame) = frame_rx.recv().await {
-                    writer.write_all(&frame.encode()).await?;
+                    frame.encode_into(&mut encoded);
+                    writer.write_all(&encoded).await?;
                     // Flush the last buffered ciphertext before waiting for
                     // more work, rather than relying on the next heartbeat.
                     if frame_rx.is_empty() {
@@ -672,7 +679,9 @@ where
                         }
                     }
                     KIND_DATA | KIND_SHUTDOWN_WRITE | KIND_CLOSE => {
-                        let tx = channel.streams.lock().await.get(&frame.stream).cloned();
+                        let id = frame.stream;
+                        let closing = frame.kind == KIND_CLOSE;
+                        let tx = channel.streams.lock().await.get(&id).cloned();
                         if let Some(tx) = tx {
                             // Bounded queue: a stalled backend stalls
                             // the reader, which stalls KCP window —
@@ -680,12 +689,13 @@ where
                             // blocking between streams.
                             // ponytail: per-stream flow control if a
                             // slow stream ever starves the others.
-                            if tx.send(frame.clone()).await.is_err() {
-                                channel.forget_stream(frame.stream).await;
+                            if tx.send(frame).await.is_err() {
+                                channel.forget_stream(id).await;
+                                continue;
                             }
                         }
-                        if frame.kind == KIND_CLOSE {
-                            channel.forget_stream(frame.stream).await;
+                        if closing {
+                            channel.forget_stream(id).await;
                         }
                     }
                     _ => break, // read_frame already rejects unknown kinds
@@ -1479,7 +1489,11 @@ mod tests {
     #[test]
     fn frame_roundtrip_and_limits() {
         let frame = Frame::new(7, KIND_DATA, b"hello".to_vec());
-        let bytes = frame.encode();
+        let mut bytes = Frame::new(8, KIND_DATA, vec![1; 1024]).encode();
+        let ptr = bytes.as_ptr();
+        frame.encode_into(&mut bytes);
+        assert_eq!(bytes.as_ptr(), ptr);
+        assert_eq!(bytes, frame.encode());
         assert_eq!(bytes.len(), 14);
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
