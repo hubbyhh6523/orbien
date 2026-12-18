@@ -445,7 +445,7 @@ pub struct P2pChannel {
     frames: mpsc::Sender<Frame>,
     streams: StreamMap,
     next_id: Arc<AtomicU32>,
-    alive: Arc<AtomicBool>,
+    closed: CancellationToken,
     last_seen: Arc<Mutex<Instant>>,
     /// #7 slice 4: when the last ping was sent (for RTT), and the
     /// last measured round-trip in microseconds (0 = none yet).
@@ -455,7 +455,7 @@ pub struct P2pChannel {
 
 impl P2pChannel {
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
+        !self.closed.is_cancelled()
     }
 
     /// Last ping/pong round-trip in milliseconds (#7 slice 4),
@@ -486,12 +486,7 @@ impl P2pChannel {
             }
             streams.insert(id, tx);
         }
-        if self
-            .frames
-            .send(Frame::new(id, KIND_OPEN, Vec::new()))
-            .await
-            .is_err()
-        {
+        if !self.send(Frame::new(id, KIND_OPEN, Vec::new())).await {
             self.streams.lock().await.remove(&id);
             return None;
         }
@@ -503,7 +498,10 @@ impl P2pChannel {
     }
 
     async fn send(&self, frame: Frame) -> bool {
-        self.frames.send(frame).await.is_ok()
+        matches!(
+            self.closed.run_until_cancelled(self.frames.send(frame)).await,
+            Some(Ok(()))
+        )
     }
 
     async fn forget_stream(&self, id: u32) {
@@ -586,14 +584,15 @@ where
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (frame_tx, mut frame_rx) = mpsc::channel::<Frame>(FRAME_QUEUE);
     let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
-    let alive = Arc::new(AtomicBool::new(true));
+    // A transport failure must stop sibling tasks, not the parent session.
+    let cancel = cancel.child_token();
     let last_seen = Arc::new(Mutex::new(Instant::now()));
 
     let channel = P2pChannel {
         frames: frame_tx,
         streams: Arc::clone(&streams),
         next_id: Arc::new(AtomicU32::new(1)),
-        alive: Arc::clone(&alive),
+        closed: cancel.clone(),
         last_seen: Arc::clone(&last_seen),
         last_ping: Arc::new(StdMutex::new(None)),
         rtt_micros: Arc::new(AtomicU64::new(0)),
@@ -601,7 +600,6 @@ where
 
     // Writer: frames -> wire. Any write error kills the channel.
     {
-        let alive = Arc::clone(&alive);
         let cancel = cancel.clone();
         tokio::spawn(async move {
             let write_frames = async {
@@ -621,8 +619,10 @@ where
                 _ = cancel.cancelled() => {}
                 _ = write_frames => {}
             }
-            alive.store(false, Ordering::SeqCst);
-            let _ = writer.shutdown().await;
+            cancel.cancel();
+            drop(frame_rx);
+            // Allow KCP to drain, but never pin the transport indefinitely.
+            let _ = tokio::time::timeout(CHANNEL_SILENCE_LIMIT, writer.shutdown()).await;
         });
     }
 
@@ -689,7 +689,10 @@ where
                             // blocking between streams.
                             // ponytail: per-stream flow control if a
                             // slow stream ever starves the others.
-                            if tx.send(frame).await.is_err() {
+                            let Some(sent) = cancel.run_until_cancelled(tx.send(frame)).await else {
+                                break;
+                            };
+                            if sent.is_err() {
                                 channel.forget_stream(id).await;
                                 continue;
                             }
@@ -701,7 +704,7 @@ where
                     _ => break, // read_frame already rejects unknown kinds
                 }
             }
-            channel.alive.store(false, Ordering::SeqCst);
+            cancel.cancel();
             channel.streams.lock().await.clear();
         });
     }
@@ -720,8 +723,7 @@ where
                 }
                 if channel.silence().await > CHANNEL_SILENCE_LIMIT {
                     tracing::warn!("P2P channel silent too long; marking dead");
-                    channel.alive.store(false, Ordering::SeqCst);
-                    channel.streams.lock().await.clear();
+                    cancel.cancel();
                     break;
                 }
                 *channel
@@ -844,10 +846,15 @@ pub async fn serve_responder(
         Arc::new(move |id, rx, channel| {
             let service = service.clone();
             tokio::spawn(async move {
-                let result = if want_udp {
-                    serve_udp_stream(id, rx, &channel, &service).await
-                } else {
-                    serve_tcp_stream(id, rx, &channel, &service).await
+                let serve = async {
+                    if want_udp {
+                        serve_udp_stream(id, rx, &channel, &service).await
+                    } else {
+                        serve_tcp_stream(id, rx, &channel, &service).await
+                    }
+                };
+                let Some(result) = channel.closed.run_until_cancelled(serve).await else {
+                    return;
                 };
                 if let Err(e) = result {
                     tracing::debug!(stream = id, error = %e, "P2P backend stream ended");
@@ -861,16 +868,7 @@ pub async fn serve_responder(
 
     // Hold the listener (its routing task) and serve until the
     // channel dies or the session ends.
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = sleep(Duration::from_millis(250)) => {
-                if !channel.is_alive() {
-                    break;
-                }
-            }
-        }
-    }
+    channel.closed.cancelled().await;
     drop(listener);
     Ok(())
 }
@@ -1150,10 +1148,8 @@ pub async fn run_visitor(
                         loop {
                             tokio::select! {
                                 _ = cancel.cancelled() => return,
+                                _ = channel.closed.cancelled() => break,
                                 _ = sleep(Duration::from_millis(250)) => {
-                                    if !channel.is_alive() {
-                                        break;
-                                    }
                                     shared.report(P2pState::Direct, channel.rtt_ms());
                                 }
                             }
@@ -1270,7 +1266,7 @@ async fn run_tcp_visitor(
         tokio::spawn(async move {
             if let Some(channel) = wait_channel(&shared, budget).await {
                 if let Some(stream) = channel.open_stream().await {
-                    copy_tcp_app(app, stream).await;
+                    channel.closed.run_until_cancelled(copy_tcp_app(app, stream)).await;
                     return;
                 }
             }
@@ -1646,6 +1642,54 @@ mod tests {
         assert!(ra.is_err());
         let wrong_key = rb.err().expect("wrong key accepted");
         assert_eq!(wrong_key.to_string(), rejection.to_string());
+    }
+
+    #[tokio::test]
+    async fn mux_eof_stops_writer_without_cancelling_parent() {
+        let (a, mut peer) = tokio::io::duplex(64);
+        let parent = CancellationToken::new();
+        let channel = spawn_channel(a, parent.clone(), Arc::new(|_, _, _| unreachable!()));
+        let mut stream = channel.open_stream().await.unwrap();
+        assert_eq!(read_frame(&mut peer).await.unwrap().kind, KIND_OPEN);
+        peer.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            channel.frames.closed().await;
+            assert_eq!(stream.recv().await, None);
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("EOF must release both transport halves and stream senders");
+        assert!(!parent.is_cancelled());
+        assert!(!channel.is_alive());
+        assert!(!stream.send(b"late").await);
+    }
+
+    #[tokio::test]
+    async fn mux_cancel_releases_full_queues() {
+        let (a, mut peer) = tokio::io::duplex(9);
+        let cancel = CancellationToken::new();
+        let channel = spawn_channel(a, cancel.clone(), Arc::new(|_, _, _| unreachable!()));
+        let stream = channel.open_stream().await.unwrap();
+        let id = read_frame(&mut peer).await.unwrap().stream;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            // Do not drain either direction. The last incoming frame blocks
+            // on the stream queue; one outgoing frame is stuck in write_all.
+            for _ in 0..=STREAM_QUEUE {
+                peer.write_all(&Frame::new(id, KIND_DATA, vec![1]).encode()).await.unwrap();
+            }
+            for _ in 0..=FRAME_QUEUE {
+                assert!(stream.send(&[2; 64]).await);
+            }
+            assert_eq!(channel.frames.capacity(), 0);
+            cancel.cancel();
+            channel.frames.closed().await;
+            while !stream.rx.is_closed() {
+                tokio::task::yield_now().await;
+            }
+            assert!(channel.streams.lock().await.is_empty());
+        })
+        .await
+        .expect("cancel must interrupt both blocked directions");
     }
 
     /// Mux over an in-memory duplex: several streams, data
