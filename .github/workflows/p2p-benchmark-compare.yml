@@ -1,0 +1,74 @@
+name: P2P loopback comparison (P0 vs P1)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      BENCH_BYTES: 16777216
+      BENCH_ROUNDS: 200
+    steps:
+      - name: Check out common measurement scripts
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          path: harness
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: eebdd533202c13dbf1d54468642a9a8485359273
+          path: P0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: 6ccf5ef24c750ce9637a27107061f91a9ea9f566
+          path: P1
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@21dc36fb71dd22e3317045c0c31a3f4249868b17
+        with:
+          toolchain: '1.92'
+      - name: Build web assets once
+        working-directory: P1/server-ui
+        run: |
+          npm ci
+          npm run build
+          test -s ../server/assets/index.html
+          rm -rf ../../P0/server/assets
+          cp -a ../server/assets ../../P0/server/assets
+      - name: Build isolated release binaries
+        run: |
+          mkdir logs
+          git -C harness rev-parse HEAD > logs/revisions.txt
+          for version in P0 P1; do
+            git -C "$version" rev-parse HEAD >> logs/revisions.txt
+            if (cd "$version" && cargo build --release --locked -p orbien-client -p orbien-server) >"logs/$version-build.log" 2>&1; then
+              mkdir "$version/bin"
+              cp "$version"/target/release/{orbien,orbien-server} "$version/bin/"
+            else
+              echo "::error::$version build failed; see artifact"
+              tail -40 "logs/$version-build.log"
+            fi
+          done
+      - name: Compare each concurrency with fresh processes
+        env:
+          P0_BIN_DIR: P0/bin
+          P1_BIN_DIR: P1/bin
+          BENCH_OUT: logs
+        run: bash harness/scripts/p2p-benchmark-compare.sh
+      - name: Preserve raw results even on failure
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: p2p-comparison
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 14

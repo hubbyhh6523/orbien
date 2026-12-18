@@ -166,3 +166,35 @@ RTT 样本，输出样本数、均值、P50（中位数）、P95 和 P99（最�
 冒烟信号。真实对比要在局域网跑：服务端放远端
 （`SERVER_ADDR=<服务端>:9527 BENCH_EXTERNAL_SERVER=1`），此时
 relay 真的跨广域网、direct 留在本地，差距才有意义。
+
+### 手动对照 P0 / P1
+
+在 Actions → **P2P loopback comparison (P0 vs P1)** → **Run workflow**
+手动运行（仅 `workflow_dispatch`，独立于 CI）。同一台 Ubuntu 24.04 Runner
+上固定 P0 `eebdd533202c13dbf1d54468642a9a8485359273` 和
+P1 `6ccf5ef24c750ce9637a27107061f91a9ea9f566`。Node 22 只构建一次
+P1 前端，复制同一份资产给 P0；Rust 1.92 分目录以 `--release --locked`
+构建 `orbien-client`、`orbien-server`。两版都用触发版本的测量脚本和
+回显后端，固定每连接 200 轮、每路径总计 16 MiB。
+
+Linux 本地复测（需要 GNU `timeout`、Python 3；自行确保两目录下的
+`orbien` 和 `orbien-server` 对应上述版本、资产和构建设置）：
+
+```shell
+P0_BIN_DIR=/path/to/p0/target/release P1_BIN_DIR=/path/to/p1/target/release \
+  BENCH_OUT="$(mktemp -d)" bash scripts/p2p-benchmark-compare.sh
+```
+
+按 1、16、64、256 各档先 P0 后 P1，每次重启整套进程。不同于直接传
+逗号列表，这样不会让上一档尚未回收的直连流占用下一档的 256 个槽位；
+visitor 用监听和 Direct 日志判断就绪，不额外开流。每次限时 5 分钟，
+失败后继续。输出目录含每版每档的原始 stdout/stderr 和 `summary.md`；
+Actions 的 `p2p-comparison` artifact 另含构建日志和 `revisions.txt`
+（依次为测量脚本、P0、P1 的提交），保留 14 天。
+
+`Exit` 是该次退出码（通常 124 表示超时），缺二进制记 `missing`。
+路径已开始但没输出完整统计记 `failed`，未开始记 `missing`；保留另一条
+路径已完成的统计。任一次非零或缺结果均令对照任务失败，不补零、不设
+性能阈值。只比较同档同路径且两次均成功的结果。固定顺序单次采样仍受
+Runner 负载、缓存、线程调度等影响；不能据此推断 LAN/WAN 性能、统计
+显著性或长时间复用时的槽位回收情况。

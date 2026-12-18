@@ -67,6 +67,7 @@ cleanup() {
   for pid in "${pids[@]:-}"; do
     [[ -n "$pid" ]] && kill "$pid" 2>/dev/null
   done
+  wait
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -165,7 +166,9 @@ direct_ok=0
 for _ in $(seq 1 60); do
   # Log lines carry ANSI color codes around the field names
   # (state<ESC>[0m<ESC>[2m=<ESC>[0mDirect), so strip them first.
-  if sed 's/\x1b\[[0-9;]*m//g' "$WORK/visitor.log" 2>/dev/null | grep "state=Direct" >/dev/null; then
+  # A TCP readiness probe would consume a stream at the 256-slot limit.
+  if grep -Fq "P2P visitor listening (tcp)" "$WORK/visitor.log" &&
+     sed 's/\x1b\[[0-9;]*m//g' "$WORK/visitor.log" 2>/dev/null | grep "state=Direct" >/dev/null; then
     direct_ok=1; break
   fi
   sleep 0.5
@@ -176,7 +179,6 @@ if [[ $direct_ok -ne 1 ]]; then
   exit 1
 fi
 wait_tcp "$REMOTE_PORT"
-wait_tcp "$VISITOR_PORT"
 
 echo "P2P benchmark: server=$SERVER_ADDR bytes=$BENCH_BYTES rounds=$BENCH_ROUNDS concurrency=$BENCH_CONCURRENCY"
 echo "(loopback relay hop is nearly free — see script header)"
