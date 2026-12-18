@@ -917,10 +917,9 @@ async fn serve_tcp_stream(
                         break;
                     }
                 }
-                KIND_SHUTDOWN_WRITE => {
-                    let _ = backend_tx.shutdown().await;
-                }
-                KIND_CLOSE => break,
+                // Shut down this half below, but let from_backend drain its
+                // reply. Waiting for CLOSE here deadlocks after both FINs.
+                KIND_SHUTDOWN_WRITE | KIND_CLOSE => break,
                 _ => {}
             }
         }
@@ -1724,6 +1723,51 @@ mod tests {
         assert!(!parent.is_cancelled());
         assert!(!channel.is_alive());
         assert!(!stream.send(b"late").await);
+    }
+
+    #[tokio::test]
+    async fn tcp_half_close_keeps_reply_then_releases_stream() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service = backend.local_addr().unwrap().to_string();
+        let (a, mut peer) = tokio::io::duplex(1024);
+        let cancel = CancellationToken::new();
+        let channel = spawn_channel(a, cancel.clone(), Arc::new(|_, _, _| unreachable!()));
+        let stream = channel.open_stream().await.unwrap();
+        let id = stream.id();
+        let serve = serve_tcp_stream(id, stream.rx, &channel, &service);
+        let exchange = async {
+            let (mut socket, _) = backend.accept().await.unwrap();
+            assert_eq!(read_frame(&mut peer).await.unwrap().kind, KIND_OPEN);
+            for frame in [
+                Frame::new(id, KIND_DATA, b"request".to_vec()),
+                Frame::new(id, KIND_SHUTDOWN_WRITE, vec![]),
+            ] {
+                peer.write_all(&frame.encode()).await.unwrap();
+            }
+            let mut request = Vec::new();
+            socket.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"request");
+            socket.write_all(b"reply").await.unwrap();
+            socket.shutdown().await.unwrap();
+            let mut response = Vec::new();
+            loop {
+                let frame = read_frame(&mut peer).await.unwrap();
+                assert_eq!(frame.stream, id);
+                if frame.kind == KIND_SHUTDOWN_WRITE {
+                    break;
+                }
+                assert_eq!(frame.kind, KIND_DATA);
+                response.extend(frame.payload);
+            }
+            assert_eq!(response, b"reply");
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (result, ()) = tokio::join!(serve, exchange);
+            result.unwrap();
+        })
+        .await
+        .expect("two half-closes must finish without a third close frame");
+        cancel.cancel();
     }
 
     #[tokio::test]
