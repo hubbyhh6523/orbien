@@ -22,7 +22,8 @@
 #   cargo build --release --locked
 #   bash scripts/p2p-benchmark.sh
 # Env: BIN_DIR (default target/release), BENCH_BYTES (default
-# 16777216), BENCH_ROUNDS (default 200), SERVER_PORT,
+# 16777216), BENCH_ROUNDS (default 200 per connection),
+# BENCH_CONCURRENCY (default 1; e.g. 1,16,64,256), SERVER_PORT,
 # REMOTE_PORT, VISITOR_PORT, ECHO_PORT.
 set -Eeuo pipefail
 
@@ -34,6 +35,12 @@ VISITOR_PORT="${VISITOR_PORT:-12232}"
 ECHO_PORT="${ECHO_PORT:-18090}"
 BENCH_BYTES="${BENCH_BYTES:-16777216}"
 BENCH_ROUNDS="${BENCH_ROUNDS:-200}"
+BENCH_CONCURRENCY="${BENCH_CONCURRENCY-1}"
+if [[ ! $BENCH_CONCURRENCY =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ||
+      ! $BENCH_BYTES =~ ^[1-9][0-9]*$ || ! $BENCH_ROUNDS =~ ^[1-9][0-9]*$ ]]; then
+  echo 'expected positive BENCH_BYTES, BENCH_ROUNDS and comma-separated positive BENCH_CONCURRENCY' >&2
+  exit 2
+fi
 SERVER_ADDR="${SERVER_ADDR:-127.0.0.1:$SERVER_PORT}"
 # Throwaway credentials for this local run only.
 TOKEN="p2p-benchmark-throwaway"
@@ -46,6 +53,12 @@ for bin in orbien orbien-server; do
   }
 done
 command -v python3 >/dev/null || { echo "python3 required" >&2; exit 1; }
+
+python3 - "$BENCH_BYTES" "$BENCH_CONCURRENCY" <<'PY'
+import sys
+if max(map(int, sys.argv[2].split(','))) > int(sys.argv[1]):
+    sys.exit('BENCH_BYTES must allow at least one byte per connection')
+PY
 
 WORK="$(mktemp -d)"
 pids=()
@@ -152,7 +165,7 @@ direct_ok=0
 for _ in $(seq 1 60); do
   # Log lines carry ANSI color codes around the field names
   # (state<ESC>[0m<ESC>[2m=<ESC>[0mDirect), so strip them first.
-  if sed 's/\x1b\[[0-9;]*m//g' "$WORK/visitor.log" 2>/dev/null | grep -q "state=Direct"; then
+  if sed 's/\x1b\[[0-9;]*m//g' "$WORK/visitor.log" 2>/dev/null | grep "state=Direct" >/dev/null; then
     direct_ok=1; break
   fi
   sleep 0.5
@@ -165,66 +178,97 @@ fi
 wait_tcp "$REMOTE_PORT"
 wait_tcp "$VISITOR_PORT"
 
-echo "P2P benchmark: server=$SERVER_ADDR bytes=$BENCH_BYTES rounds=$BENCH_ROUNDS"
+echo "P2P benchmark: server=$SERVER_ADDR bytes=$BENCH_BYTES rounds=$BENCH_ROUNDS concurrency=$BENCH_CONCURRENCY"
 echo "(loopback relay hop is nearly free — see script header)"
-python3 - "$REMOTE_PORT" "$VISITOR_PORT" "$BENCH_BYTES" "$BENCH_ROUNDS" <<'PY'
-import socket, sys, threading, time
+python3 - "$REMOTE_PORT" "$VISITOR_PORT" "$BENCH_BYTES" "$BENCH_ROUNDS" "$BENCH_CONCURRENCY" <<'PY'
+import asyncio
+import sys
+import time
+from statistics import median
 
-relay_port, direct_port, total, rounds = (int(x) for x in sys.argv[1:5])
+relay_port, direct_port, total, rounds = map(int, sys.argv[1:5])
+levels = list(map(int, sys.argv[5].split(',')))
+msg = b'x' * 64
+payload = b'y' * 65536
 
-def measure(port):
-    # Latency: ping-pong small messages on one connection.
-    with socket.create_connection(("127.0.0.1", port), timeout=30) as s:
-        msg = b"x" * 64
-        s.sendall(msg); s.recv(64)  # warm-up
-        t0 = time.perf_counter()
-        for _ in range(rounds):
-            s.sendall(msg)
-            got = b""
-            while len(got) < len(msg):
-                chunk = s.recv(len(msg) - len(got))
-                if not chunk:
-                    raise ConnectionError("echo closed early")
-                got += chunk
-        rtt_ms = (time.perf_counter() - t0) / rounds * 1000
-    # Throughput: stream `total` bytes through the echo, full duplex.
-    with socket.create_connection(("127.0.0.1", port), timeout=60) as s:
-        payload = b"y" * 65536
-        received = [0]
-        def reader():
-            next_mark = total // 4
-            while received[0] < total:
-                chunk = s.recv(262144)
-                if not chunk:
-                    break
-                received[0] += len(chunk)
-                if received[0] >= next_mark:
-                    # Progress marks: a stall shows up as one long
-                    # gap instead of a uniformly slow transfer.
-                    print(f"  ... {received[0]}/{total} bytes "
-                          f"at {time.perf_counter() - t0:.2f}s", flush=True)
-                    next_mark += total // 4
-        th = threading.Thread(target=reader)
-        t0 = time.perf_counter()
-        th.start()
-        sent = 0
-        while sent < total:
-            n = min(len(payload), total - sent)
-            s.sendall(payload[:n])
-            sent += n
-        th.join()
-        elapsed = time.perf_counter() - t0
-        if received[0] != total:
-            raise ConnectionError(f"echo short: {received[0]}/{total}")
-    return rtt_ms, total / elapsed / 1e6  # MB/s
 
-results = {}
-for name, port in [("relay", relay_port), ("direct", direct_port)]:
-    rtt, mbps = measure(port)
-    results[name] = (rtt, mbps)
-    print(f"{name:7s} rtt {rtt:8.3f} ms   throughput {mbps:9.2f} MB/s")
-r, d = results["relay"], results["direct"]
-if r[1] > 0:
-    print(f"direct/relay throughput ratio: {d[1] / r[1]:.2f}x "
-          f"(loopback only — not a LAN/WAN claim)")
+async def ping(reader, writer):
+    writer.write(msg)
+    await writer.drain()
+    if await asyncio.wait_for(reader.readexactly(len(msg)), 30) != msg:
+        raise ValueError('wrong ping echo')
+
+
+async def latency(reader, writer):
+    samples = []
+    for _ in range(rounds):
+        start = time.perf_counter_ns()
+        await ping(reader, writer)
+        samples.append(time.perf_counter_ns() - start)
+    return samples
+
+
+async def send(writer, size):
+    while size:
+        chunk = payload[:size]
+        writer.write(chunk)
+        await asyncio.wait_for(writer.drain(), 60)
+        size -= len(chunk)
+
+
+async def receive(reader, size):
+    while size:
+        chunk = await asyncio.wait_for(reader.read(min(size, len(payload))), 60)
+        if not chunk:
+            raise ConnectionError(f'echo closed with {size} bytes outstanding')
+        if chunk != payload[:len(chunk)]:
+            raise ValueError('wrong throughput echo')
+        size -= len(chunk)
+
+
+async def measure(port, count):
+    connections = []
+
+    async def connect():
+        reader, writer = await asyncio.open_connection('127.0.0.1', port)
+        connections.append((reader, writer))
+        await ping(reader, writer)
+
+    try:
+        # Warm every connection before starting any timed round.
+        await asyncio.wait_for(asyncio.gather(*(connect() for _ in range(count))), 30)
+        batches = await asyncio.gather(*(latency(r, w) for r, w in connections))
+        samples = sorted(ns / 1e6 for batch in batches for ns in batch)
+
+        # Fixed aggregate budget, full duplex to avoid echo backpressure.
+        share, extra = divmod(total, count)
+        streams = []
+        for i, (reader, writer) in enumerate(connections):
+            size = share + (i < extra)
+            streams.extend((send(writer, size), receive(reader, size)))
+        start = time.perf_counter()
+        await asyncio.gather(*streams)
+        return samples, total / (time.perf_counter() - start) / 1e6
+    finally:
+        for _, writer in connections:
+            writer.close()
+
+
+async def main():
+    for count in levels:
+        rates = {}
+        for name, port in [('relay', relay_port), ('direct', direct_port)]:
+            print(f'measuring {name} concurrency={count}', flush=True)
+            samples, rate = await measure(port, count)
+            n = len(samples)
+            rates[name] = rate
+            print(f'{name} concurrency={count} samples={n} rtt_ms '
+                  f'mean={sum(samples)/n:.3f} p50={median(samples):.3f} '
+                  f'p95={samples[(95*n-1)//100]:.3f} p99={samples[(99*n-1)//100]:.3f} '
+                  f'throughput={rate:.2f} MB/s', flush=True)
+        print(f"direct/relay throughput ratio: {rates['direct']/rates['relay']:.2f}x "
+              f"(concurrency={count}, not a LAN/WAN claim)")
+
+
+asyncio.run(main())
 PY

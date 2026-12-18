@@ -15,9 +15,10 @@ for line in fileinput.input(encoding='utf-8', errors='replace'):
 
 if not samples:
     raise SystemExit('No stage events. Enable RUST_LOG=orbien_timing=debug and use text logs.')
-print('stage\tcount\tmedian_us\tp95_us')
+print('stage\tcount\tp50_us\tp95_us\tp99_us')
 for stage, values in sorted(samples.items()):
     values.sort()
     n = len(values)
     # Nearest rank, with a one-based rank converted to a zero-based index.
-    print(stage, n, median(values), values[(95 * n - 1) // 100], sep='\t')
+    print(stage, n, median(values), values[(95 * n - 1) // 100],
+          values[(99 * n - 1) // 100], sep='\t')
