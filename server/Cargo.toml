@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 orbien-core = { workspace = true }
 tokio = { workspace = true }
+futures-util = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

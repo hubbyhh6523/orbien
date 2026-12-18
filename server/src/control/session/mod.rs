@@ -570,10 +570,21 @@ impl Control {
         self.health.lock().await.state(name)
     }
 
-    /// #4: (name, state) for every tunnel this session registered.
-    /// Used by the dashboard snapshot.
-    pub async fn health_snapshot(&self) -> Vec<(String, HealthState)> {
-        self.health.lock().await.snapshot()
+    /// Use one tunnel list for both the count and the displayed rows. Drop
+    /// the tunnel lock before looking up health; never nest these locks.
+    pub(crate) async fn dashboard_tunnels(&self) -> Vec<(TunnelSummary, HealthState)> {
+        let summaries = self.tunnel_summaries().await;
+        if summaries.is_empty() {
+            return Vec::new();
+        }
+        let health = self.health.lock().await;
+        summaries
+            .into_iter()
+            .map(|summary| {
+                let state = health.state(&summary.name);
+                (summary, state)
+            })
+            .collect()
     }
 
     /// #4: record a tunnel's registration in the health store. An

@@ -712,6 +712,40 @@ mod tests {
             .port()
     }
 
+    #[tokio::test]
+    async fn dashboard_releases_tunnel_lock_before_matching_health() {
+        use orbien_core::msg::HealthState;
+
+        let (control, _peer) = test_control("sess-dashboard");
+        control
+            .register_tunnel(
+                &tunnel("web", "tcp", free_tcp_port().await),
+                RegisterMode::CreateOnly,
+                TunnelOrigin::Config,
+            )
+            .await
+            .unwrap();
+        assert_eq!(control.dashboard_tunnels().await[0].1, HealthState::Unknown);
+        let mut health = control.health.lock().await;
+        health.note_registered("web", 1);
+        health.note_registered("stale", 2);
+        health.apply_report("web", HealthState::Healthy);
+        let rows = control.dashboard_tunnels();
+        tokio::pin!(rows);
+        tokio::select! {
+            biased;
+            _ = &mut rows => panic!("health read should be waiting"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(control.tunnels.try_lock().is_ok());
+        drop(health);
+        let rows = rows.await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.name, "web");
+        assert_eq!(rows[0].1, HealthState::Healthy);
+        control.shutdown().await;
+    }
+
     /// #10 slice 1: create-only rejects an existing name inside the
     /// registration path and leaves the existing tunnel untouched;
     /// a fresh name registers normally.

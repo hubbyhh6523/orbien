@@ -2,7 +2,12 @@ use super::Service;
 use crate::dashboard::model::{ClientInfo, TunnelInfo};
 use crate::metrics::{MetricsReader, TunnelSnapshot};
 use crate::tunnel::TunnelSummary;
+use futures_util::{stream, StreamExt};
 use std::collections::BTreeMap;
+
+// Per snapshot, not per worker: bound outstanding lock waits and temporary
+// results without spawning one task per client. Output is sorted below.
+const SESSION_READ_LIMIT: usize = 8;
 
 pub struct DashboardSnapshot {
     pub clients: Vec<crate::dashboard::model::ClientInfo>,
@@ -36,28 +41,22 @@ impl Service {
         let mut tunnels = Vec::new();
         let mut tunnel_type_count: BTreeMap<String, usize> = BTreeMap::new();
 
-        for ctrl in controls {
-            let tunnel_count = ctrl.tunnel_count().await;
+        let mut online = stream::iter(controls)
+            .map(|ctrl| async move {
+                let rows = ctrl.dashboard_tunnels().await;
+                (ctrl, rows)
+            })
+            .buffer_unordered(SESSION_READ_LIMIT);
+        while let Some((ctrl, rows)) = online.next().await {
+            let tunnel_count = rows.len();
             let mut active_connections = 0usize;
-            // #4: the health states this client last reported, by
-            // tunnel name. A tunnel with no entry never reported and
-            // stays `unknown`.
-            let health = ctrl.health_snapshot().await;
-            let health_by_name: std::collections::HashMap<&str, &str> = health
-                .iter()
-                .map(|(name, state)| (name.as_str(), state.as_str()))
-                .collect();
-            for s in ctrl.tunnel_summaries().await {
+            for (s, health) in rows {
                 *tunnel_type_count.entry(s.tunnel_type.clone()).or_default() += 1;
-                let health = health_by_name
-                    .get(s.name.as_str())
-                    .copied()
-                    .unwrap_or("unknown");
                 let traffic = metrics.tunnel_snapshot(&s.name);
                 let info = tunnel_info(
                     s,
                     &ctrl.session_id,
-                    Presence::Online(health),
+                    Presence::Online(health.as_str()),
                     traffic.as_ref(),
                 );
                 active_connections += info.active_connections;
@@ -186,6 +185,26 @@ fn format_tunnel_time(unix: Option<i64>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dashboard_drains_multiple_windows_in_session_order() {
+        let svc = Service::new(Default::default()).unwrap();
+        let count = SESSION_READ_LIMIT * 2 + 1;
+        let mut peers = Vec::new();
+        for i in (0..count).rev() {
+            let (ctrl, peer) = crate::control::test_control(&format!("client-{i:03}"));
+            peers.push(peer);
+            svc.sessions.install(ctrl).await;
+        }
+        let view = svc.dashboard_snapshot().await;
+        assert_eq!(view.clients.len(), count);
+        assert_eq!(view.total_client_counts, count);
+        assert!(view.tunnels.is_empty());
+        for (i, client) in view.clients.iter().enumerate() {
+            assert_eq!(client.session_id, format!("client-{i:03}"));
+            assert_eq!(client.tunnel_count, 0);
+        }
+    }
 
     fn summary() -> TunnelSummary {
         TunnelSummary {

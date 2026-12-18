@@ -138,16 +138,6 @@ impl HealthStore {
         Some(state)
     }
 
-    /// Snapshot for the dashboard: (name, state) for every tunnel this
-    /// session registered. The caller decides how to merge it with the
-    /// tunnel list.
-    pub fn snapshot(&self) -> Vec<(String, HealthState)> {
-        self.entries
-            .iter()
-            .map(|(name, entry)| (name.clone(), entry.state))
-            .collect()
-    }
-
     fn rate_limit_ok(&mut self) -> bool {
         let now = Instant::now();
         if now.duration_since(self.window_start) >= Duration::from_secs(60) {
