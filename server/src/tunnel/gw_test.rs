@@ -115,7 +115,8 @@ async fn data_pool_full_refuses_second_stream() {
     );
 }
 
-/// Repro 2 (HTTP): a second session must not take over a tunnel name.#[tokio::test]
+/// Repro 2 (HTTP): a second session must not take over a tunnel name.
+#[tokio::test]
 async fn http_same_name_takeover_by_other_session_rejected() {
     let gw = HttpGw::new(8080);
     let a = make_control("sess-a");
