@@ -56,7 +56,12 @@ const MAX_FRAME_PAYLOAD: usize = 64 * 1024;
 const TCP_CHUNK: usize = 32 * 1024;
 const MAX_STREAMS: usize = 256;
 const FRAME_QUEUE: usize = 64;
+// Allow a slow consumer one additional burst without stalling unrelated
+// streams. The shared budget still caps the channel at 256 * 32 frames,
+// even for tiny/empty frames. No reordering, drops or per-frame tasks.
 const STREAM_QUEUE: usize = 32;
+const STREAM_BURST: usize = STREAM_QUEUE;
+const MIN_FRAME_CHARGE: usize = MAX_FRAME_PAYLOAD / STREAM_QUEUE;
 // Shared by all inbound stream queues. Excludes one frame being decoded,
 // frames already handed to consumers, and the separate bounded writer queue.
 const QUEUED_PAYLOAD_BYTES: usize = MAX_STREAMS * MAX_FRAME_PAYLOAD; // 16 MiB
@@ -448,7 +453,8 @@ async fn enqueue_frame(
     budget: &Arc<Semaphore>,
     frame: Frame,
 ) -> bool {
-    let Ok(permit) = budget.clone().acquire_many_owned(frame.payload.len() as u32).await else {
+    let charge = frame.payload.len().max(MIN_FRAME_CHARGE) as u32;
+    let Ok(permit) = budget.clone().acquire_many_owned(charge).await else {
         return false;
     };
     tx.send((frame, permit)).await.is_ok()
@@ -494,7 +500,7 @@ impl P2pChannel {
             return None;
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = mpsc::channel(STREAM_QUEUE);
+        let (tx, rx) = mpsc::channel(STREAM_QUEUE + STREAM_BURST);
         {
             let mut streams = self.streams.lock().await;
             if streams.len() >= MAX_STREAMS {
@@ -515,7 +521,9 @@ impl P2pChannel {
 
     async fn send(&self, frame: Frame) -> bool {
         matches!(
-            self.closed.run_until_cancelled(self.frames.send(frame)).await,
+            self.closed
+                .run_until_cancelled(self.frames.send(frame))
+                .await,
             Some(Ok(()))
         )
     }
@@ -677,7 +685,7 @@ where
                     }
                     KIND_HELLO => {}
                     KIND_OPEN => {
-                        let (tx, rx) = mpsc::channel(STREAM_QUEUE);
+                        let (tx, rx) = mpsc::channel(STREAM_QUEUE + STREAM_BURST);
                         let accepted = {
                             let mut streams = channel.streams.lock().await;
                             if streams.len() >= MAX_STREAMS || streams.contains_key(&frame.stream) {
@@ -700,12 +708,8 @@ where
                         let closing = frame.kind == KIND_CLOSE;
                         let tx = channel.streams.lock().await.get(&id).cloned();
                         if let Some(tx) = tx {
-                            // Bounded queue: a stalled backend stalls
-                            // the reader, which stalls KCP window —
-                            // backpressure, at the cost of head-of-line
-                            // blocking between streams.
-                            // ponytail: per-stream flow control if a
-                            // slow stream ever starves the others.
+                            // ponytail: sustained overload still backpressures the
+                            // wire. Full isolation needs negotiated peer credits.
                             let send = enqueue_frame(&tx, &budget, frame);
                             let Some(sent) = cancel.run_until_cancelled(send).await else {
                                 break;
@@ -1284,7 +1288,10 @@ async fn run_tcp_visitor(
         tokio::spawn(async move {
             if let Some(channel) = wait_channel(&shared, budget).await {
                 if let Some(stream) = channel.open_stream().await {
-                    channel.closed.run_until_cancelled(copy_tcp_app(app, stream)).await;
+                    channel
+                        .closed
+                        .run_until_cancelled(copy_tcp_app(app, stream))
+                        .await;
                     return;
                 }
             }
@@ -1664,34 +1671,39 @@ mod tests {
 
     #[tokio::test]
     async fn shared_payload_budget_returns_on_dequeue_drop_and_cancel() {
-        let budget = Arc::new(Semaphore::new(10));
+        let unit = MIN_FRAME_CHARGE;
+        let budget = Arc::new(Semaphore::new(10 * unit));
         let (a, mut rx_a) = mpsc::channel(1);
         let (b, rx_b) = mpsc::channel(1);
-        let data = |id, n| Frame::new(id, KIND_DATA, vec![1; n]);
+        let data = |id, n| Frame::new(id, KIND_DATA, vec![1; n * unit]);
         assert!(enqueue_frame(&a, &budget, data(1, 7)).await);
-        assert_eq!(budget.available_permits(), 3);
+        assert_eq!(budget.available_permits(), 3 * unit);
         let send = enqueue_frame(&b, &budget, data(2, 4));
         tokio::pin!(send);
         std::future::poll_fn(|cx| {
             assert!(std::future::Future::poll(send.as_mut(), cx).is_pending());
             Poll::Ready(())
-        }).await;
+        })
+        .await;
         drop(rx_a.recv().await.unwrap());
         assert!(send.await);
-        assert_eq!(budget.available_permits(), 6);
-        // b is full: cancelling while waiting for its slot must refund 6 bytes.
+        assert_eq!(budget.available_permits(), 6 * unit);
+        // b is full: cancelling while waiting for its slot must refund all units.
         {
             let blocked = enqueue_frame(&b, &budget, data(2, 6));
             tokio::pin!(blocked);
             std::future::poll_fn(|cx| {
                 assert!(std::future::Future::poll(blocked.as_mut(), cx).is_pending());
                 Poll::Ready(())
-            }).await;
+            })
+            .await;
             assert_eq!(budget.available_permits(), 0);
         }
-        assert_eq!(budget.available_permits(), 6);
+        assert_eq!(budget.available_permits(), 6 * unit);
         drop(rx_b);
-        assert_eq!(budget.available_permits(), 10);
+        assert_eq!(budget.available_permits(), 10 * unit);
+        assert!(enqueue_frame(&a, &budget, data(1, 0)).await);
+        assert_eq!(budget.available_permits(), 9 * unit);
     }
 
     #[tokio::test]
@@ -1715,6 +1727,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mux_slow_burst_preserves_order_and_allows_fast_stream_and_ping() {
+        let (a, mut peer) = tokio::io::duplex(4096);
+        let cancel = CancellationToken::new();
+        let channel = spawn_channel(a, cancel.clone(), Arc::new(|_, _, _| unreachable!()));
+        let mut slow = channel.open_stream().await.unwrap();
+        let mut fast = channel.open_stream().await.unwrap();
+        for id in [slow.id(), fast.id()] {
+            assert_eq!(read_frame(&mut peer).await.unwrap().stream, id);
+        }
+        for i in 0..STREAM_QUEUE + 3 {
+            let data = Frame::new(slow.id(), KIND_DATA, vec![i as u8]);
+            peer.write_all(&data.encode()).await.unwrap();
+        }
+        for frame in [
+            Frame::new(slow.id(), KIND_SHUTDOWN_WRITE, vec![]),
+            Frame::new(slow.id(), KIND_CLOSE, vec![]),
+            Frame::new(fast.id(), KIND_DATA, vec![99]),
+            Frame::new(0, KIND_PING, vec![]),
+        ] {
+            peer.write_all(&frame.encode()).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert_eq!(fast.recv().await, Some(MuxEvent::Data(vec![99])));
+            assert_eq!(read_frame(&mut peer).await.unwrap().kind, KIND_PONG);
+            for i in 0..STREAM_QUEUE + 3 {
+                assert_eq!(slow.recv().await, Some(MuxEvent::Data(vec![i as u8])));
+            }
+            assert_eq!(slow.recv().await, Some(MuxEvent::ShutdownWrite));
+            assert_eq!(slow.recv().await, Some(MuxEvent::Closed));
+            assert_eq!(slow.recv().await, None);
+        })
+        .await
+        .expect("a short burst on one stream must not stall the other stream or ping");
+        cancel.cancel();
+    }
+
+    #[tokio::test]
     async fn mux_cancel_releases_full_queues() {
         let (a, mut peer) = tokio::io::duplex(9);
         let cancel = CancellationToken::new();
@@ -1724,8 +1773,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             // Do not drain either direction. The last incoming frame blocks
             // on the stream queue; one outgoing frame is stuck in write_all.
-            for _ in 0..=STREAM_QUEUE {
-                peer.write_all(&Frame::new(id, KIND_DATA, vec![1]).encode()).await.unwrap();
+            for _ in 0..=STREAM_QUEUE + STREAM_BURST {
+                peer.write_all(&Frame::new(id, KIND_DATA, vec![1]).encode())
+                    .await
+                    .unwrap();
             }
             for _ in 0..=FRAME_QUEUE {
                 assert!(stream.send(&[2; 64]).await);
