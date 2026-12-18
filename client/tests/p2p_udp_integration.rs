@@ -70,11 +70,10 @@ async fn channel_pair(
     .expect("connect_initiator failed");
     // Responder task must still be serving.
     assert!(!responder.is_finished());
-    std::mem::forget(responder);
+    drop(responder); // Detach; the tests stop the responder via cancel.
     (channel, cancel)
 }
 
-#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tcp_streams_reach_backend_concurrently() {
     // Echo backend.
@@ -129,7 +128,6 @@ async fn tcp_streams_reach_backend_concurrently() {
 /// The UDP backend must receive exactly the payload sent — no
 /// hello/probe byte leaks into it — and datagram boundaries are
 /// preserved in both directions.
-#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn udp_datagrams_exact_and_boundaries_preserved() {
     let backend = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -171,7 +169,6 @@ async fn udp_datagrams_exact_and_boundaries_preserved() {
 
 /// A visitor whose protocol does not match the tunnel kind is
 /// refused at hello time.
-#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protocol_mismatch_refused() {
     let (resp_sock, resp_addr) = bind_udp().await;
@@ -217,7 +214,6 @@ async fn protocol_mismatch_refused() {
 /// A visitor with the wrong secretKey fails the Noise
 /// handshake: no channel, and the backend is never dialed
 /// (the responder errors out before serving).
-#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_secret_key_refused() {
     let (resp_sock, resp_addr) = bind_udp().await;
