@@ -1,10 +1,56 @@
 use orbien_core::net::http_forward::{
     forward_one, validate_single_request, ForwardLimits,
 };
+use std::io::{self, ErrorKind};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
+
+const FIRST_RESPONSE: &[u8] =
+    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nConnection: close\r\n\r\nOK";
+
+fn check_pipeline_response(
+    response: &[u8],
+    read: io::Result<usize>,
+    allow_reset: bool,
+) -> io::Result<()> {
+    match read {
+        Ok(_) => {}
+        Err(e) if allow_reset && e.kind() == ErrorKind::ConnectionReset => {}
+        Err(e) => return Err(e),
+    }
+    if response != FIRST_RESPONSE {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("expected exactly one complete response, got {response:?}"),
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn pipeline_reset_requires_exactly_one_complete_response() {
+    let reset = || Err(ErrorKind::ConnectionReset.into());
+    let full = FIRST_RESPONSE;
+    check_pipeline_response(full, Ok(full.len()), false).unwrap();
+    check_pipeline_response(full, reset(), true).unwrap();
+    assert!(check_pipeline_response(full, reset(), false).is_err());
+    let broken_pipe = Err(ErrorKind::BrokenPipe.into());
+    assert!(check_pipeline_response(full, broken_pipe, true).is_err());
+
+    for len in 0..full.len() {
+        assert!(check_pipeline_response(&full[..len], reset(), true).is_err());
+        assert!(check_pipeline_response(&full[..len], Ok(len), true).is_err());
+    }
+    let mut wrong_status = full.to_vec();
+    wrong_status[b"HTTP/1.1 ".len()] = b'5';
+    assert!(check_pipeline_response(&wrong_status, reset(), true).is_err());
+
+    let double = full.repeat(2);
+    assert!(check_pipeline_response(&double, reset(), true).is_err());
+    assert!(check_pipeline_response(&double, Ok(double.len()), true).is_err());
+}
 
 async fn run_wire(
     input: Vec<u8>,
@@ -103,20 +149,17 @@ async fn run_wire(
     client.write_all(&input).await.unwrap();
 
     let mut response = Vec::new();
-    timeout(
+    let read = timeout(
         Duration::from_secs(3),
         client.read_to_end(&mut response),
     )
     .await
-    .unwrap()
     .unwrap();
 
-    assert!(response.ends_with(b"\r\n\r\nOK"));
-    assert!(
-        response
-            .windows(19)
-            .any(|w| w == b"Connection: close\r\n")
-    );
+    // Only the streamed case leaves the pipelined request unread on
+    // the gateway socket. macOS can report reset instead of EOF here.
+    let allow_reset = cfg!(target_os = "macos") && !prefetch;
+    check_pipeline_response(&response, read, allow_reset).unwrap();
 
     gateway.await.unwrap();
     let received = backend.await.unwrap();
