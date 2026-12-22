@@ -424,6 +424,15 @@ impl Control {
     /// A `socks5Udp` registration from a client that did not is
     /// ignored (no UDP sidecar): such a client cannot serve the
     /// framed datagram data connection.
+    /// P4: whether this client advertised `p2p-fec-v1`
+    /// (only sent when `[p2p.fec] enabled`). The broker
+    /// negotiates FEC only when both peers did.
+    pub fn supports_p2p_fec(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c == orbien_core::msg::CAPABILITY_P2P_FEC_V1)
+    }
+
     pub fn supports_socks5_udp(&self) -> bool {
         self.capabilities
             .iter()

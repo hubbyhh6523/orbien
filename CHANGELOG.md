@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Added
+- **P2P FEC 前向纠错 + 乱序重排**（tsubasa 借鉴 P4/P5，clean-room 机制实现）：`[p2p.fec] enabled = false`（默认关 = 纯 KCP 字节级不变），两端都开时 broker 经 `p2p-fec-v1` 能力协商（仅 enabled 时通告），旧版/未开对端或旧服务端自动降级纯 KCP。KCP 之下系统 Reed-Solomon（GF(256) 自研实现，无新依赖——`reed-solomon-erasure` 正在找维护者且 2022 年后无新版）：源包立即发出不加延迟，每 `gen`（默认 16）个源包按接收端实测丢包率自适应生成修复包（目标残余丢包 `target` 默认 0.1%，开销上限 `maxOverhead` 默认 50%；干净链路 R=0、仅 17 字节头约 1.4% 开销；10% 丢包 R=6 残余约 0.03%，20% 丢包撞开销上限 R=8 残余约 0.34%），薄流 10ms 提前关代。解不出的代由接收端 HARQ 请求新鲜修复行而非重传原包。入站乱序包在进 KCP 前重排，等待上限 `reorderMs` 默认 40。**行为变更**：无默认变化；开启后每包多 17 字节头、丢包时多发修复包占带宽。真实链路 lossbench 对照待 119/Box 复测。
 - **P2P 多路径选路**（tsubasa 借鉴 P3，clean-room 机制实现）：`[p2p] paths = 1..=4`（默认 1 = 单路径现状，字节级不变）时每地址族绑多个源端口 socket 打洞，保留多条已验证候选流；数据走实测最优流，轮转 trial 流以 16 字节探针（`pathProbeIntervalMs` 默认 1000）测丢包/RTT，挑战者须以丢包差 >5% 或同等丢包下 RTT 低 30% 以上持续赢 3 个评估窗才切换，防抖。KCP 之下多路径 transport 归一化源地址，会话身份不随路径切换变化；对端单路径时探针无人 ack、永不切换，优雅降级（建议两端同开）。**行为变更**：无默认变化；开启后多绑 socket、多发小探针，对端监听端口段需防火墙/安全组放行。真实双链路丢包对照待 netns/实机复测。
 - **P2P 出口 pacing**（tsubasa 借鉴 P1，clean-room 机制实现）：`[p2p] pacing = "off" | "auto" | "<rate>"`（默认 off，rate 如 `"32mbps"`/`"4m"`），writer 出口令牌桶匀速发包摊平突发，延迟梯度（当前 RTT − 基线 RTT，取现有 ping/pong 采样、无新探测包）按 ±10%/样本修正速率上限，`pacingQueueTargetMs` 默认 30，`pacingCompete` 默认 true（不向交叉流量让步；false 时 auto 上限为实测吞吐×1.1）。data 帧经 per-stream DRR 公平队列，control 帧优先。**行为变更**：无默认变化；开启后突发被摊平，满载排队延迟下降、瞬时峰值速率受限。
 

@@ -85,6 +85,15 @@ pub const CAPABILITY_P2P_V3: &str = "p2p-v3";
 /// advertisement, exactly like `health-report-v1`.
 pub const CAPABILITY_P2P_STATUS_V1: &str = "p2p-status-v1";
 
+/// Capability for FEC under KCP on the direct channel
+/// (tsubasa-borrow P4). Advertised only when the client
+/// config has `[p2p.fec] enabled = true` — unlike the other
+/// p2p capabilities this is an opt-in signal, not just
+/// protocol support. The broker sets `fec` in `P2pReady`
+/// only when both sides advertised it; otherwise both sides
+/// run plain KCP (old peer / old server downgrade).
+pub const CAPABILITY_P2P_FEC_V1: &str = "p2p-fec-v1";
+
 /// Capability for explicit `ReqDataConn` refusal (#64): the client
 /// advertises it in `Login` (it can send [`ReqDataConnReject`])
 /// and the server advertises it in `LoginResp` (it accepts them
@@ -629,6 +638,11 @@ pub struct P2pReady {
     /// on P2P messages from a server that advertised `p2p-v3`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub responder: bool,
+    /// Both peers advertised `p2p-fec-v1`: run FEC under KCP
+    /// on the direct channel. False from an old server or
+    /// when either side has FEC disabled — plain KCP.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fec: bool,
 }
 
 mod b64_bytes {
@@ -748,6 +762,7 @@ mod compat_tests {
             responder_observed_addr: String::new(),
             tunnel_name: "my-tunnel".into(),
             responder: true,
+            fec: false,
         };
         let json = serde_json::to_string(&ready).unwrap();
         let back: P2pReady = serde_json::from_str(&json).unwrap();
