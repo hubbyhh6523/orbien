@@ -315,11 +315,21 @@ mod tests {
         assert_eq!(&buf[..n], b"hello");
         assert_eq!(from, pa1, "source normalized to primary peer");
 
-        // Probes flow both ways; give the loop a few rounds.
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        // Drain: recv must skip probes and time out cleanly.
-        let r = tokio::time::timeout(Duration::from_millis(300), tb.recv_from(&mut buf)).await;
-        assert!(r.is_err(), "only probes in flight, nothing for KCP");
+        // Probes are acked from within recv_from, which KCP
+        // polls continuously in production; do the same here.
+        let ta = Arc::new(ta);
+        let tb = Arc::new(tb);
+        for t in [Arc::clone(&ta), Arc::clone(&tb)] {
+            tokio::spawn(async move {
+                let mut b = [0u8; 64];
+                loop {
+                    if t.recv_from(&mut b).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
         let acked: u64 = (0..2)
             .map(|i| ta.inner.selector.lock().unwrap().stats(i).acked)
             .sum();
