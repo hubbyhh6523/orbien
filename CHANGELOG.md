@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **pacing auto 速率塌陷**（119 netns 20mbit+25ms 复测：auto 0.40 Mbps vs off 10–15）：根因不在控制器参数而在 RTT 采样匹配——pong 只对最近一次 ping 计时，pacing 的 250ms ping  cadence 下 RTT 一旦超过 250ms，样本就只是距上次 ping 的相位，延迟梯度 baseline 被压向零，之后每个样本都读成排队、速率每样本减半到 16 KiB/s 地板且队列排空也不恢复（baseline 已污染）。修复：ping 帧带序号、pong 回显序号精确匹配；pacing 开启时只保持一个 ping 在途（样本至多每 RTT epoch 一个，旧版对端空 pong 也无歧义，2s 未答视为丢失重发）；控制器降速加冷却，同一站立队列至多每 RTT epoch 砍一次；auto 去掉慢启动倍增（2 MiB/s 起步倍增越过链路速率、在首个排队样本返回前把站立队列灌进 KCP 发送缓冲，RTT 膨胀到秒级、吞吐塌到窗口/RTT），改为 1 MiB/s 起步 +10%/样本探速，降速改为 Vegas 式比例砍速 (baseline+target)/rtt 让队列一个 epoch 内排空；有效排队目标下限为在途 credit 窗口排空时间（带内 ping 排在已入队 KCP 的在途数据之后，实测排队有此下限，目标低于它不可达、只会砍到地板）。**行为变更**：无默认变化（`pacing="off"` 不变）；ping/pong 帧多 8 字节序号载荷，旧版对端忽略载荷、回空 pong 仍兼容。
 - **P2P 多路径交叉配对黑洞 + pacing auto 爬升**（119 netns 复测发现）：多路径打洞时每 socket 探所有候选、两端完成顺序独立，flow 配对任意（两条本地 socket 可能都对同一对端 socket 验证成功）；此前 socket 被 `connect()` 到配对对端且 transport 只认配对源，交叉配对时数据/探针 ack 被内核与 transport 双重丢弃，`paths=2/4` 握手/echo 失败。修复：多路径 socket 不 connect，transport 接受任一已验证对端地址、探针 ack 回实际源地址；单路径（默认 `paths=1`）行为不变。pacing `auto` 此前 512 KiB/s 起步、每 5s ping 样本 +10%，爬到 20 Mbps 约 80s，短流被限速且负载延迟反升；改为 2 MiB/s 起步、慢启动每样本倍增至首次排队信号（上限 64 MiB/s）、排队远超目标时单步最多 -50%，且 pacing 开启时 ping 采样 5s→250ms（关时仍 5s 心跳）。**行为变更**：无默认变化（`paths=1`、`pacing="off"` 不变）；开启 pacing 后 ping 帧频率上升。peer-reflexive 候选学习（对称 NAT 直连）仍未做。
 
 
