@@ -1085,6 +1085,7 @@ async fn write_frames_paced<W: AsyncWrite + Unpin>(
             sent_window_bytes = 0;
             window_start = Instant::now();
             let rate = gradient.on_rtt(Duration::from_micros(rtt_us), measured, start.elapsed());
+            tracing::debug!(rtt_ms = rtt_us / 1000, measured_bps = measured, rate_bps = rate, "pacing gradient step");
             bucket.set_rate(rate, start.elapsed());
         }
         if let Some(frame) = control.pop_front() {
