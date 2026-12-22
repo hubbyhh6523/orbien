@@ -185,6 +185,10 @@ password = "CHANGE_ME_base64"
 #enableUdp = true
 # Fall back to relayAddr when punching fails (default true).
 #allowRelay = true
+# Egress pacing: "off" (default) | "auto" | rate like "32mbps"/"4m".
+#pacing = "off"
+#pacingQueueTargetMs = 30
+#pacingCompete = true
 #
 #[[p2p.visitors]]
 #name = "ssh-remote"

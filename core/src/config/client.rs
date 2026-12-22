@@ -150,6 +150,40 @@ pub struct P2pConfig {
     /// Visitor entries: local listeners whose connections are
     /// carried to a peer client's marked tunnel over the direct
     /// channel.
+    /// Egress pacing for the direct channel: `"off"` (default),
+    /// `"auto"`, or a rate (`"32mbps"`, `"4m"` = 4 MiB/s).
+    /// Smooths send bursts with a token bucket and corrects the
+    /// rate ceiling by queueing delay (RTT minus baseline RTT),
+    /// trading a little peak burst for far lower loaded latency.
+    #[serde(
+        default = "default_pacing",
+        rename = "pacing",
+        skip_serializing_if = "is_default_pacing"
+    )]
+    pub pacing: String,
+
+    /// Queueing-delay target for pacing, milliseconds.
+    /// Default 30.
+    #[serde(
+        default = "default_pacing_queue_target_ms",
+        rename = "pacingQueueTargetMs",
+        alias = "pacing_queue_target_ms",
+        skip_serializing_if = "is_default_pacing_queue_target_ms"
+    )]
+    pub pacing_queue_target_ms: u32,
+
+    /// Pacing compete mode (default true): do not yield the
+    /// rate ceiling to cross traffic filling the queue. With
+    /// `false` the auto ceiling caps at measured throughput
+    /// x 1.1.
+    #[serde(
+        default = "default_true",
+        rename = "pacingCompete",
+        alias = "pacing_compete",
+        skip_serializing_if = "is_true"
+    )]
+    pub pacing_compete: bool,
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visitors: Vec<P2pVisitorConfig>,
 }
@@ -161,6 +195,9 @@ impl Default for P2pConfig {
             timeout_secs: default_p2p_timeout_secs(),
             enable_udp: true,
             allow_relay: true,
+            pacing: default_pacing(),
+            pacing_queue_target_ms: default_pacing_queue_target_ms(),
+            pacing_compete: true,
             visitors: Vec::new(),
         }
     }
@@ -182,6 +219,26 @@ impl P2pConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn default_pacing() -> String {
+    "off".to_string()
+}
+
+fn is_default_pacing(v: &str) -> bool {
+    v == "off"
+}
+
+fn default_pacing_queue_target_ms() -> u32 {
+    30
+}
+
+fn is_default_pacing_queue_target_ms(v: &u32) -> bool {
+    *v == 30
 }
 
 fn default_p2p_timeout_secs() -> u32 {
@@ -1466,6 +1523,14 @@ impl ClientConfig {
 
     fn validate_p2p(&self) -> anyhow::Result<()> {
         let p2p = &self.p2p;
+        crate::transport::pacing::PacingMode::parse(&p2p.pacing)
+            .map_err(|e| anyhow!("p2p.pacing: {e}"))?;
+        if !(1..=1000).contains(&p2p.pacing_queue_target_ms) {
+            return Err(anyhow!(
+                "p2p.pacingQueueTargetMs must be 1..=1000, got {}",
+                p2p.pacing_queue_target_ms
+            ));
+        }
         if !(1..=60).contains(&p2p.timeout_secs) {
             return Err(anyhow!(
                 "p2p.timeoutSecs must be 1..=60, got {}",

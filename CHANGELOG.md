@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### Added
+- **P2P 出口 pacing**（tsubasa 借鉴 P1，clean-room 机制实现）：`[p2p] pacing = "off" | "auto" | "<rate>"`（默认 off，rate 如 `"32mbps"`/`"4m"`），writer 出口令牌桶匀速发包摊平突发，延迟梯度（当前 RTT − 基线 RTT，取现有 ping/pong 采样、无新探测包）按 ±10%/样本修正速率上限，`pacingQueueTargetMs` 默认 30，`pacingCompete` 默认 true（不向交叉流量让步；false 时 auto 上限为实测吞吐×1.1）。data 帧经 per-stream DRR 公平队列，control 帧优先。**行为变更**：无默认变化；开启后突发被摊平，满载排队延迟下降、瞬时峰值速率受限。
+
 ### Performance
 - QUIC 默认（客户端与服务端共用）流接收窗口从 1 MiB 提至 4 MiB，连接接收与发送窗口从 8 MiB 提至 16 MiB；突发等待访客上限从 32 提至 256，待建立数据连接 burst 从 8 提至 32（客户端同步）。join 转发采用 32 KiB 起步、连续满读倍增至原 512 KiB 上限，降低小流量活跃连接的初始缓冲占用。QUIC 窗口为上限非预分配；更高准入上限可能增加突发资源占用。
 

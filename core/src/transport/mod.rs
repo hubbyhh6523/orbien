@@ -1,4 +1,5 @@
 mod kcp;
+pub mod pacing;
 mod quic;
 mod stream;
 mod tls;

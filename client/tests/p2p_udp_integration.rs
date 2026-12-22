@@ -15,7 +15,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use orbien_client::control::p2p::{connect_initiator, serve_responder, MuxEvent, P2pChannel};
+use orbien_client::control::p2p::{
+    connect_initiator, serve_responder, MuxEvent, P2pChannel, PacingSettings,
+};
 
 const KEY: [u8; 32] = [7u8; 32];
 
@@ -49,6 +51,7 @@ async fn channel_pair(
                 &KEY,
                 deadline,
                 cancel,
+                PacingSettings::off(),
             )
             .await
         })
@@ -63,6 +66,7 @@ async fn channel_pair(
             &KEY,
             deadline,
             cancel.clone(),
+            PacingSettings::off(),
         ),
     )
     .await
@@ -183,6 +187,7 @@ async fn protocol_mismatch_refused() {
         &KEY,
         deadline,
         cancel.clone(),
+        PacingSettings::off(),
     ));
     let result = timeout(
         Duration::from_secs(6),
@@ -194,6 +199,7 @@ async fn protocol_mismatch_refused() {
             &KEY,
             deadline,
             cancel.clone(),
+            PacingSettings::off(),
         ),
     )
     .await
@@ -228,6 +234,7 @@ async fn wrong_secret_key_refused() {
         &KEY,
         deadline,
         cancel.clone(),
+        PacingSettings::off(),
     ));
     let wrong = [9u8; 32];
     let result = timeout(
@@ -240,6 +247,7 @@ async fn wrong_secret_key_refused() {
             &wrong,
             deadline,
             cancel.clone(),
+            PacingSettings::off(),
         ),
     )
     .await

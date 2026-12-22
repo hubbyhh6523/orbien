@@ -4,7 +4,7 @@
 # into a stock client's tunnel
 # backend unless that tunnel is marked `p2p = { service = true }`.
 # Also: duplicate token / self-pairing / malformed token /
-# unknown peer rejected, old clients (no p2p-v2) never paired,
+# unknown peer rejected, old clients (no p2p-v3) never paired,
 # and a marked tunnel completes the broker handshake.
 # Slice 4: a real visitor then pairs with the marked tunnel and
 # its Direct state (+ RTT field shape) must show up in the
