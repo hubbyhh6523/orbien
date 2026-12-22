@@ -313,6 +313,7 @@ impl Control {
                 &secret_key,
                 Instant::now() + self.p2p_budget(),
                 self.cancel.clone(),
+                crate::control::p2p::PacingSettings::from_config(&self.cfg.p2p),
             )
             .await;
             self.p2p_responder_channels.fetch_sub(1, Ordering::SeqCst);
@@ -341,6 +342,7 @@ impl Control {
                                         &secret_key,
                                         deadline,
                                         self.cancel.clone(),
+                                        crate::control::p2p::PacingSettings::from_config(&self.cfg.p2p),
                                     )
                                     .await
                                 }

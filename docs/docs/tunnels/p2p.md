@@ -43,6 +43,9 @@ Visitor 侧（发起访问的客户端）：
 timeoutSecs = 10     # 一次协商的总预算：STUN + broker + 打洞共享
 enableUdp = true     # 直连只走 UDP 打洞 + KCP，没有 TCP connect 路径
 allowRelay = true    # 打洞失败时回退 relay
+pacing = "off"       # 出口 pacing：off（默认）| auto | 速率如 "32mbps"/"4m"
+# pacingQueueTargetMs = 30  # 排队延迟目标（当前 RTT - 基线 RTT）
+# pacingCompete = true      # 不向填队列的交叉流量让步；false 时 auto 上限=实测吞吐×1.1
 
 [[p2p.visitors]]
 name = "ssh-remote"

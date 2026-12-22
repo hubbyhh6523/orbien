@@ -43,7 +43,8 @@ use orbien_core::msg::{P2pStatusReport, P2pVisitorState};
 use orbien_core::p2p::crypto::{
     P2pHandshake, P2pTransport, MAX_RECORD_LEN, MAX_RECORD_PLAINTEXT, RECORD_TAG_LEN,
 };
-use std::collections::HashMap;
+use orbien_core::transport::pacing::{DelayGradient, DrrScheduler, PacingMode, TokenBucket};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -920,14 +921,150 @@ impl MuxStream {
     }
 }
 
+/// Writer-egress pacing settings from `[p2p]` config.
+#[derive(Clone, Copy)]
+pub struct PacingSettings {
+    mode: PacingMode,
+    queue_target: Duration,
+    compete: bool,
+}
+
+impl PacingSettings {
+    pub fn off() -> Self {
+        Self {
+            mode: PacingMode::Off,
+            queue_target: Duration::from_millis(30),
+            compete: true,
+        }
+    }
+    pub fn from_config(cfg: &P2pConfig) -> Self {
+        Self {
+            // Config validation already rejected bad values.
+            mode: PacingMode::parse(&cfg.pacing).unwrap_or(PacingMode::Off),
+            queue_target: Duration::from_millis(cfg.pacing_queue_target_ms as u64),
+            compete: cfg.pacing_compete,
+        }
+    }
+}
+
+/// Paced writer loop: control frames jump the queue, data
+/// frames go through per-stream DRR + token bucket. The delay
+/// gradient adjusts the bucket rate on each new ping/pong RTT
+/// sample (existing 5s heartbeat, no extra probes).
+async fn write_frames_paced<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame_rx: &mut mpsc::Receiver<Frame>,
+    settings: PacingSettings,
+    rtt_micros: &AtomicU64,
+) -> std::io::Result<()> {
+    let start = Instant::now();
+    let mut gradient = DelayGradient::new(settings.mode, settings.queue_target, settings.compete);
+    let mut bucket = TokenBucket::new(gradient.rate(), MAX_FRAME_PAYLOAD as u64, Duration::ZERO);
+    let mut data: DrrScheduler<Frame> = DrrScheduler::new(TCP_CHUNK);
+    let mut control: VecDeque<Frame> = VecDeque::new();
+    let mut encoded = Vec::new();
+    let mut last_rtt_us = 0u64;
+    let mut sent_window_bytes = 0u64;
+    let mut window_start = Instant::now();
+    let mut rx_open = true;
+    loop {
+        // Drain everything available into the fair queues.
+        if rx_open {
+            loop {
+                match frame_rx.try_recv() {
+                    Ok(frame) if frame.kind == KIND_DATA => data.push(frame.stream, frame),
+                    Ok(frame) => control.push_back(frame),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        rx_open = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if control.is_empty() && data.is_empty() {
+            if !rx_open {
+                return Ok(());
+            }
+            match frame_rx.recv().await {
+                Some(frame) if frame.kind == KIND_DATA => data.push(frame.stream, frame),
+                Some(frame) => control.push_back(frame),
+                None => return Ok(()),
+            }
+            continue;
+        }
+        // New RTT sample -> gradient step.
+        let rtt_us = rtt_micros.load(Ordering::SeqCst);
+        if rtt_us != 0 && rtt_us != last_rtt_us {
+            last_rtt_us = rtt_us;
+            let elapsed = window_start.elapsed().as_secs_f64().max(0.001);
+            let measured = (sent_window_bytes as f64 / elapsed) as u64;
+            sent_window_bytes = 0;
+            window_start = Instant::now();
+            let rate = gradient.on_rtt(Duration::from_micros(rtt_us), measured, start.elapsed());
+            bucket.set_rate(rate, start.elapsed());
+        }
+        if let Some(frame) = control.pop_front() {
+            frame.encode_into(&mut encoded);
+            writer.write_all(&encoded).await?;
+            if control.is_empty() && data.is_empty() {
+                writer.flush().await?;
+            }
+            continue;
+        }
+        // Peek cost via a pop; if tokens are short, hold the
+        // frame and sleep interruptibly so control frames and
+        // cancellation are not stuck behind pacing.
+        let (_, frame) = data.pop(|f| f.payload.len() + 9).unwrap();
+        let cost = frame.payload.len() + 9;
+        let wait = bucket.wait_for(cost, start.elapsed());
+        if !wait.is_zero() {
+            tokio::select! {
+                _ = sleep(wait) => {}
+                incoming = frame_rx.recv(), if rx_open => {
+                    match incoming {
+                        Some(f) if f.kind == KIND_DATA => data.push(f.stream, f),
+                        Some(f) => control.push_back(f),
+                        None => rx_open = false,
+                    }
+                    // Re-queue held frame at its stream head is
+                    // not supported; send it after the wait
+                    // regardless (bounded by one frame's wait).
+                    sleep(wait).await;
+                }
+            }
+        }
+        bucket.consume(cost, start.elapsed());
+        sent_window_bytes += cost as u64;
+        frame.encode_into(&mut encoded);
+        writer.write_all(&encoded).await?;
+        if control.is_empty() && data.is_empty() && frame_rx.is_empty() {
+            writer.flush().await?;
+        }
+    }
+}
+
 /// Spawn reader/writer/ping tasks over an established stream
 /// (hello already exchanged). `on_open` is responder-side: a new
 /// stream id + its frame receiver, to be wired to the backend.
 /// Initiator passes a handler that closes unexpected opens.
+#[cfg(test)]
 fn spawn_channel<S>(
     stream: S,
     cancel: CancellationToken,
     on_open: Arc<dyn Fn(u32, StreamReceiver, P2pChannel) + Send + Sync>,
+) -> P2pChannel
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    spawn_channel_paced(stream, cancel, on_open, PacingSettings::off())
+}
+
+fn spawn_channel_paced<S>(
+    stream: S,
+    cancel: CancellationToken,
+    on_open: Arc<dyn Fn(u32, StreamReceiver, P2pChannel) + Send + Sync>,
+    pacing: PacingSettings,
 ) -> P2pChannel
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
@@ -955,19 +1092,24 @@ where
     // Writer: frames -> wire. Any write error kills the channel.
     {
         let cancel = cancel.clone();
+        let rtt_micros = Arc::clone(&channel.rtt_micros);
         tokio::spawn(async move {
             let write_frames = async {
-                let mut encoded = Vec::new();
-                while let Some(frame) = frame_rx.recv().await {
-                    frame.encode_into(&mut encoded);
-                    writer.write_all(&encoded).await?;
-                    // Flush the last buffered ciphertext before waiting for
-                    // more work, rather than relying on the next heartbeat.
-                    if frame_rx.is_empty() {
-                        writer.flush().await?;
+                if pacing.mode.is_off() {
+                    let mut encoded = Vec::new();
+                    while let Some(frame) = frame_rx.recv().await {
+                        frame.encode_into(&mut encoded);
+                        writer.write_all(&encoded).await?;
+                        // Flush the last buffered ciphertext before waiting for
+                        // more work, rather than relying on the next heartbeat.
+                        if frame_rx.is_empty() {
+                            writer.flush().await?;
+                        }
                     }
+                    Ok::<_, std::io::Error>(())
+                } else {
+                    write_frames_paced(&mut writer, &mut frame_rx, pacing, &rtt_micros).await
                 }
-                Ok::<_, std::io::Error>(())
             };
             tokio::select! {
                 _ = cancel.cancelled() => {}
@@ -1162,6 +1304,7 @@ where
 /// handshake write also kicks the KCP handshake immediately
 /// (no probe byte into any backend: the responder consumes the
 /// handshake and hello itself).
+#[allow(clippy::too_many_arguments)]
 pub async fn connect_initiator(
     sock: UdpSocket,
     peer: SocketAddr,
@@ -1170,6 +1313,7 @@ pub async fn connect_initiator(
     secret_key: &[u8; 32],
     deadline: Instant,
     cancel: CancellationToken,
+    pacing: PacingSettings,
 ) -> Result<P2pChannel> {
     use kcp_tokio::{KcpStream, UdpTransport};
     orbien_core::transport::tune_udp_socket_buffers(&sock);
@@ -1199,7 +1343,7 @@ pub async fn connect_initiator(
     if proto != protocol || tunnel != tunnel_name {
         bail!("P2P hello mismatch: peer answered for {proto} tunnel {tunnel:?}");
     }
-    Ok(spawn_channel(
+    Ok(spawn_channel_paced(
         stream,
         cancel,
         Arc::new(|id, _rx, channel| {
@@ -1209,6 +1353,7 @@ pub async fn connect_initiator(
                 channel.forget_stream(id).await;
             });
         }),
+        pacing,
     ))
 }
 
@@ -1219,6 +1364,7 @@ pub async fn connect_initiator(
 /// to the local backend until the channel dies or `cancel`
 /// fires. `protocol` is the tunnel's configured protocol;
 /// `service` its local backend `host:port`.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_responder(
     sock: UdpSocket,
     tunnel_name: &str,
@@ -1227,6 +1373,7 @@ pub async fn serve_responder(
     secret_key: &[u8; 32],
     deadline: Instant,
     cancel: CancellationToken,
+    pacing: PacingSettings,
 ) -> Result<()> {
     use kcp_tokio::{KcpListener, UdpTransport};
     orbien_core::transport::tune_udp_socket_buffers(&sock);
@@ -1256,7 +1403,7 @@ pub async fn serve_responder(
 
     let service = service.to_string();
     let tunnel_name = tunnel_name.to_string();
-    let channel = spawn_channel(
+    let channel = spawn_channel_paced(
         stream,
         cancel.clone(),
         Arc::new(move |id, rx, channel| {
@@ -1279,6 +1426,7 @@ pub async fn serve_responder(
                 channel.forget_stream(id).await;
             });
         }),
+        pacing,
     );
     tracing::info!(tunnel = %tunnel_name, "P2P direct channel established (responder)");
 
@@ -2431,5 +2579,59 @@ mod tests {
             .unwrap_or_else(|_| panic!("{streams} streams x {payload}B timed out"));
             cancel.cancel();
         }
+    }
+
+    /// Pacing spreads a burst at the configured rate and does
+    /// not delay control frames behind queued data.
+    #[tokio::test]
+    async fn mux_pacing_spreads_burst() {
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let cancel = CancellationToken::new();
+        let _responder = spawn_channel(
+            b,
+            cancel.clone(),
+            Arc::new(|id, mut rx, channel| {
+                tokio::spawn(async move {
+                    while let Some((frame, _)) = rx.recv().await {
+                        if frame.kind == KIND_DATA {
+                            let _ = channel.send(Frame::new(id, KIND_DATA, frame.payload)).await;
+                        }
+                    }
+                });
+            }),
+        );
+        // 256 KiB/s: burst allowance is one 64 KiB frame, so
+        // 256 KiB of data takes at least ~0.6s to egress.
+        let initiator = spawn_channel_paced(
+            a,
+            cancel.clone(),
+            Arc::new(|_, _rx, _channel| {}),
+            PacingSettings {
+                mode: PacingMode::Fixed(256 * 1024),
+                queue_target: Duration::from_millis(30),
+                compete: true,
+            },
+        );
+        let mut stream = initiator.open_stream().await.unwrap();
+        let started = Instant::now();
+        let payload = vec![7u8; 256 * 1024];
+        assert!(stream.send(&payload).await);
+        let mut got = 0usize;
+        while got < payload.len() {
+            match tokio::time::timeout(Duration::from_secs(5), stream.recv()).await {
+                Ok(Some(MuxEvent::Data(chunk))) => got += chunk.len(),
+                other => panic!("echo failed: {other:?}"),
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(500),
+            "burst was not paced: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "pacing stalled: {elapsed:?}"
+        );
+        cancel.cancel();
     }
 }
