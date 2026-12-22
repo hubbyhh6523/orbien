@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+- **P2P 多路径交叉配对黑洞 + pacing auto 爬升**（119 netns 复测发现）：多路径打洞时每 socket 探所有候选、两端完成顺序独立，flow 配对任意（两条本地 socket 可能都对同一对端 socket 验证成功）；此前 socket 被 `connect()` 到配对对端且 transport 只认配对源，交叉配对时数据/探针 ack 被内核与 transport 双重丢弃，`paths=2/4` 握手/echo 失败。修复：多路径 socket 不 connect，transport 接受任一已验证对端地址、探针 ack 回实际源地址；单路径（默认 `paths=1`）行为不变。pacing `auto` 此前 512 KiB/s 起步、每 5s ping 样本 +10%，爬到 20 Mbps 约 80s，短流被限速且负载延迟反升；改为 2 MiB/s 起步、慢启动每样本倍增至首次排队信号（上限 64 MiB/s）、排队远超目标时单步最多 -50%，且 pacing 开启时 ping 采样 5s→250ms（关时仍 5s 心跳）。**行为变更**：无默认变化（`paths=1`、`pacing="off"` 不变）；开启 pacing 后 ping 帧频率上升。peer-reflexive 候选学习（对称 NAT 直连）仍未做。
+
+
 ### Added
 - **P2P 包长填充 + 发送抖动**（tsubasa 借鉴 P6，clean-room 机制实现，借用清单最后一项）：`[p2p.obfs] enabled = false`（默认关 = 数据报字节级不变），两端都开时 broker 经 `p2p-obfs-v1` 能力协商（仅 enabled 时通告），旧版/未开对端或旧服务端自动降级不填充。填充在最底层：KCP/FEC 数据报与多路径探针都填充到 `padBuckets`（默认 [256, 512, 900, 1250]，严格递增、每档 64..=1400）中最小可容纳桶内的均匀随机长度，尾部 2 字节记原长、无固定 magic 头；超过最大桶只加尾部不填充（防 IP 分片）。`jitterMs`（默认 0）给每包 0..=jitterMs 均匀随机发送延迟（spawn 延迟发送不阻塞 KCP 发送端，可能乱序，KCP 可容忍；多路径 ack 只填充不抖动，避免污染 RTT 测量）。开销如实：64B 小包平均约 160B（约 2.5 倍），1200B 满包约 1226B（约 2%）。**边界**：只模糊包长与时序，载荷字节（KCP 头、FEC 标记、打洞探针）、双方 IP、时长与总流量仍可见，不伪装其他协议、不是抗 DPI 保证。**行为变更**：无默认变化。
 - **P2P FEC 前向纠错 + 乱序重排**（tsubasa 借鉴 P4/P5，clean-room 机制实现）：`[p2p.fec] enabled = false`（默认关 = 纯 KCP 字节级不变），两端都开时 broker 经 `p2p-fec-v1` 能力协商（仅 enabled 时通告），旧版/未开对端或旧服务端自动降级纯 KCP。KCP 之下系统 Reed-Solomon（GF(256) 自研实现，无新依赖——`reed-solomon-erasure` 正在找维护者且 2022 年后无新版）：源包立即发出不加延迟，每 `gen`（默认 16）个源包按接收端实测丢包率自适应生成修复包（目标残余丢包 `target` 默认 0.1%，开销上限 `maxOverhead` 默认 50%；干净链路 R=0、仅 17 字节头约 1.4% 开销；10% 丢包 R=6 残余约 0.03%，20% 丢包撞开销上限 R=8 残余约 0.34%），薄流 10ms 提前关代。解不出的代由接收端 HARQ 请求新鲜修复行而非重传原包。入站乱序包在进 KCP 前重排，等待上限 `reorderMs` 默认 40。**行为变更**：无默认变化；开启后每包多 17 字节头、丢包时多发修复包占带宽。真实链路 lossbench 对照待 119/Box 复测。

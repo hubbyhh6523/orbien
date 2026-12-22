@@ -112,11 +112,17 @@ impl MultipathTransport {
     }
 
     fn flow_index_of(&self, sock_idx: usize, from: SocketAddr) -> Option<usize> {
-        // A flow is identified by its socket; the source must
-        // be that flow's peer (NAT rebinding to a new port on
-        // the same socket is not accepted — same stance as the
-        // connected single-path socket).
-        (self.inner.flows[sock_idx].peer == from).then_some(sock_idx)
+        // The source must be one of the verified peer
+        // addresses, but not necessarily this socket's paired
+        // peer: punch completion order is independent per
+        // side, so pairing is arbitrary (cross-pairing).
+        // NAT rebinding to an unverified address is still
+        // rejected.
+        self.inner
+            .flows
+            .iter()
+            .any(|f| f.peer == from)
+            .then_some(sock_idx)
     }
 }
 
@@ -251,12 +257,16 @@ impl Transport for MultipathTransport {
                             // RTT the selector measures.
                             let f = &self.inner.flows[idx];
                             let pkt = probe_packet(KIND_ACK, seq);
+                            // Ack the actual source: under
+                            // cross-pairing it is not f.peer,
+                            // and the prober matches the ack
+                            // to the socket it sent from.
                             match &self.inner.obfs {
                                 Some(obfs) => {
-                                    let _ = f.sock.send_to(&pad_datagram(&pkt, obfs), f.peer).await;
+                                    let _ = f.sock.send_to(&pad_datagram(&pkt, obfs), from).await;
                                 }
                                 None => {
-                                    let _ = f.sock.send_to(&pkt, f.peer).await;
+                                    let _ = f.sock.send_to(&pkt, from).await;
                                 }
                             }
                         }
@@ -417,6 +427,58 @@ mod tests {
             .map(|i| ta.inner.selector.lock().unwrap().stats(i).acked)
             .sum();
         assert!(acked > 0, "probe acks recorded");
+    }
+
+    /// Regression (cross-pairing, found in netns retest):
+    /// flow completion order differs per side. Data and
+    /// probe acks must be accepted on every flow regardless
+    /// of order (punch now also pairs diagonally by socket
+    /// index so peer sets are always complete).
+    #[tokio::test]
+    async fn cross_paired_flows_carry_data_and_probe_acks() {
+        let bind = || async { UdpSocket::bind("127.0.0.1:0").await.unwrap() };
+        let (a1, a2, b1, b2) = (bind().await, bind().await, bind().await, bind().await);
+        let (pa1, pa2) = (a1.local_addr().unwrap(), a2.local_addr().unwrap());
+        let (pb1, pb2) = (b1.local_addr().unwrap(), b2.local_addr().unwrap());
+        // Completion order swapped: flow order differs per
+        // side, so each socket's paired peer is the other
+        // side's second flow.
+        let ta =
+            MultipathTransport::new(vec![(a1, pb2), (a2, pb1)], Duration::from_millis(50), None);
+        let tb =
+            MultipathTransport::new(vec![(b1, pa2), (b2, pa1)], Duration::from_millis(50), None);
+        // Data A->B on active flow, B->A likewise.
+        ta.send_to(b"ping-data", &pb2).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), tb.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"ping-data");
+        // Probes (incl. trial flow a2->b1) must be acked:
+        // poll both recv loops like KCP does.
+        let ta = Arc::new(ta);
+        let tb = Arc::new(tb);
+        for t in [Arc::clone(&ta), Arc::clone(&tb)] {
+            tokio::spawn(async move {
+                let mut b = [0u8; 64];
+                loop {
+                    if t.recv_from(&mut b).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        for (name, t) in [("a", &ta), ("b", &tb)] {
+            let acked: Vec<u64> = (0..2)
+                .map(|i| t.inner.selector.lock().unwrap().stats(i).acked)
+                .collect();
+            assert!(
+                acked.iter().all(|&n| n > 0),
+                "{name} both flows acked under cross-pairing: {acked:?}"
+            );
+        }
     }
 
     /// With obfs negotiated on both ends, data and probes
