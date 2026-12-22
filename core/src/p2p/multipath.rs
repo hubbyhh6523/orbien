@@ -430,24 +430,25 @@ mod tests {
     }
 
     /// Regression (cross-pairing, found in netns retest):
-    /// both sides verified both local sockets against the
-    /// same peer socket. Data and probe acks from the
-    /// non-paired verified peer must still be accepted.
+    /// flow completion order differs per side. Data and
+    /// probe acks must be accepted on every flow regardless
+    /// of order (punch now also pairs diagonally by socket
+    /// index so peer sets are always complete).
     #[tokio::test]
     async fn cross_paired_flows_carry_data_and_probe_acks() {
         let bind = || async { UdpSocket::bind("127.0.0.1:0").await.unwrap() };
         let (a1, a2, b1, b2) = (bind().await, bind().await, bind().await, bind().await);
         let (pa1, pa2) = (a1.local_addr().unwrap(), a2.local_addr().unwrap());
         let (pb1, pb2) = (b1.local_addr().unwrap(), b2.local_addr().unwrap());
-        // Cross-paired: every flow's peer is the other side's
-        // first socket.
+        // Completion order swapped: flow order differs per
+        // side, so each socket's paired peer is the other
+        // side's second flow.
         let ta =
-            MultipathTransport::new(vec![(a1, pb1), (a2, pb1)], Duration::from_millis(50), None);
+            MultipathTransport::new(vec![(a1, pb2), (a2, pb1)], Duration::from_millis(50), None);
         let tb =
-            MultipathTransport::new(vec![(b1, pa1), (b2, pa1)], Duration::from_millis(50), None);
-        let _ = (pa2, pb2);
+            MultipathTransport::new(vec![(b1, pa2), (b2, pa1)], Duration::from_millis(50), None);
         // Data A->B on active flow, B->A likewise.
-        ta.send_to(b"ping-data", &pb1).await.unwrap();
+        ta.send_to(b"ping-data", &pb2).await.unwrap();
         let mut buf = [0u8; 64];
         let (n, _) = tokio::time::timeout(Duration::from_secs(2), tb.recv_from(&mut buf))
             .await

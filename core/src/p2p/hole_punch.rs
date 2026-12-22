@@ -54,6 +54,17 @@ pub const MAX_CANDIDATES: usize = 16;
 
 const PROBE_MAGIC: &[u8; 7] = b"ORBP2P1";
 const PROBE_LEN: usize = 23;
+/// Multipath probe: legacy probe + sender socket index
+/// (within its address family) + reserved byte. Pairing is
+/// diagonal by index — socket i only accepts indexed probes
+/// from peer socket i — because completion order is
+/// independent per side and arbitrary pairing leaves each
+/// side with peer addresses it never verified (cross-
+/// pairing blackhole, netns retest). Legacy probes are sent
+/// only from socket 0 and accepted only on socket 0, so an
+/// old single-path peer pairs deterministically with
+/// socket 0 and extra sockets simply time out.
+const INDEXED_PROBE_LEN: usize = PROBE_LEN + 2;
 const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 /// Per-server STUN wait during candidate gathering. Gathering
 /// also has the caller's overall deadline; this just stops one
@@ -402,6 +413,23 @@ fn is_probe(buf: &[u8], expected: &[u8; PROBE_LEN]) -> bool {
     buf == expected
 }
 
+fn indexed_probe(probe: &[u8; PROBE_LEN], index: usize) -> [u8; INDEXED_PROBE_LEN] {
+    let mut out = [0u8; INDEXED_PROBE_LEN];
+    out[..PROBE_LEN].copy_from_slice(probe);
+    out[PROBE_LEN] = index as u8;
+    out
+}
+
+/// Indexed probe from peer socket `index`, or a legacy probe
+/// on socket 0 (old single-path peer).
+fn probe_matches(buf: &[u8], expected: &[u8; PROBE_LEN], index: usize) -> bool {
+    if buf.len() == INDEXED_PROBE_LEN {
+        &buf[..PROBE_LEN] == expected && buf[PROBE_LEN] as usize == index
+    } else {
+        index == 0 && is_probe(buf, expected)
+    }
+}
+
 /// A KCP segment from the peer means it already transitioned
 /// (it received our probe first). Header is 24 bytes, cmd at
 /// offset 4: PUSH/ACK/WASK/WINS = 81..=84.
@@ -452,8 +480,11 @@ pub async fn punch_multi(
     let remotes: Vec<SocketAddr> = remote.iter().take(MAX_CANDIDATES).copied().collect();
 
     let mut tasks = tokio::task::JoinSet::new();
+    let mut family_index = [0usize; 2];
     for sock in sockets {
         let want_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+        let index = family_index[want_v6 as usize];
+        family_index[want_v6 as usize] += 1;
         let targets: Vec<SocketAddr> = remotes
             .iter()
             .copied()
@@ -462,7 +493,7 @@ pub async fn punch_multi(
         if targets.is_empty() {
             continue;
         }
-        tasks.spawn(async move { punch_one(sock, targets, probe, deadline).await });
+        tasks.spawn(async move { punch_one(sock, targets, probe, deadline, index).await });
     }
     let mut flows: Vec<(UdpSocket, SocketAddr)> = Vec::new();
     let mut grace_deadline = deadline;
@@ -510,7 +541,9 @@ async fn punch_one(
     targets: Vec<SocketAddr>,
     probe: [u8; PROBE_LEN],
     deadline: Instant,
+    index: usize,
 ) -> Option<(UdpSocket, SocketAddr)> {
+    let indexed = indexed_probe(&probe, index);
     let mut buf = [0u8; 2048];
     let mut next_probe = Instant::now();
     loop {
@@ -521,8 +554,13 @@ async fn punch_one(
             _ = sleep_until(next_probe) => {
                 for target in &targets {
                     // Ignore send errors (unreachable family/route):
-                    // other candidates may still work.
-                    let _ = sock.send_to(&probe, target).await;
+                    // other candidates may still work. Legacy
+                    // probe only from socket 0 (see
+                    // INDEXED_PROBE_LEN).
+                    let _ = sock.send_to(&indexed, target).await;
+                    if index == 0 {
+                        let _ = sock.send_to(&probe, target).await;
+                    }
                 }
                 next_probe = Instant::now() + PROBE_INTERVAL;
             }
@@ -535,7 +573,7 @@ async fn punch_one(
                 if !targets.contains(&from) {
                     continue;
                 }
-                if is_probe(&buf[..n], &probe) || is_kcp_segment(&buf[..n]) {
+                if probe_matches(&buf[..n], &probe, index) || is_kcp_segment(&buf[..n]) {
                     return Some((sock, from));
                 }
             }
@@ -736,6 +774,12 @@ mod tests {
                 sock.peer_addr().is_err(),
                 "multipath socket must not be connected"
             );
+        }
+        // Diagonal pairing: distinct peer sockets per side,
+        // never both flows verified against the same peer.
+        for flows in [&ra, &rb] {
+            let peers: Vec<SocketAddr> = flows.iter().map(|(_, p)| *p).collect();
+            assert_ne!(peers[0], peers[1], "cross-paired flows: {peers:?}");
         }
     }
 
