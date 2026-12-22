@@ -94,6 +94,11 @@ fn frame_charge(payload_len: usize) -> usize {
 }
 
 const PING_INTERVAL: Duration = Duration::from_secs(5);
+/// With pacing on, ping/pong doubles as the delay-gradient
+/// RTT sampler: 5s samples made the auto ramp take ~80s.
+/// 250ms small frames are the bounded cost of a usable
+/// controller; pacing off keeps the 5s heartbeat.
+const PACING_PING_INTERVAL: Duration = Duration::from_millis(250);
 /// No frame (data or pong) for this long = channel dead (NAT
 /// mapping gone, peer vanished): visitor re-negotiates.
 const CHANNEL_SILENCE_LIMIT: Duration = Duration::from_secs(15);
@@ -1344,11 +1349,16 @@ where
     // Ping: keep NAT mapping + KCP warm, detect silence.
     {
         let channel = channel.clone();
+        let ping_interval = if pacing.mode.is_off() {
+            PING_INTERVAL
+        } else {
+            PACING_PING_INTERVAL
+        };
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
-                    _ = sleep(PING_INTERVAL) => {}
+                    _ = sleep(ping_interval) => {}
                 }
                 if !channel.is_alive() {
                     break;

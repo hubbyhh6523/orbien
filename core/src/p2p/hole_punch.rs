@@ -484,6 +484,18 @@ pub async fn punch_multi(
         }
     }
     tasks.abort_all();
+    if max_paths > 1 {
+        // Multipath flows must stay unconnected: each local
+        // socket probes every candidate and the two sides
+        // finish in independent order, so flow pairing is
+        // arbitrary (both local sockets may verify against
+        // the same peer socket). A connected UDP socket
+        // kernel-filters every other source, which black-
+        // holes cross-paired data/probes. The multipath
+        // transport validates sources against the verified
+        // peer set itself.
+        return flows;
+    }
     let mut connected = Vec::new();
     for (sock, peer) in flows {
         if sock.connect(peer).await.is_ok() {
@@ -701,7 +713,11 @@ mod tests {
             socks
                 .iter()
                 .filter(|s| !s.local_addr().unwrap().is_ipv6())
-                .map(|s| format!("127.0.0.1:{}", s.local_addr().unwrap().port()).parse().unwrap())
+                .map(|s| {
+                    format!("127.0.0.1:{}", s.local_addr().unwrap().port())
+                        .parse()
+                        .unwrap()
+                })
                 .collect()
         };
         let (cand_a, cand_b) = (cand(&socks_a), cand(&socks_b));
@@ -712,6 +728,15 @@ mod tests {
         );
         assert_eq!(ra.len(), 2, "two flows punched");
         assert_eq!(rb.len(), 2, "two flows punched");
+        // Regression (cross-pairing): multipath sockets stay
+        // unconnected, or the kernel drops cross-paired
+        // sources before the transport can accept them.
+        for (sock, _) in ra.iter().chain(rb.iter()) {
+            assert!(
+                sock.peer_addr().is_err(),
+                "multipath socket must not be connected"
+            );
+        }
     }
 
     #[tokio::test]
