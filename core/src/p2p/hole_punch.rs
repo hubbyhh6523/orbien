@@ -123,17 +123,63 @@ pub async fn bind_punch_sockets() -> std::io::Result<Vec<UdpSocket>> {
 /// advertised (broker cap [`MAX_CANDIDATES`] still applies;
 /// config validation caps `paths` so STUN candidates fit).
 pub async fn bind_punch_sockets_n(n: usize) -> std::io::Result<Vec<UdpSocket>> {
+    bind_punch_sockets_range(n, None).await
+}
+
+/// Port-range variant: when `range` is set, each punch socket
+/// binds inside it (rotating start, conflicts skipped) so a
+/// firewall / cloud security group can allow exactly that UDP
+/// range inbound — the public-side peer behind such a group
+/// otherwise never receives probes on its ephemeral punch
+/// port (moonshade retest, 2026-12-23: peer-reflexive
+/// learning was live but probes never arrived). A full range
+/// falls back to an ephemeral port with a WARN instead of
+/// failing the negotiation. `None` is exactly the historical
+/// ephemeral behaviour. Candidates always advertise the
+/// socket's actual bound port, range or not.
+pub async fn bind_punch_sockets_range(
+    n: usize,
+    range: Option<(u16, u16)>,
+) -> std::io::Result<Vec<UdpSocket>> {
     let n = n.max(1);
     let mut sockets = Vec::new();
     for _ in 0..n {
-        sockets.push(UdpSocket::bind("0.0.0.0:0").await?);
+        sockets.push(bind_one(false, range).await?);
     }
     for _ in 0..n {
-        if let Ok(v6) = UdpSocket::bind("[::]:0").await {
+        if let Ok(v6) = bind_one(true, range).await {
             sockets.push(v6);
         }
     }
     Ok(sockets)
+}
+
+async fn bind_one(v6: bool, range: Option<(u16, u16)>) -> std::io::Result<UdpSocket> {
+    let wildcard = if v6 { "[::]" } else { "0.0.0.0" };
+    let Some((lo, hi)) = range else {
+        return UdpSocket::bind(format!("{wildcard}:0")).await;
+    };
+    let span = u32::from(hi) - u32::from(lo) + 1;
+    // Rotate the start so concurrent negotiations do not all
+    // contend for `lo` first.
+    let start = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0)
+        ^ std::process::id())
+        % span;
+    for i in 0..span {
+        let port = lo + ((start + i) % span) as u16;
+        if let Ok(sock) = UdpSocket::bind(format!("{wildcard}:{port}")).await {
+            return Ok(sock);
+        }
+    }
+    tracing::warn!(
+        range = %format!("{lo}-{hi}"),
+        v6,
+        "punch port range exhausted; falling back to ephemeral port"
+    );
+    UdpSocket::bind(format!("{wildcard}:0")).await
 }
 
 /// Gather this side's candidates on the punch sockets: STUN
@@ -790,6 +836,46 @@ mod tests {
         assert!(!is_global_ipv6("::1".parse().unwrap()));
         assert!(!is_global_ipv6("::".parse().unwrap()));
         assert!(!is_global_ipv6("203.0.113.7".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn punch_sockets_bind_inside_range() {
+        let socks = bind_punch_sockets_range(2, Some((31_000, 31_063)))
+            .await
+            .unwrap();
+        assert!(socks.len() >= 2);
+        for s in &socks {
+            let port = s.local_addr().unwrap().port();
+            assert!((31_000..=31_063).contains(&port), "port {port} in range");
+        }
+    }
+
+    #[tokio::test]
+    async fn punch_range_conflict_rotates_and_full_range_falls_back() {
+        // Occupy the first ports of a small range; binding must
+        // rotate past them, and a fully occupied range must
+        // fall back to an ephemeral port instead of failing.
+        let range = (31_100u16, 31_103u16);
+        let _held: Vec<std::net::UdpSocket> = (range.0..range.1)
+            .map(|p| std::net::UdpSocket::bind(("0.0.0.0", p)).unwrap())
+            .collect();
+        let socks = bind_punch_sockets_range(1, Some(range)).await.unwrap();
+        let v4 = socks
+            .iter()
+            .find(|s| s.local_addr().unwrap().is_ipv4())
+            .unwrap();
+        assert_eq!(v4.local_addr().unwrap().port(), range.1);
+        drop(socks);
+        let _last = std::net::UdpSocket::bind(("0.0.0.0", range.1)).unwrap();
+        let socks = bind_punch_sockets_range(1, Some(range)).await.unwrap();
+        let v4 = socks
+            .iter()
+            .find(|s| s.local_addr().unwrap().is_ipv4())
+            .unwrap();
+        assert!(
+            !(range.0..=range.1).contains(&v4.local_addr().unwrap().port()),
+            "full range falls back outside the range"
+        );
     }
 
     #[test]

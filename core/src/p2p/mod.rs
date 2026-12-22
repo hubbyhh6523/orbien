@@ -12,8 +12,8 @@ pub mod paths;
 pub mod stun;
 
 pub use hole_punch::{
-    bind_punch_sockets, bind_punch_sockets_n, filter_remote_candidates, gather_candidates,
-    parse_candidates, punch, punch_multi, MAX_CANDIDATES,
+    bind_punch_sockets, bind_punch_sockets_n, bind_punch_sockets_range, filter_remote_candidates,
+    gather_candidates, parse_candidates, punch, punch_multi, MAX_CANDIDATES,
 };
 pub use stun::{
     query_public_addr, query_public_addr_with_socket, query_public_addrs, StunQueryOptions,

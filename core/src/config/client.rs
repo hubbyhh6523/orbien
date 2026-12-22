@@ -230,6 +230,25 @@ pub struct P2pConfig {
     #[serde(default, skip_serializing_if = "P2pObfsConfig::is_default")]
     pub obfs: P2pObfsConfig,
 
+    /// Bind punch sockets inside this UDP port range
+    /// (`"21000-21063"`, or a single port) instead of
+    /// ephemeral ports. For the public-side peer behind a
+    /// firewall / cloud security group: allow exactly this
+    /// range inbound UDP or probes to the ephemeral punch
+    /// port never arrive and Direct always falls back to
+    /// relay. Unset (default) = ephemeral, historical
+    /// behaviour. A full range falls back to ephemeral with
+    /// a warning rather than failing negotiation. Size the
+    /// range for concurrent negotiations × `paths` × 2
+    /// families; 64 is a sane start.
+    #[serde(
+        default,
+        rename = "punchPortRange",
+        alias = "punch_port_range",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub punch_port_range: Option<String>,
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visitors: Vec<P2pVisitorConfig>,
 }
@@ -390,6 +409,7 @@ impl Default for P2pConfig {
             path_probe_interval_ms: default_path_probe_interval_ms(),
             fec: P2pFecConfig::default(),
             obfs: P2pObfsConfig::default(),
+            punch_port_range: None,
             visitors: Vec::new(),
         }
     }
@@ -398,6 +418,15 @@ impl Default for P2pConfig {
 impl P2pConfig {
     fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Parsed `punchPortRange`, `None` when unset. Invalid
+    /// values are rejected by validation at load; the parse
+    /// here is infallible for a validated config.
+    pub fn punch_port_range(&self) -> Option<(u16, u16)> {
+        self.punch_port_range
+            .as_deref()
+            .and_then(|s| parse_port_range(s.trim()).ok())
     }
 
     /// Effective STUN server list (defaults when unset).
@@ -1788,6 +1817,15 @@ impl ClientConfig {
                 p2p.obfs.jitter_ms
             ));
         }
+        if let Some(range) = &p2p.punch_port_range {
+            let (lo, hi) = parse_port_range(range.trim())
+                .map_err(|e| anyhow!("p2p.punchPortRange {range:?}: {e}"))?;
+            if u32::from(hi) - u32::from(lo) + 1 > 4096 {
+                return Err(anyhow!(
+                    "p2p.punchPortRange {range:?} spans more than 4096 ports"
+                ));
+            }
+        }
         if !(1..=60).contains(&p2p.timeout_secs) {
             return Err(anyhow!(
                 "p2p.timeoutSecs must be 1..=60, got {}",
@@ -2255,6 +2293,7 @@ server = "127.0.0.1:9527"
 stunServers = []
 timeoutSecs = 5
 allowRelay = false
+punchPortRange = "21000-21063"
 [p2p.obfs]
 enabled = true
 padBuckets = [256, 512, 900, 1250]
@@ -2275,6 +2314,7 @@ secretKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         assert!(cfg.p2p_stun_servers().is_empty());
         assert_eq!(cfg.p2p_timeout_secs(), 5);
         assert!(!cfg.p2p.allow_relay);
+        assert_eq!(cfg.p2p.punch_port_range(), Some((21000, 21063)));
         assert!(cfg.p2p.obfs.enabled);
         assert_eq!(cfg.p2p.obfs.pad_buckets, vec![256, 512, 900, 1250]);
         assert_eq!(cfg.p2p.obfs.jitter_ms, 5);
@@ -2328,6 +2368,10 @@ secretKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
             |c| c.p2p.obfs.pad_buckets = vec![63],
             |c| c.p2p.obfs.pad_buckets = vec![1401],
             |c| c.p2p.obfs.jitter_ms = 1001,
+            |c| c.p2p.punch_port_range = Some("21063-21000".into()),
+            |c| c.p2p.punch_port_range = Some("0-63".into()),
+            |c| c.p2p.punch_port_range = Some("not-a-range".into()),
+            |c| c.p2p.punch_port_range = Some("10000-20000".into()),
             |c| {
                 // UDP off + no relay = can never carry traffic.
                 c.p2p.enable_udp = false;

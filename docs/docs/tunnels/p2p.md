@@ -47,6 +47,7 @@ pacing = "off"       # 出口 pacing：off（默认）| auto | 速率如 "32mbps
 # pacingQueueTargetMs = 30  # 排队延迟目标（当前 RTT - 基线 RTT）
 # pacingCompete = true      # 不向填队列的交叉流量让步；false 时 auto 上限=实测吞吐×1.1
 paths = 1            # 多路径候选流数 1..=4，默认 1=单路径现状；>1 时绑多个源端口打洞
+# punchPortRange = "21000-21063"  # 打洞 socket 绑在此 UDP 段内（默认不设=临时端口）；公网侧在防火墙/云安全组后时配它并放行该段入方向 UDP，否则探针到不了临时端口、只能 relay；段满回退临时端口并 WARN
 # pathProbeIntervalMs = 1000  # 多路径探针间隔（活跃流+一条轮转 trial 流测丢包/RTT）
 
 [p2p.fec]            # KCP 之下 FEC + 乱序重排，两端都开才协商生效

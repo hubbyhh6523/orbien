@@ -33,7 +33,7 @@ use orbien_core::msg::{
     CAPABILITY_SOCKS5_UDP_V1,
 };
 use orbien_core::p2p::{
-    bind_punch_sockets_n, filter_remote_candidates, gather_candidates, parse_candidates,
+    bind_punch_sockets_range, filter_remote_candidates, gather_candidates, parse_candidates,
     punch_multi,
 };
 use orbien_core::transport::DynStream;

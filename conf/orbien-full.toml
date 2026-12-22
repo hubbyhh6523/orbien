@@ -190,6 +190,11 @@ password = "CHANGE_ME_base64"
 #pacingQueueTargetMs = 30
 #pacingCompete = true
 #paths = 1
+# Bind punch sockets inside this UDP range instead of ephemeral ports;
+# set on the public-side peer behind a firewall/security group and allow
+# the range inbound UDP there. Unset = ephemeral. Full range falls back
+# to ephemeral with a warning.
+#punchPortRange = "21000-21063"
 # pathProbeIntervalMs = 1000
 # FEC under KCP + reorder window; both peers must enable.
 #[p2p.fec]
