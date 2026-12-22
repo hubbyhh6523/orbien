@@ -214,18 +214,34 @@ impl DelayGradient {
             _ => {}
         }
         let queue = rtt.saturating_sub(self.baseline_rtt.unwrap_or(rtt));
-        if queue > self.target && now < self.next_decrease_at {
+        // In-band ping rides behind the in-flight credit
+        // window (up to 512 KiB of data already queued in
+        // KCP), so measured queueing has a floor of roughly
+        // half-window / throughput even on an empty path.
+        // A target below that floor is unreachable: the
+        // controller cuts to the rate floor and RTT inflates
+        // to seconds (netns collapse). Floor the effective
+        // target at that in-flight drain time; only queueing
+        // beyond it is path queueing worth cutting for.
+        let target = if measured_bps > 0 {
+            let inflight_drain =
+                Duration::from_secs_f64((256 * 1024) as f64 / measured_bps as f64);
+            self.target.max(inflight_drain)
+        } else {
+            self.target
+        };
+        if queue > target && now < self.next_decrease_at {
             // Same queue episode as the last cut: hold. The
             // backlog ahead of this sample was queued before
             // the cut took effect, so it says nothing new.
-        } else if queue > self.target {
+        } else if queue > target {
             self.next_decrease_at = now + rtt.min(Duration::from_secs(2));
             // Vegas-style proportional cut: scale the rate by
             // (baseline+target)/rtt so a queue far over target
             // drains in about one epoch instead of halving
             // repeatedly while RTT inflates. Bounded to -90%.
             let base = self.baseline_rtt.unwrap_or(rtt).as_secs_f64();
-            let factor = ((base + self.target.as_secs_f64()) / rtt.as_secs_f64()).clamp(0.1, 0.95);
+            let factor = ((base + target.as_secs_f64()) / rtt.as_secs_f64()).clamp(0.1, 0.95);
             self.rate_bps = ((self.rate_bps as f64 * factor) as u64).max(Self::MIN_BPS);
         } else {
             self.rate_bps = ((self.rate_bps as f64 * 1.1) as u64).max(Self::MIN_BPS);
@@ -458,6 +474,23 @@ mod tests {
             g.on_rtt(ms(55), 0, ms(i * 250));
         }
         assert!(g.rate() > 250_000, "recovery stalled at {}", g.rate());
+    }
+
+    #[test]
+    fn inflight_backlog_queueing_does_not_cut_rate() {
+        // Netns trace: RTT 281ms on a 50ms baseline at
+        // 1.13 MB/s measured is the in-flight credit window
+        // draining, not path queueing; cutting for it
+        // collapsed throughput. No cut, probe continues.
+        let mut g = DelayGradient::new(PacingMode::Auto, ms(30), true);
+        g.on_rtt(ms(50), 0, Duration::ZERO);
+        let before = g.rate();
+        g.on_rtt(ms(281), 1_128_612, ms(250));
+        assert!(g.rate() > before, "cut for in-flight backlog");
+        // Queueing far beyond in-flight drain still cuts.
+        let before = g.rate();
+        g.on_rtt(ms(2000), 1_128_612, ms(500));
+        assert!(g.rate() < before, "real queueing must cut");
     }
 
     #[test]
