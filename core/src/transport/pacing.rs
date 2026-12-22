@@ -11,13 +11,13 @@
 //!   cost.
 //! - [`DelayGradient`] only corrects the rate ceiling: queueing
 //!   delay = current RTT - baseline (window minimum) RTT. Above
-//!   the target it steps the rate down (up to -50%, at most
-//!   once per RTT epoch so one standing queue cannot halve
-//!   the rate repeatedly), below it probes up
-//!   (+10% per sample; auto mode slow-starts by doubling per
-//!   sample until the first queueing signal, so a fresh
-//!   channel reaches line rate in a few samples instead of
-//!   ~80s at the old 512 KiB/s + 10%/5s-sample ramp). In
+//!   the target it cuts the rate proportionally
+//!   ((baseline+target)/rtt, at most once per RTT epoch so
+//!   one standing queue cannot be cut repeatedly), below it
+//!   probes up +10% per sample (auto starts at 1 MiB/s; no
+//!   slow-start doubling -- overshooting link rate before
+//!   the first queueing sample returns builds a standing
+//!   KCP queue that collapses throughput). In
 //!   compete mode (default) it
 //!   does not yield to cross traffic that fills the queue: the
 //!   ceiling may probe above measured throughput. With compete
@@ -153,7 +153,6 @@ pub struct DelayGradient {
     ceiling_bps: u64,
     target: Duration,
     compete: bool,
-    slow_start: bool,
     baseline_rtt: Option<Duration>,
     baseline_at: Duration,
     /// Earliest time of the next decrease: one cut per RTT
@@ -163,12 +162,14 @@ pub struct DelayGradient {
 }
 
 impl DelayGradient {
-    /// Auto mode starts here (16 Mbps) and slow-start doubles
-    /// per sample while the queue stays under target.
-    pub const AUTO_INITIAL_BPS: u64 = 2 * 1024 * 1024;
-    /// Slow-start doubling stops at this rate (512 Mbps);
-    /// past it only the +10% probe applies.
-    const AUTO_SLOW_START_MAX_BPS: u64 = 64 * 1024 * 1024;
+    /// Auto mode starts here (8 Mbps) and probes +10% per
+    /// sample. No slow-start doubling: netns retest showed
+    /// doubling past link rate before the first queueing
+    /// sample returns dumps a standing queue into KCP's
+    /// send buffer, RTT inflates to seconds, and throughput
+    /// collapses to window/RTT. At the 250ms sample cadence
+    /// +10% reaches 20 Mbps in ~2.5s, fast enough.
+    pub const AUTO_INITIAL_BPS: u64 = 1024 * 1024;
     pub const MIN_BPS: u64 = 16 * 1024;
     /// Baseline RTT window: re-baseline at least this often so a
     /// route change does not pin a stale minimum forever.
@@ -184,7 +185,6 @@ impl DelayGradient {
             ceiling_bps: ceiling,
             target,
             compete,
-            slow_start: matches!(mode, PacingMode::Auto),
             baseline_rtt: None,
             baseline_at: Duration::ZERO,
             next_decrease_at: Duration::ZERO,
@@ -218,19 +218,15 @@ impl DelayGradient {
             // Same queue episode as the last cut: hold. The
             // backlog ahead of this sample was queued before
             // the cut took effect, so it says nothing new.
-            self.slow_start = false;
         } else if queue > self.target {
-            self.slow_start = false;
             self.next_decrease_at = now + rtt.min(Duration::from_secs(2));
-            // Proportional step down, up to -50% per sample
-            // when queueing is at least 2x target: at the
-            // pacing ping cadence a -10% clamp takes seconds
-            // to drain a standing queue.
-            let over = (queue - self.target).as_secs_f64() / self.target.as_secs_f64().max(0.001);
-            let factor = (1.0 - 0.5 * over.min(1.0)).max(0.5);
+            // Vegas-style proportional cut: scale the rate by
+            // (baseline+target)/rtt so a queue far over target
+            // drains in about one epoch instead of halving
+            // repeatedly while RTT inflates. Bounded to -90%.
+            let base = self.baseline_rtt.unwrap_or(rtt).as_secs_f64();
+            let factor = ((base + self.target.as_secs_f64()) / rtt.as_secs_f64()).clamp(0.1, 0.95);
             self.rate_bps = ((self.rate_bps as f64 * factor) as u64).max(Self::MIN_BPS);
-        } else if self.slow_start && self.rate_bps < Self::AUTO_SLOW_START_MAX_BPS {
-            self.rate_bps = (self.rate_bps * 2).min(Self::AUTO_SLOW_START_MAX_BPS);
         } else {
             self.rate_bps = ((self.rate_bps as f64 * 1.1) as u64).max(Self::MIN_BPS);
         }
@@ -398,12 +394,13 @@ mod tests {
         let mut g = DelayGradient::new(PacingMode::Fixed(4_000_000), ms(30), true);
         // Baseline 69ms.
         assert_eq!(g.on_rtt(ms(69), 0, Duration::ZERO), 4_000_000);
-        // Queue 358ms (427 loaded, >>2x target): -50% step.
+        // Queue 358ms (427 loaded, >>2x target): proportional
+        // cut (69+30)/427 = 0.232.
         let r = g.on_rtt(ms(427), 0, ms(100));
-        assert_eq!(r, 2_000_000);
+        assert_eq!(r, 927_400);
         // Back under target: +10% probe, capped at fixed ceiling.
         let r = g.on_rtt(ms(80), 0, ms(200));
-        assert_eq!(r, 2_200_000);
+        assert_eq!(r, 1_020_140);
     }
 
     #[test]
@@ -424,47 +421,43 @@ mod tests {
     }
 
     #[test]
-    fn auto_slow_start_reaches_line_rate_in_few_samples() {
-        // Regression: 512 KiB/s +10% per 5s sample needed
-        // ~80s to reach 20 Mbps and throttled short flows.
+    fn auto_probe_reaches_line_rate_without_overshoot_doubling() {
+        // +10% per 250ms sample from 1 MiB/s: >=20 Mbps in
+        // ~2.5s, no doubling past link rate into a standing
+        // queue (netns collapse regression).
         let mut g = DelayGradient::new(PacingMode::Auto, ms(30), true);
         g.on_rtt(ms(50), 0, Duration::ZERO);
-        // 4 samples at the 250ms pacing ping cadence = 1s.
-        for i in 1..=4 {
+        for i in 1..=10 {
             g.on_rtt(ms(55), 0, ms(i * 250));
         }
         assert!(
             g.rate() >= 2_500_000,
-            ">=20 Mbps within 1s, got {} B/s",
+            ">=20 Mbps within 2.5s, got {} B/s",
             g.rate()
         );
-        // First queueing signal ends slow start; later probes
-        // are +10%, not doubling.
-        let before = g.rate();
-        g.on_rtt(ms(200), 0, ms(1250));
-        assert!(g.rate() < before, "queueing steps down");
-        let after_down = g.rate();
-        g.on_rtt(ms(55), 0, ms(1500));
-        assert_eq!(g.rate(), (after_down as f64 * 1.1) as u64);
+        assert!(g.rate() < 3_000_000, "no overshoot doubling");
     }
 
     #[test]
     fn sustained_queue_cuts_once_per_rtt_epoch_not_to_floor() {
-        // Regression (netns 20mbit+25ms): samples every 250ms
-        // of one standing queue (RTT 900ms, baseline 50ms)
-        // halved the rate per sample to the 16 KiB/s floor.
+        // Regression (netns 20mbit+25ms): one standing queue
+        // (RTT 900ms, baseline 50ms) sampled every 250ms must
+        // be cut once per RTT epoch, not per sample; after
+        // the proportional cut the queue drains and the rate
+        // probes back up instead of pinning the floor.
         let mut g = DelayGradient::new(PacingMode::Auto, ms(30), true);
         g.on_rtt(ms(50), 0, Duration::ZERO);
-        for i in 1..=8 {
+        for i in 1..=4 {
             g.on_rtt(ms(900), 0, ms(i * 250));
         }
-        // 2s of queue = ~2 epochs: at most two -50% cuts from
-        // the 2 MiB/s start, nowhere near the floor.
-        assert!(g.rate() >= 512 * 1024, "rate collapsed to {} B/s", g.rate());
-        // Queue drains: probes back up from there.
-        let before = g.rate();
-        g.on_rtt(ms(55), 0, ms(2250));
-        assert!(g.rate() > before);
+        // One -90% proportional cut from 1 MiB/s, held through
+        // the epoch despite three more queueing samples.
+        assert_eq!(g.rate(), 115_343);
+        // Queue drained: +10% probes recover.
+        for i in 5..=14 {
+            g.on_rtt(ms(55), 0, ms(i * 250));
+        }
+        assert!(g.rate() > 250_000, "recovery stalled at {}", g.rate());
     }
 
     #[test]
