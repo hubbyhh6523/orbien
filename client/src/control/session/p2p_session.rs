@@ -47,7 +47,7 @@ impl Control {
     /// whole exchange shares one deadline (`p2p.timeoutSecs`).
     async fn negotiate_p2p(self: Arc<Self>, visitor: P2pVisitorConfig) -> Result<P2pChannel> {
         if !self.p2p_supported {
-            bail!("server did not advertise p2p-v2");
+            bail!("server did not advertise p2p-v3");
         }
         let deadline = Instant::now() + self.p2p_budget();
         let token = uuid::Uuid::new_v4().simple().to_string();
@@ -163,7 +163,7 @@ impl Control {
         // #7: an old server brokers without any authorization
         // checks; never act on its P2P messages.
         if !self.p2p_supported {
-            tracing::warn!("ignoring P2pInfo: server did not advertise p2p-v2");
+            tracing::warn!("ignoring P2pInfo: server did not advertise p2p-v3");
             return Ok(());
         }
         if !self.cfg.p2p_enable_udp() {
@@ -204,7 +204,7 @@ impl Control {
     /// or serve the marked tunnel's backend (responder).
     pub(super) async fn handle_p2p_ready(self: Arc<Self>, ready: P2pReady) -> Result<()> {
         if !self.p2p_supported {
-            tracing::warn!("ignoring P2pReady: server did not advertise p2p-v2");
+            tracing::warn!("ignoring P2pReady: server did not advertise p2p-v3");
             return Ok(());
         }
         if !self.cfg.p2p_enable_udp() {

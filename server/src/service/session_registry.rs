@@ -277,12 +277,12 @@ impl Service {
                 // default on its side is an empty list).
                 capabilities: vec![
                     crate::tunnel::health::CAPABILITY_HEALTH_REPORT_V1.to_string(),
-                    // #7: this server brokers only between p2p-v2
+                    // #7: this server brokers only between p2p-v3
                     // clients and marks the responder copy, so a
                     // client can refuse pairings for tunnels it did
                     // not opt in. A client that does not see this
                     // ignores P2P messages entirely.
-                    orbien_core::msg::CAPABILITY_P2P_V2.to_string(),
+                    orbien_core::msg::CAPABILITY_P2P_V3.to_string(),
                     // #7 slice 4: this server accepts visitor
                     // status reports for the dashboard.
                     orbien_core::msg::CAPABILITY_P2P_STATUS_V1.to_string(),

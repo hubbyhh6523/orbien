@@ -28,7 +28,7 @@ use orbien_core::config::{
 use orbien_core::msg::{
     self, CloseTunnel, HealthReport, Login, Message, MessageReadError, NewDataConn, NewTunnel,
     NewTunnelResp, P2pAddr, P2pInfo, P2pReady, P2pReq, P2pStatusReport, PushAction, PushTunnel,
-    ReqDataConnReject, CAPABILITY_DATA_CONN_REJECT_V1, CAPABILITY_P2P_STATUS_V1, CAPABILITY_P2P_V2,
+    ReqDataConnReject, CAPABILITY_DATA_CONN_REJECT_V1, CAPABILITY_P2P_STATUS_V1, CAPABILITY_P2P_V3,
     CAPABILITY_PUSH_TUNNEL_V1, CAPABILITY_SOCKS5_UDP_V1,
 };
 use orbien_core::p2p::{
@@ -168,7 +168,7 @@ pub struct Control {
     /// this is true, so a new client never sends an unknown message to
     /// an old server.
     health_supported: bool,
-    /// #7: whether the server advertised `p2p-v2` in `LoginResp`.
+    /// #7: whether the server advertised `p2p-v3` in `LoginResp`.
     /// P2P messages from a server that did not are ignored: an old
     /// server brokers without the capability gate or the responder
     /// marking, so acting on its `P2pInfo`/`P2pReady` would reopen
@@ -256,14 +256,14 @@ impl Control {
         // opt-in is on — advertisement means protocol support, and
         // a push to an opted-out client is rejected with a clear
         // error instead of looking like an old client.
-        // #7: same for p2p-v2 — it means "I check the per-tunnel
+        // #7: same for p2p-v3 — it means "I check the per-tunnel
         // service opt-in before acting as responder", not "pair
         // with me"; unmarked tunnels are refused locally.
         let capabilities = vec![
             CAPABILITY_CHALLENGE_AUTH_V1.to_string(),
             CAPABILITY_HEALTH_REPORT_V1.to_string(),
             CAPABILITY_PUSH_TUNNEL_V1.to_string(),
-            CAPABILITY_P2P_V2.to_string(),
+            CAPABILITY_P2P_V3.to_string(),
             // #7 slice 4: can send P2pStatusReport; only sent
             // when the server advertises the same capability.
             CAPABILITY_P2P_STATUS_V1.to_string(),
@@ -384,7 +384,7 @@ impl Control {
             .capabilities
             .iter()
             .any(|c| c == CAPABILITY_HEALTH_REPORT_V1);
-        let p2p_supported = resp.capabilities.iter().any(|c| c == CAPABILITY_P2P_V2);
+        let p2p_supported = resp.capabilities.iter().any(|c| c == CAPABILITY_P2P_V3);
         let p2p_status_supported = resp
             .capabilities
             .iter()
