@@ -10,7 +10,15 @@
 //! ```text
 //! frame = stream_id u32 BE | kind u8 | len u32 BE | payload[len]
 //! kind: 0 hello (stream 0) | 1 open | 2 data | 3 shutdown-write
-//!       4 close | 5 ping | 6 pong        (ping/pong on stream 0)
+//!       4 close | 5 ping | 6 pong | 7 credit (ping/pong on stream 0)
+//!
+//! Data frames are credit-flow-controlled per stream (P3): the
+//! receiver grants byte credit from a shared 16 MiB pool, the
+//! sender waits for credit before queueing a data frame. A slow
+//! consumer therefore stalls only its own sender, never the
+//! channel reader, other streams, or ping/pong. Broker pairing
+//! requires `p2p-v3` on both sides so a peer that does not speak
+//! credit is never paired (it falls back to relay).
 //! ```
 //!
 //! Only the initiator opens streams. A `data` frame is a chunk
@@ -56,15 +64,31 @@ const MAX_FRAME_PAYLOAD: usize = 64 * 1024;
 const TCP_CHUNK: usize = 32 * 1024;
 const MAX_STREAMS: usize = 256;
 const FRAME_QUEUE: usize = 64;
-// Allow a slow consumer one additional burst without stalling unrelated
-// streams. The shared budget still caps the channel at 256 * 32 frames,
-// even for tiny/empty frames. No reordering, drops or per-frame tasks.
+// Per-stream inbound queue. Credit bounds in-flight data frames to
+// half of this (see MIN_FRAME_CHARGE), leaving room for control.
 const STREAM_QUEUE: usize = 32;
 const STREAM_BURST: usize = STREAM_QUEUE;
-const MIN_FRAME_CHARGE: usize = MAX_FRAME_PAYLOAD / STREAM_QUEUE;
-// Shared by all inbound stream queues. Excludes one frame being decoded,
-// frames already handed to consumers, and the separate bounded writer queue.
+// Credit is charged per data frame at max(payload, MIN_FRAME_CHARGE)
+// so tiny frames cannot flood a stream queue: at the 512 KiB window
+// cap at most 32 data frames per stream are ever in flight, half the
+// 64-frame queue, leaving room for shutdown/close behind them.
+const MIN_FRAME_CHARGE: usize = 16 * 1024;
+// Shared credit pool for all inbound streams: total granted-but-not-
+// yet-consumed charge never exceeds this, so queued payload stays
+// bounded no matter how many streams are open. Excludes one frame
+// being decoded and the separate bounded writer queue.
 const QUEUED_PAYLOAD_BYTES: usize = MAX_STREAMS * MAX_FRAME_PAYLOAD; // 16 MiB
+/// Per-stream credit window bounds. The fair-share target is
+/// pool/streams clamped into [MIN, MAX]: one stream gets 512 KiB
+/// (~59 Mbps at 69 ms RTT), 64 streams get 256 KiB each, 256 get
+/// the 64 KiB floor (still one maximum-size datagram).
+const CREDIT_WINDOW_MIN: usize = 64 * 1024;
+const CREDIT_WINDOW_MAX: usize = 512 * 1024;
+
+fn frame_charge(payload_len: usize) -> usize {
+    payload_len.max(MIN_FRAME_CHARGE)
+}
+
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// No frame (data or pong) for this long = channel dead (NAT
 /// mapping gone, peer vanished): visitor re-negotiates.
@@ -77,6 +101,9 @@ const KIND_SHUTDOWN_WRITE: u8 = 3;
 const KIND_CLOSE: u8 = 4;
 const KIND_PING: u8 = 5;
 const KIND_PONG: u8 = 6;
+const KIND_CREDIT: u8 = 7;
+const KIND_CREDIT_REQ: u8 = 8;
+const KIND_CREDIT_RETURN: u8 = 9;
 
 fn kcp_config() -> kcp_tokio::KcpConfig {
     // The kcp-tokio defaults cap a channel at well under 1 MB/s
@@ -145,7 +172,7 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame> {
     if len > MAX_FRAME_PAYLOAD {
         bail!("P2P frame payload too large: {len}");
     }
-    if kind > KIND_PONG {
+    if kind > KIND_CREDIT_RETURN {
         bail!("P2P frame kind unknown: {kind}");
     }
     let mut payload = vec![0u8; len];
@@ -190,7 +217,11 @@ fn hello_ack(hello: &Frame, tunnel_name: &str, protocol: &str) -> Result<Frame> 
     if (visitor_proto == "udp") != (protocol == "udp") {
         bail!("P2P visitor protocol {visitor_proto} does not match tunnel protocol {protocol}");
     }
-    Ok(Frame::new(0, KIND_HELLO, hello_payload(&visitor_proto, tunnel_name)))
+    Ok(Frame::new(
+        0,
+        KIND_HELLO,
+        hello_payload(&visitor_proto, tunnel_name),
+    ))
 }
 
 // ───────────────────────────────────────────────────────────────────
@@ -453,12 +484,82 @@ async fn enqueue_frame(
     budget: &Arc<Semaphore>,
     frame: Frame,
 ) -> bool {
-    let charge = frame.payload.len().max(MIN_FRAME_CHARGE) as u32;
+    let charge = frame_charge(frame.payload.len()) as u32;
     let Ok(permit) = budget.clone().acquire_many_owned(charge).await else {
         return false;
     };
     tx.send((frame, permit)).await.is_ok()
 }
+
+/// Receiver-side credit accounting. `outstanding` per stream is
+/// granted-but-not-yet-consumed charge; the sum over streams plus
+/// `pool_free` always equals QUEUED_PAYLOAD_BYTES, so a peer that
+/// respects credit can never make the reader block on a full
+/// stream queue or the shared budget.
+#[derive(Default, Clone, Copy)]
+struct CreditAccount {
+    outstanding: usize,
+    /// Sender has asked for (or is actively using) a full window;
+    /// idle streams only hold the minimum grant.
+    demand: bool,
+}
+
+#[derive(Default)]
+struct CreditManager {
+    pool_free: usize,
+    outstanding: HashMap<u32, CreditAccount>,
+    /// CREDIT frames computed but not yet handed to the writer
+    /// queue (try_send failed); flushed on the next grant round.
+    pending: Vec<Frame>,
+}
+
+impl CreditManager {
+    fn new() -> Self {
+        Self {
+            pool_free: QUEUED_PAYLOAD_BYTES,
+            outstanding: HashMap::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Grant every stream up to its fair-share window target,
+    /// bounded by the free pool. Returns CREDIT frames to send.
+    fn redistribute(&mut self) -> Vec<Frame> {
+        let mut frames = std::mem::take(&mut self.pending);
+        let n = self.outstanding.len();
+        if n == 0 {
+            return frames;
+        }
+        let target = (QUEUED_PAYLOAD_BYTES / n).clamp(CREDIT_WINDOW_MIN, CREDIT_WINDOW_MAX);
+        // Demand streams first (full fair-share window), then idle
+        // streams up to the minimum grant only, so idle connections
+        // cannot starve an active stream of pool credit.
+        let mut ids: Vec<u32> = self.outstanding.keys().copied().collect();
+        ids.sort_by_key(|id| !self.outstanding[id].demand);
+        for id in ids {
+            let account = self.outstanding.get_mut(&id).unwrap();
+            let want = if account.demand {
+                target
+            } else {
+                CREDIT_WINDOW_MIN
+            };
+            if account.outstanding >= want || self.pool_free == 0 {
+                continue;
+            }
+            let grant = (want - account.outstanding).min(self.pool_free);
+            account.outstanding += grant;
+            self.pool_free -= grant;
+            frames.push(Frame::new(
+                id,
+                KIND_CREDIT,
+                (grant as u32).to_be_bytes().to_vec(),
+            ));
+        }
+        frames
+    }
+}
+
+type CreditMap = Arc<Mutex<HashMap<u32, Arc<Semaphore>>>>;
 
 /// One established direct channel. Cheap to clone; streams are
 /// opened by the initiator side only.
@@ -466,6 +567,13 @@ async fn enqueue_frame(
 pub struct P2pChannel {
     frames: mpsc::Sender<Frame>,
     streams: StreamMap,
+    /// Sender-side credit balances, one semaphore per stream;
+    /// CREDIT frames add permits, data frames acquire them.
+    credits: CreditMap,
+    /// Receiver-side credit pool accounting.
+    credit_mgr: Arc<StdMutex<CreditManager>>,
+    /// A pending-credit flusher task is running.
+    credit_flushing: Arc<AtomicBool>,
     next_id: Arc<AtomicU32>,
     closed: CancellationToken,
     last_seen: Arc<Mutex<Instant>>,
@@ -493,6 +601,137 @@ impl P2pChannel {
         self.last_seen.lock().await.elapsed()
     }
 
+    /// Register both credit directions for a new stream and grant
+    /// the peer its initial window for sending to us.
+    async fn register_stream(&self, id: u32) {
+        self.credits
+            .lock()
+            .await
+            .insert(id, Arc::new(Semaphore::new(0)));
+        self.credit_mgr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outstanding
+            .insert(id, CreditAccount::default());
+        self.grant_credits();
+    }
+
+    /// Compute pending grants and hand them to the writer queue
+    /// without blocking the caller (a consumer draining its
+    /// stream must never stall on the writer). Frames that do
+    /// not fit stay pending for the next round.
+    fn grant_credits(&self) {
+        let frames = self
+            .credit_mgr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .redistribute();
+        for frame in frames {
+            self.queue_control(frame);
+        }
+    }
+
+    /// Hand a control frame to the writer queue without blocking;
+    /// if full it rides the pending-credit flusher.
+    fn queue_control(&self, frame: Frame) {
+        if self.frames.try_send(frame.clone()).is_ok() {
+            return;
+        }
+        self.credit_mgr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .push(frame);
+        self.flush_pending();
+    }
+
+    fn flush_pending(&self) {
+        if self.credit_flushing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let channel = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let pending = std::mem::take(
+                    &mut channel
+                        .credit_mgr
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending,
+                );
+                if pending.is_empty() {
+                    channel.credit_flushing.store(false, Ordering::SeqCst);
+                    let more = !channel
+                        .credit_mgr
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending
+                        .is_empty();
+                    if !more || channel.credit_flushing.swap(true, Ordering::SeqCst) {
+                        break;
+                    }
+                    continue;
+                }
+                for frame in pending {
+                    if channel
+                        .closed
+                        .run_until_cancelled(channel.frames.send(frame))
+                        .await
+                        .is_none()
+                    {
+                        channel.credit_flushing.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Return this stream's unused sender credit to the peer pool
+    /// (send side finished: shutdown, close, or stream dropped),
+    /// so completed streams cannot starve active ones.
+    fn return_credit(&self, id: u32, credit: &Arc<Semaphore>) {
+        let available = credit.available_permits();
+        if available == 0 {
+            return;
+        }
+        if let Ok(permit) = credit.try_acquire_many(available as u32) {
+            permit.forget();
+            self.queue_control(Frame::new(
+                id,
+                KIND_CREDIT_RETURN,
+                (available as u32).to_be_bytes().to_vec(),
+            ));
+        }
+    }
+
+    /// A queued data frame was dequeued by its consumer: return
+    /// its charge to the pool and re-grant.
+    fn credit_consumed(&self, id: u32, charge: usize) {
+        {
+            let mut mgr = self.credit_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(account) = mgr.outstanding.get_mut(&id) {
+                account.demand = true;
+                let returned = charge.min(account.outstanding);
+                account.outstanding -= returned;
+                mgr.pool_free += returned;
+            }
+        }
+        self.grant_credits();
+    }
+
+    /// Receiver for this stream is gone: return its outstanding
+    /// credit to the pool for the remaining streams.
+    fn credit_unregister(&self, id: u32) {
+        {
+            let mut mgr = self.credit_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(account) = mgr.outstanding.remove(&id) {
+                mgr.pool_free += account.outstanding;
+            }
+        }
+        self.grant_credits();
+    }
+
     /// Open a stream to the responder's backend. `None` when the
     /// channel is dead or the stream cap is hit.
     pub async fn open_stream(&self) -> Option<MuxStream> {
@@ -508,18 +747,56 @@ impl P2pChannel {
             }
             streams.insert(id, tx);
         }
+        // OPEN first, then the initial CREDIT grant for the
+        // reverse direction, so the peer's reader registers the
+        // stream before it sees credit for it.
         if !self.send(Frame::new(id, KIND_OPEN, Vec::new())).await {
-            self.streams.lock().await.remove(&id);
+            self.forget_stream(id).await;
             return None;
         }
+        self.register_stream(id).await;
+        let credit = self.credits.lock().await.get(&id).cloned();
         Some(MuxStream {
             id,
-            rx,
+            credit,
+            rx: StreamReceiver {
+                rx,
+                id,
+                channel: self.clone(),
+            },
             channel: self.clone(),
         })
     }
 
     async fn send(&self, frame: Frame) -> bool {
+        if matches!(frame.kind, KIND_SHUTDOWN_WRITE | KIND_CLOSE) {
+            if let Some(credit) = self.credits.lock().await.get(&frame.stream).cloned() {
+                self.return_credit(frame.stream, &credit);
+            }
+        }
+        if frame.kind == KIND_DATA {
+            // Wait for receiver credit before entering the shared
+            // writer queue: a slow consumer stalls only this
+            // stream's sender, never other streams or ping.
+            let credit = self.credits.lock().await.get(&frame.stream).cloned();
+            let Some(credit) = credit else {
+                return false;
+            };
+            let charge = frame_charge(frame.payload.len()) as u32;
+            if credit.available_permits() < charge as usize {
+                // Ask the receiver for a full window; it grants
+                // from the shared pool, ahead of idle streams.
+                self.queue_control(Frame::new(frame.stream, KIND_CREDIT_REQ, Vec::new()));
+            }
+            let acquired = self
+                .closed
+                .run_until_cancelled(credit.acquire_many_owned(charge))
+                .await;
+            match acquired {
+                Some(Ok(permit)) => permit.forget(),
+                _ => return false,
+            }
+        }
         matches!(
             self.closed
                 .run_until_cancelled(self.frames.send(frame))
@@ -530,6 +807,35 @@ impl P2pChannel {
 
     async fn forget_stream(&self, id: u32) {
         self.streams.lock().await.remove(&id);
+        if let Some(credit) = self.credits.lock().await.remove(&id) {
+            credit.close();
+        }
+    }
+}
+
+/// Per-stream inbound queue receiver. Dequeueing a data frame
+/// returns its credit charge to the pool, whoever the consumer
+/// is; dropping the receiver unregisters the stream.
+pub(crate) struct StreamReceiver {
+    rx: mpsc::Receiver<QueuedFrame>,
+    id: u32,
+    channel: P2pChannel,
+}
+
+impl StreamReceiver {
+    async fn recv(&mut self) -> Option<QueuedFrame> {
+        let (frame, permit) = self.rx.recv().await?;
+        if frame.kind == KIND_DATA {
+            self.channel
+                .credit_consumed(self.id, frame_charge(frame.payload.len()));
+        }
+        Some((frame, permit))
+    }
+}
+
+impl Drop for StreamReceiver {
+    fn drop(&mut self) {
+        self.channel.credit_unregister(self.id);
     }
 }
 
@@ -544,11 +850,32 @@ pub enum MuxEvent {
 /// One application stream over a [`P2pChannel`] (initiator side).
 pub struct MuxStream {
     id: u32,
-    rx: mpsc::Receiver<QueuedFrame>,
+    rx: StreamReceiver,
     channel: P2pChannel,
+    credit: Option<Arc<Semaphore>>,
+}
+
+impl Drop for MuxStream {
+    fn drop(&mut self) {
+        if let Some(credit) = &self.credit {
+            self.channel.return_credit(self.id, credit);
+        }
+    }
 }
 
 impl MuxStream {
+    /// Take the inbound receiver out (responder-side wiring in
+    /// tests); sender credit is returned as on drop.
+    #[cfg(test)]
+    fn into_receiver(self) -> StreamReceiver {
+        let this = std::mem::ManuallyDrop::new(self);
+        if let Some(credit) = &this.credit {
+            this.channel.return_credit(this.id, credit);
+        }
+        // SAFETY: `this` is never dropped after moving rx out.
+        unsafe { std::ptr::read(&this.rx) }
+    }
+
     pub fn id(&self) -> u32 {
         self.id
     }
@@ -600,7 +927,7 @@ impl MuxStream {
 fn spawn_channel<S>(
     stream: S,
     cancel: CancellationToken,
-    on_open: Arc<dyn Fn(u32, mpsc::Receiver<QueuedFrame>, P2pChannel) + Send + Sync>,
+    on_open: Arc<dyn Fn(u32, StreamReceiver, P2pChannel) + Send + Sync>,
 ) -> P2pChannel
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
@@ -615,6 +942,9 @@ where
     let channel = P2pChannel {
         frames: frame_tx,
         streams: Arc::clone(&streams),
+        credits: Arc::new(Mutex::new(HashMap::new())),
+        credit_mgr: Arc::new(StdMutex::new(CreditManager::new())),
+        credit_flushing: Arc::new(AtomicBool::new(false)),
         next_id: Arc::new(AtomicU32::new(1)),
         closed: cancel.clone(),
         last_seen: Arc::clone(&last_seen),
@@ -641,7 +971,11 @@ where
             };
             tokio::select! {
                 _ = cancel.cancelled() => {}
-                _ = write_frames => {}
+                result = write_frames => {
+                    if let Err(e) = result {
+                        tracing::warn!(error = %e, "P2P channel writer failed; closing channel");
+                    }
+                }
             }
             cancel.cancel();
             drop(frame_rx);
@@ -662,7 +996,13 @@ where
                     _ = cancel.cancelled() => break,
                     frame = read_frame(&mut reader) => match frame {
                         Ok(f) => f,
-                        Err(_) => break,
+                        Err(e) => {
+                            // EOF mid-frame vs clean close vs protocol
+                            // violation: the reason distinguishes a
+                            // vanished peer from a broken one.
+                            tracing::warn!(error = %e, "P2P channel reader failed; closing channel");
+                            break;
+                        }
                     },
                 };
                 *channel.last_seen.lock().await = Instant::now();
@@ -677,13 +1017,60 @@ where
                             .unwrap_or_else(|e| e.into_inner())
                             .take()
                         {
-                            channel.rtt_micros.store(
-                                sent.elapsed().as_micros().max(1) as u64,
-                                Ordering::SeqCst,
-                            );
+                            channel
+                                .rtt_micros
+                                .store(sent.elapsed().as_micros().max(1) as u64, Ordering::SeqCst);
                         }
                     }
                     KIND_HELLO => {}
+                    KIND_CREDIT => {
+                        let amount = if frame.payload.len() == 4 {
+                            u32::from_be_bytes(frame.payload[..4].try_into().unwrap()) as usize
+                        } else {
+                            0
+                        };
+                        if amount == 0 || amount > QUEUED_PAYLOAD_BYTES {
+                            tracing::warn!(
+                                stream = frame.stream,
+                                amount,
+                                "P2P credit frame invalid; closing channel"
+                            );
+                            break;
+                        }
+                        if let Some(credit) =
+                            channel.credits.lock().await.get(&frame.stream).cloned()
+                        {
+                            credit.add_permits(amount);
+                        }
+                    }
+                    KIND_CREDIT_REQ => {
+                        {
+                            let mut mgr =
+                                channel.credit_mgr.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(account) = mgr.outstanding.get_mut(&frame.stream) {
+                                account.demand = true;
+                            }
+                        }
+                        channel.grant_credits();
+                    }
+                    KIND_CREDIT_RETURN => {
+                        let amount = if frame.payload.len() == 4 {
+                            u32::from_be_bytes(frame.payload[..4].try_into().unwrap()) as usize
+                        } else {
+                            0
+                        };
+                        {
+                            let mut mgr =
+                                channel.credit_mgr.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(account) = mgr.outstanding.get_mut(&frame.stream) {
+                                let returned = amount.min(account.outstanding);
+                                account.outstanding -= returned;
+                                account.demand = false;
+                                mgr.pool_free += returned;
+                            }
+                        }
+                        channel.grant_credits();
+                    }
                     KIND_OPEN => {
                         let (tx, rx) = mpsc::channel(STREAM_QUEUE + STREAM_BURST);
                         let accepted = {
@@ -696,7 +1083,16 @@ where
                             }
                         };
                         if accepted {
-                            on_open(frame.stream, rx, channel.clone());
+                            channel.register_stream(frame.stream).await;
+                            on_open(
+                                frame.stream,
+                                StreamReceiver {
+                                    rx,
+                                    id: frame.stream,
+                                    channel: channel.clone(),
+                                },
+                                channel.clone(),
+                            );
                         } else {
                             let _ = channel
                                 .send(Frame::new(frame.stream, KIND_CLOSE, Vec::new()))
@@ -708,8 +1104,9 @@ where
                         let closing = frame.kind == KIND_CLOSE;
                         let tx = channel.streams.lock().await.get(&id).cloned();
                         if let Some(tx) = tx {
-                            // ponytail: sustained overload still backpressures the
-                            // wire. Full isolation needs negotiated peer credits.
+                            // A credit-respecting peer can never fill this
+                            // queue or the budget, so this await only
+                            // blocks for a peer violating its window.
                             let send = enqueue_frame(&tx, &budget, frame);
                             let Some(sent) = cancel.run_until_cancelled(send).await else {
                                 break;
@@ -748,10 +1145,7 @@ where
                     cancel.cancel();
                     break;
                 }
-                *channel
-                    .last_ping
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                *channel.last_ping.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 if !channel.send(Frame::new(0, KIND_PING, Vec::new())).await {
                     break;
                 }
@@ -899,7 +1293,7 @@ pub async fn serve_responder(
 /// half-close preserved.
 async fn serve_tcp_stream(
     id: u32,
-    mut rx: mpsc::Receiver<QueuedFrame>,
+    mut rx: StreamReceiver,
     channel: &P2pChannel,
     service: &str,
 ) -> Result<()> {
@@ -953,7 +1347,7 @@ async fn serve_tcp_stream(
 /// to the backend (the hello was consumed by the channel).
 async fn serve_udp_stream(
     id: u32,
-    mut rx: mpsc::Receiver<QueuedFrame>,
+    mut rx: StreamReceiver,
     channel: &P2pChannel,
     service: &str,
 ) -> Result<()> {
@@ -1103,7 +1497,11 @@ impl VisitorShared {
             tunnel_name: self.visitor.tunnel_name.clone(),
             peer_session_id: self.visitor.peer_session_id.clone(),
             state: state.wire(),
-            rtt_ms: if state == P2pState::Direct { rtt_ms } else { None },
+            rtt_ms: if state == P2pState::Direct {
+                rtt_ms
+            } else {
+                None
+            },
         });
     }
     async fn live_channel(&self) -> Option<P2pChannel> {
@@ -1506,6 +1904,19 @@ async fn relay_udp_datagram(
 mod tests {
     use super::*;
 
+    /// Read the next non-CREDIT frame from a raw peer socket.
+    async fn read_frame_skip_credit<R: AsyncRead + Unpin>(reader: &mut R) -> Frame {
+        loop {
+            let frame = read_frame(reader).await.unwrap();
+            if !matches!(
+                frame.kind,
+                KIND_CREDIT | KIND_CREDIT_REQ | KIND_CREDIT_RETURN
+            ) {
+                return frame;
+            }
+        }
+    }
+
     #[test]
     fn frame_roundtrip_and_limits() {
         let frame = Frame::new(7, KIND_DATA, b"hello".to_vec());
@@ -1596,12 +2007,23 @@ mod tests {
         let (a, mut b) = noise_pair(64).await;
         let cancel = CancellationToken::new();
         let channel = spawn_channel(a, cancel.clone(), Arc::new(|_, _, _| unreachable!()));
-        let frame = Frame::new(1, KIND_DATA, vec![42; 1024]);
+        let stream = channel.open_stream().await.unwrap();
+        // Consume OPEN + initial CREDIT, then grant credit back so
+        // the data frame may enter the writer queue.
+        assert_eq!(read_frame(&mut b).await.unwrap().kind, KIND_OPEN);
+        assert_eq!(read_frame(&mut b).await.unwrap().kind, KIND_CREDIT);
+        let grant = Frame::new(
+            stream.id(),
+            KIND_CREDIT,
+            (CREDIT_WINDOW_MIN as u32).to_be_bytes().to_vec(),
+        );
+        b.write_all(&grant.encode()).await.unwrap();
+        b.flush().await.unwrap();
+        let frame = Frame::new(stream.id(), KIND_DATA, vec![42; 1024]);
         assert!(channel.send(frame.clone()).await);
-        let received = tokio::time::timeout(Duration::from_secs(1), read_frame(&mut b))
+        let received = tokio::time::timeout(Duration::from_secs(1), read_frame_skip_credit(&mut b))
             .await
-            .expect("last frame stalled before the next ping")
-            .unwrap();
+            .expect("last frame stalled before the next ping");
         assert_eq!(received, frame);
         cancel.cancel();
     }
@@ -1711,7 +2133,8 @@ mod tests {
         let parent = CancellationToken::new();
         let channel = spawn_channel(a, parent.clone(), Arc::new(|_, _, _| unreachable!()));
         let mut stream = channel.open_stream().await.unwrap();
-        assert_eq!(read_frame(&mut peer).await.unwrap().kind, KIND_OPEN);
+        assert_eq!(read_frame_skip_credit(&mut peer).await.kind, KIND_OPEN);
+        assert_eq!(read_frame(&mut peer).await.unwrap().kind, KIND_CREDIT);
         peer.shutdown().await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             channel.frames.closed().await;
@@ -1734,10 +2157,17 @@ mod tests {
         let channel = spawn_channel(a, cancel.clone(), Arc::new(|_, _, _| unreachable!()));
         let stream = channel.open_stream().await.unwrap();
         let id = stream.id();
-        let serve = serve_tcp_stream(id, stream.rx, &channel, &service);
+        let serve = serve_tcp_stream(id, stream.into_receiver(), &channel, &service);
         let exchange = async {
             let (mut socket, _) = backend.accept().await.unwrap();
-            assert_eq!(read_frame(&mut peer).await.unwrap().kind, KIND_OPEN);
+            assert_eq!(read_frame_skip_credit(&mut peer).await.kind, KIND_OPEN);
+            // Grant credit so the backend reply may be sent.
+            let grant = Frame::new(
+                id,
+                KIND_CREDIT,
+                (CREDIT_WINDOW_MIN as u32).to_be_bytes().to_vec(),
+            );
+            peer.write_all(&grant.encode()).await.unwrap();
             for frame in [
                 Frame::new(id, KIND_DATA, b"request".to_vec()),
                 Frame::new(id, KIND_SHUTDOWN_WRITE, vec![]),
@@ -1751,7 +2181,7 @@ mod tests {
             socket.shutdown().await.unwrap();
             let mut response = Vec::new();
             loop {
-                let frame = read_frame(&mut peer).await.unwrap();
+                let frame = read_frame_skip_credit(&mut peer).await;
                 assert_eq!(frame.stream, id);
                 if frame.kind == KIND_SHUTDOWN_WRITE {
                     break;
@@ -1778,7 +2208,7 @@ mod tests {
         let mut slow = channel.open_stream().await.unwrap();
         let mut fast = channel.open_stream().await.unwrap();
         for id in [slow.id(), fast.id()] {
-            assert_eq!(read_frame(&mut peer).await.unwrap().stream, id);
+            assert_eq!(read_frame_skip_credit(&mut peer).await.stream, id);
         }
         for i in 0..STREAM_QUEUE + 3 {
             let data = Frame::new(slow.id(), KIND_DATA, vec![i as u8]);
@@ -1794,7 +2224,7 @@ mod tests {
         }
         tokio::time::timeout(Duration::from_secs(2), async {
             assert_eq!(fast.recv().await, Some(MuxEvent::Data(vec![99])));
-            assert_eq!(read_frame(&mut peer).await.unwrap().kind, KIND_PONG);
+            assert_eq!(read_frame_skip_credit(&mut peer).await.kind, KIND_PONG);
             for i in 0..STREAM_QUEUE + 3 {
                 assert_eq!(slow.recv().await, Some(MuxEvent::Data(vec![i as u8])));
             }
@@ -1813,7 +2243,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let channel = spawn_channel(a, cancel.clone(), Arc::new(|_, _, _| unreachable!()));
         let stream = channel.open_stream().await.unwrap();
-        let id = read_frame(&mut peer).await.unwrap().stream;
+        let id = read_frame_skip_credit(&mut peer).await.stream;
         tokio::time::timeout(Duration::from_secs(2), async {
             // Do not drain either direction. The last incoming frame blocks
             // on the stream queue; one outgoing frame is stuck in write_all.
@@ -1822,15 +2252,15 @@ mod tests {
                     .await
                     .unwrap();
             }
-            for _ in 0..=FRAME_QUEUE {
-                assert!(stream.send(&[2; 64]).await);
-            }
-            assert_eq!(channel.frames.capacity(), 0);
+            // No credit was ever granted for this stream, so the
+            // sender blocks before the writer queue; cancel must
+            // release it with a failure, not hang.
+            let sender = tokio::spawn(async move { stream.send(&[2; 64]).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!sender.is_finished());
             cancel.cancel();
+            assert!(!sender.await.unwrap());
             channel.frames.closed().await;
-            while !stream.rx.is_closed() {
-                tokio::task::yield_now().await;
-            }
             assert!(channel.streams.lock().await.is_empty());
         })
         .await
@@ -1874,7 +2304,7 @@ mod tests {
             streams.push((stream, i));
         }
         for (stream, i) in &streams {
-            assert!(stream.send(&vec![*i; 100]).await);
+            assert!(stream.send(&[*i; 100]).await);
         }
         // Close stream 0, others still echo.
         let (stream0, _) = streams.remove(0);
@@ -1887,5 +2317,119 @@ mod tests {
             assert_eq!(event, MuxEvent::Data(vec![*i; 100]));
         }
         cancel.cancel();
+    }
+
+    /// Sustained slow consumer: one stream's receiver never drains
+    /// while its sender keeps writing megabytes. Other streams on
+    /// the same channel must still round-trip (P3 defect 1).
+    #[tokio::test]
+    async fn mux_sustained_slow_consumer_does_not_block_fast_stream() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let cancel = CancellationToken::new();
+        let _responder = spawn_channel(
+            b,
+            cancel.clone(),
+            Arc::new(|id, mut rx, channel| {
+                tokio::spawn(async move {
+                    if id == 1 {
+                        // Slow consumer: hold the receiver, never drain.
+                        std::future::pending::<()>().await;
+                        drop(rx);
+                    } else {
+                        while let Some((frame, _)) = rx.recv().await {
+                            if frame.kind == KIND_DATA {
+                                let _ =
+                                    channel.send(Frame::new(id, KIND_DATA, frame.payload)).await;
+                            }
+                        }
+                    }
+                });
+            }),
+        );
+        let initiator = spawn_channel(a, cancel.clone(), Arc::new(|_, _rx, _channel| {}));
+        let slow = initiator.open_stream().await.unwrap();
+        let mut fast = initiator.open_stream().await.unwrap();
+        assert_eq!(slow.id(), 1);
+        let flood = tokio::spawn(async move {
+            for _ in 0..128 {
+                if !slow.send(&vec![7u8; TCP_CHUNK]).await {
+                    break;
+                }
+            }
+            slow
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let roundtrip = async {
+            assert!(fast.send(b"ping-fast").await);
+            fast.recv().await
+        };
+        let event = tokio::time::timeout(Duration::from_secs(2), roundtrip)
+            .await
+            .expect("fast stream blocked behind sustained slow consumer")
+            .expect("fast stream closed");
+        assert_eq!(event, MuxEvent::Data(b"ping-fast".to_vec()));
+        flood.abort();
+        cancel.cancel();
+    }
+
+    /// Many streams moving large payloads concurrently must all
+    /// complete (P3 defect 2: 64/256-stream timeouts).
+    #[tokio::test]
+    async fn mux_many_streams_large_payloads_complete() {
+        for (streams, payload) in [(64usize, 256 * 1024usize), (256, 64 * 1024)] {
+            let (a, b) = tokio::io::duplex(256 * 1024);
+            let cancel = CancellationToken::new();
+            let _responder = spawn_channel(
+                b,
+                cancel.clone(),
+                Arc::new(|id, mut rx, channel| {
+                    tokio::spawn(async move {
+                        while let Some((frame, _)) = rx.recv().await {
+                            if frame.kind == KIND_DATA
+                                && !channel.send(Frame::new(id, KIND_DATA, frame.payload)).await
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }),
+            );
+            let initiator = spawn_channel(a, cancel.clone(), Arc::new(|_, _rx, _channel| {}));
+            let mut tasks = Vec::new();
+            for i in 0..streams {
+                let mut stream = initiator.open_stream().await.unwrap();
+                tasks.push(tokio::spawn(async move {
+                    let chunk = vec![i as u8; TCP_CHUNK];
+                    let sender = stream.channel.clone();
+                    let id = stream.id;
+                    let send = async move {
+                        for _ in 0..payload / TCP_CHUNK {
+                            assert!(sender.send(Frame::new(id, KIND_DATA, chunk.clone())).await);
+                        }
+                    };
+                    let mut got = 0usize;
+                    let recv = async {
+                        while got < payload {
+                            match stream.recv().await {
+                                Some(MuxEvent::Data(data)) => {
+                                    assert!(data.iter().all(|&b| b == i as u8));
+                                    got += data.len();
+                                }
+                                other => panic!("stream {i} ended early: {other:?}"),
+                            }
+                        }
+                    };
+                    tokio::join!(send, recv);
+                }));
+            }
+            tokio::time::timeout(Duration::from_secs(30), async {
+                for task in tasks {
+                    task.await.unwrap();
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{streams} streams x {payload}B timed out"));
+            cancel.cancel();
+        }
     }
 }
