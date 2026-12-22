@@ -586,9 +586,16 @@ pub struct P2pChannel {
     next_id: Arc<AtomicU32>,
     closed: CancellationToken,
     last_seen: Arc<Mutex<Instant>>,
-    /// #7 slice 4: when the last ping was sent (for RTT), and the
-    /// last measured round-trip in microseconds (0 = none yet).
-    last_ping: Arc<StdMutex<Option<Instant>>>,
+    /// Outstanding pings by sequence number (payload of the
+    /// ping frame, echoed in the pong) for exact RTT matching.
+    /// Matching a pong to merely the most recent ping poisons
+    /// the sample under queueing: at the 250ms pacing cadence
+    /// with RTT above that, the measured "RTT" is just the
+    /// phase since the last ping, the delay-gradient baseline
+    /// collapses toward zero, and every later sample reads as
+    /// queueing -- the rate halves to the floor and stays.
+    ping_sent: Arc<StdMutex<HashMap<u64, Instant>>>,
+    ping_seq: Arc<AtomicU64>,
     rtt_micros: Arc<AtomicU64>,
 }
 
@@ -1161,7 +1168,8 @@ where
         next_id: Arc::new(AtomicU32::new(1)),
         closed: cancel.clone(),
         last_seen: Arc::clone(&last_seen),
-        last_ping: Arc::new(StdMutex::new(None)),
+        ping_sent: Arc::new(StdMutex::new(HashMap::new())),
+        ping_seq: Arc::new(AtomicU64::new(0)),
         rtt_micros: Arc::new(AtomicU64::new(0)),
     };
 
@@ -1226,15 +1234,25 @@ where
                 *channel.last_seen.lock().await = Instant::now();
                 match frame.kind {
                     KIND_PING => {
-                        let _ = channel.send(Frame::new(0, KIND_PONG, Vec::new())).await;
+                        // Echo the sequence payload so the peer
+                        // can match this pong to its ping.
+                        let _ = channel.send(Frame::new(0, KIND_PONG, frame.payload)).await;
                     }
                     KIND_PONG => {
-                        if let Some(sent) = channel
-                            .last_ping
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take()
-                        {
+                        let mut sent_map =
+                            channel.ping_sent.lock().unwrap_or_else(|e| e.into_inner());
+                        let sent = if frame.payload.len() == 8 {
+                            let seq = u64::from_be_bytes(frame.payload[..8].try_into().unwrap());
+                            sent_map.remove(&seq)
+                        } else if sent_map.len() == 1 {
+                            // Old peer, empty pong: unambiguous
+                            // only with one ping outstanding.
+                            let seq = *sent_map.keys().next().unwrap();
+                            sent_map.remove(&seq)
+                        } else {
+                            None
+                        };
+                        if let Some(sent) = sent {
                             channel
                                 .rtt_micros
                                 .store(sent.elapsed().as_micros().max(1) as u64, Ordering::SeqCst);
@@ -1368,8 +1386,32 @@ where
                     cancel.cancel();
                     break;
                 }
-                *channel.last_ping.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-                if !channel.send(Frame::new(0, KIND_PING, Vec::new())).await {
+                // With pacing on, keep one ping outstanding:
+                // samples then arrive at most once per RTT
+                // epoch, and an old peer's empty pong stays
+                // unambiguous. A ping unanswered for 2s is
+                // presumed lost and a fresh one goes out.
+                if !pacing.mode.is_off() {
+                    let outstanding = channel
+                        .ping_sent
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .any(|sent| sent.elapsed() < Duration::from_secs(2));
+                    if outstanding {
+                        continue;
+                    }
+                }
+                let seq = channel.ping_seq.fetch_add(1, Ordering::SeqCst);
+                {
+                    let mut sent_map = channel.ping_sent.lock().unwrap_or_else(|e| e.into_inner());
+                    sent_map.retain(|_, sent| sent.elapsed() < Duration::from_secs(15));
+                    sent_map.insert(seq, Instant::now());
+                }
+                if !channel
+                    .send(Frame::new(0, KIND_PING, seq.to_be_bytes().to_vec()))
+                    .await
+                {
                     break;
                 }
             }

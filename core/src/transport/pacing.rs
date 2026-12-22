@@ -11,8 +11,9 @@
 //!   cost.
 //! - [`DelayGradient`] only corrects the rate ceiling: queueing
 //!   delay = current RTT - baseline (window minimum) RTT. Above
-//!   the target it steps the rate down (up to -50% per sample
-//!   when queueing is far over target), below it probes up
+//!   the target it steps the rate down (up to -50%, at most
+//!   once per RTT epoch so one standing queue cannot halve
+//!   the rate repeatedly), below it probes up
 //!   (+10% per sample; auto mode slow-starts by doubling per
 //!   sample until the first queueing signal, so a fresh
 //!   channel reaches line rate in a few samples instead of
@@ -155,6 +156,10 @@ pub struct DelayGradient {
     slow_start: bool,
     baseline_rtt: Option<Duration>,
     baseline_at: Duration,
+    /// Earliest time of the next decrease: one cut per RTT
+    /// epoch, so samples of the same standing queue do not
+    /// halve the rate repeatedly into the floor.
+    next_decrease_at: Duration,
 }
 
 impl DelayGradient {
@@ -182,6 +187,7 @@ impl DelayGradient {
             slow_start: matches!(mode, PacingMode::Auto),
             baseline_rtt: None,
             baseline_at: Duration::ZERO,
+            next_decrease_at: Duration::ZERO,
         }
     }
 
@@ -208,8 +214,14 @@ impl DelayGradient {
             _ => {}
         }
         let queue = rtt.saturating_sub(self.baseline_rtt.unwrap_or(rtt));
-        if queue > self.target {
+        if queue > self.target && now < self.next_decrease_at {
+            // Same queue episode as the last cut: hold. The
+            // backlog ahead of this sample was queued before
+            // the cut took effect, so it says nothing new.
             self.slow_start = false;
+        } else if queue > self.target {
+            self.slow_start = false;
+            self.next_decrease_at = now + rtt.min(Duration::from_secs(2));
             // Proportional step down, up to -50% per sample
             // when queueing is at least 2x target: at the
             // pacing ping cadence a -10% clamp takes seconds
@@ -434,6 +446,25 @@ mod tests {
         let after_down = g.rate();
         g.on_rtt(ms(55), 0, ms(1500));
         assert_eq!(g.rate(), (after_down as f64 * 1.1) as u64);
+    }
+
+    #[test]
+    fn sustained_queue_cuts_once_per_rtt_epoch_not_to_floor() {
+        // Regression (netns 20mbit+25ms): samples every 250ms
+        // of one standing queue (RTT 900ms, baseline 50ms)
+        // halved the rate per sample to the 16 KiB/s floor.
+        let mut g = DelayGradient::new(PacingMode::Auto, ms(30), true);
+        g.on_rtt(ms(50), 0, Duration::ZERO);
+        for i in 1..=8 {
+            g.on_rtt(ms(900), 0, ms(i * 250));
+        }
+        // 2s of queue = ~2 epochs: at most two -50% cuts from
+        // the 2 MiB/s start, nowhere near the floor.
+        assert!(g.rate() >= 512 * 1024, "rate collapsed to {} B/s", g.rate());
+        // Queue drains: probes back up from there.
+        let before = g.rate();
+        g.on_rtt(ms(55), 0, ms(2250));
+        assert!(g.rate() > before);
     }
 
     #[test]
