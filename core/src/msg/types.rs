@@ -94,6 +94,14 @@ pub const CAPABILITY_P2P_STATUS_V1: &str = "p2p-status-v1";
 /// run plain KCP (old peer / old server downgrade).
 pub const CAPABILITY_P2P_FEC_V1: &str = "p2p-fec-v1";
 
+/// Capability for datagram length padding + send jitter on
+/// the direct channel (tsubasa-borrow P6). Same opt-in
+/// pattern as FEC: advertised only when the client config
+/// has `[p2p.obfs] enabled = true`; the broker sets `obfs`
+/// in `P2pReady` only when both sides advertised it,
+/// otherwise both sides send plain datagrams.
+pub const CAPABILITY_P2P_OBFS_V1: &str = "p2p-obfs-v1";
+
 /// Capability for explicit `ReqDataConn` refusal (#64): the client
 /// advertises it in `Login` (it can send [`ReqDataConnReject`])
 /// and the server advertises it in `LoginResp` (it accepts them
@@ -643,6 +651,12 @@ pub struct P2pReady {
     /// when either side has FEC disabled — plain KCP.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fec: bool,
+    /// Both peers advertised `p2p-obfs-v1`: pad direct
+    /// datagrams to a random length within a bucket (plus
+    /// optional send jitter). False from an old server or
+    /// when either side has obfs disabled — plain datagrams.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub obfs: bool,
 }
 
 mod b64_bytes {
@@ -763,6 +777,7 @@ mod compat_tests {
             tunnel_name: "my-tunnel".into(),
             responder: true,
             fec: false,
+            obfs: false,
         };
         let json = serde_json::to_string(&ready).unwrap();
         let back: P2pReady = serde_json::from_str(&json).unwrap();

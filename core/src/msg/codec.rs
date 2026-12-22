@@ -391,6 +391,7 @@ mod tests {
             tunnel_name: "tun-1".into(),
             responder: true,
             fec: true,
+            obfs: true,
         }))
         .await;
     }

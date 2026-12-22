@@ -198,6 +198,15 @@ password = "CHANGE_ME_base64"
 #target = 0.001
 #maxOverhead = 0.5
 #reorderMs = 40
+# Datagram length padding + send jitter; both peers must
+# enable. Blurs packet lengths/timing only: payload bytes,
+# endpoints and volume stay visible, not a DPI guarantee.
+# Small datagrams pay the most: 64B pads to ~160B average,
+# a full 1200B KCP datagram to ~1226B (~2%).
+#[p2p.obfs]
+#enabled = false
+#padBuckets = [256, 512, 900, 1250]
+#jitterMs = 0
 #
 #[[p2p.visitors]]
 #name = "ssh-remote"

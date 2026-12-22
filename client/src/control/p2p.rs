@@ -45,6 +45,7 @@ use orbien_core::p2p::crypto::{
 };
 use orbien_core::p2p::multipath::AnyTransport;
 use orbien_core::transport::fec::{FecSettings, FecTransport};
+use orbien_core::transport::obfs::ObfsSettings;
 use orbien_core::transport::pacing::{DelayGradient, DrrScheduler, PacingMode, TokenBucket};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -942,6 +943,17 @@ pub fn fec_settings(cfg: &P2pConfig, negotiated: bool) -> Option<FecSettings> {
     })
 }
 
+/// Obfs padding/jitter settings for one direct channel,
+/// present only when the broker negotiated obfs (both
+/// peers enabled it). `None` = plain datagrams,
+/// byte-for-byte.
+pub fn obfs_settings(cfg: &P2pConfig, negotiated: bool) -> Option<ObfsSettings> {
+    (negotiated && cfg.obfs.enabled).then(|| ObfsSettings {
+        buckets: cfg.obfs.pad_buckets.clone(),
+        jitter: Duration::from_millis(cfg.obfs.jitter_ms as u64),
+    })
+}
+
 /// KCP transport for the direct channel: plain (historical,
 /// byte-for-byte) or FEC-wrapped when negotiated.
 enum DirectTransport {
@@ -954,8 +966,11 @@ impl DirectTransport {
         flows: Vec<(UdpSocket, SocketAddr)>,
         probe_interval: Duration,
         fec: Option<FecSettings>,
+        obfs: Option<ObfsSettings>,
     ) -> Self {
-        let inner = AnyTransport::from_flows(flows, probe_interval);
+        // Obfs is the bottom layer: FEC datagrams and
+        // multipath probes are padded on the wire too.
+        let inner = AnyTransport::from_flows(flows, probe_interval, obfs);
         match fec {
             Some(settings) => Self::Fec(FecTransport::new(inner, settings)),
             None => Self::Plain(inner),
@@ -1371,6 +1386,7 @@ pub async fn connect_initiator(
     pacing: PacingSettings,
     probe_interval: Duration,
     fec: Option<FecSettings>,
+    obfs: Option<ObfsSettings>,
 ) -> Result<P2pChannel> {
     use kcp_tokio::KcpStream;
     // flows[0] is the primary; one flow keeps the plain
@@ -1380,7 +1396,7 @@ pub async fn connect_initiator(
         orbien_core::transport::tune_udp_socket_buffers(sock);
     }
     let mut stream = KcpStream::connect_with_transport(
-        Arc::new(DirectTransport::new(flows, probe_interval, fec)),
+        Arc::new(DirectTransport::new(flows, probe_interval, fec, obfs)),
         peer,
         kcp_config(),
     )
@@ -1441,13 +1457,14 @@ pub async fn serve_responder(
     pacing: PacingSettings,
     probe_interval: Duration,
     fec: Option<FecSettings>,
+    obfs: Option<ObfsSettings>,
 ) -> Result<()> {
     use kcp_tokio::KcpListener;
     for (sock, _) in &flows {
         orbien_core::transport::tune_udp_socket_buffers(sock);
     }
     let mut listener = KcpListener::with_transport(
-        Arc::new(DirectTransport::new(flows, probe_interval, fec)),
+        Arc::new(DirectTransport::new(flows, probe_interval, fec, obfs)),
         kcp_config(),
     )
     .await

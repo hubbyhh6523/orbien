@@ -29,7 +29,7 @@ use orbien_core::msg::{
     self, CloseTunnel, HealthReport, Login, Message, MessageReadError, NewDataConn, NewTunnel,
     NewTunnelResp, P2pAddr, P2pInfo, P2pReady, P2pReq, P2pStatusReport, PushAction, PushTunnel,
     ReqDataConnReject, CAPABILITY_DATA_CONN_REJECT_V1, CAPABILITY_P2P_FEC_V1,
-    CAPABILITY_P2P_STATUS_V1, CAPABILITY_P2P_V3, CAPABILITY_PUSH_TUNNEL_V1,
+    CAPABILITY_P2P_OBFS_V1, CAPABILITY_P2P_STATUS_V1, CAPABILITY_P2P_V3, CAPABILITY_PUSH_TUNNEL_V1,
     CAPABILITY_SOCKS5_UDP_V1,
 };
 use orbien_core::p2p::{
@@ -285,6 +285,10 @@ impl Control {
         // negotiates FEC when both peers advertised it.
         if cfg.p2p.fec.enabled {
             capabilities.push(CAPABILITY_P2P_FEC_V1.to_string());
+        }
+        // P6 obfs padding: same opt-in pattern as FEC.
+        if cfg.p2p.obfs.enabled {
+            capabilities.push(CAPABILITY_P2P_OBFS_V1.to_string());
         }
         // #11: prove possession of the previous session's secret when
         // resuming its id. Without a stored secret (or with a wrong one)
