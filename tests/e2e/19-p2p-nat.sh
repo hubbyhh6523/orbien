@@ -4,6 +4,8 @@
 # Real network namespaces + iptables NAT between two clients:
 #   cone        both clients behind separate cone NATs -> Direct
 #   one-side    visitor behind NAT, service on the server net -> Direct
+#   one-side-symmetric  visitor behind symmetric NAT, service
+#               public -> Direct via peer-reflexive learning
 #   same-lan    both behind one NAT, STUN disabled -> Direct
 #               (local interface candidates only)
 #   symmetric   both behind symmetric NAT (--random-fully)
@@ -123,14 +125,18 @@ setup_topology() {
       nat_router "$NS_RA" ra-wan 192.168.1.0/24 "$sym"
       nat_router "$NS_RB" rb-wan 192.168.2.0/24 "$sym"
       ;;
-    one-side)
+    one-side|one-side-symmetric)
       # Service client directly on the server network, no NAT.
       link "$NS_SRV" srv-cb 45.0.2.1/24 "$NS_CB" cb0 45.0.2.3/24
       ns "$NS_CB" ip route add default via 45.0.2.1
       ns "$NS_SRV" sysctl -qw net.ipv4.ip_forward=1
       B_SERVER=45.0.2.1
       B_STUN=45.0.2.1
-      nat_router "$NS_RA" ra-wan 192.168.1.0/24 0
+      # Symmetric visitor: its probes reach the responder from
+      # an unadvertised port; only peer-reflexive learning on
+      # the responder can complete this punch.
+      local sym=0; [[ "$mode" == "one-side-symmetric" ]] && sym=1
+      nat_router "$NS_RA" ra-wan 192.168.1.0/24 "$sym"
       ;;
     same-lan)
       # Both clients behind router A on one LAN.
@@ -298,6 +304,7 @@ STUN_A='["45.0.1.1:3478"]'
 STUN_BOTH='["45.0.1.1:3478", "45.0.2.1:3478"]'
 run_scenario cone Direct false "$STUN_BOTH"
 run_scenario one-side Direct false "$STUN_BOTH"
+run_scenario one-side-symmetric Direct false "$STUN_BOTH"
 run_scenario same-lan Direct false '[]'
 run_scenario symmetric Relay true "$STUN_BOTH"
 run_scenario wrong-key Failed false "$STUN_BOTH" "$P2P_WRONG_KEY" fail
