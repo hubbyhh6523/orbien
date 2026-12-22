@@ -53,6 +53,7 @@ async fn channel_pair(
                 cancel,
                 PacingSettings::off(),
                 Duration::from_secs(1),
+                None,
             )
             .await
         })
@@ -68,6 +69,7 @@ async fn channel_pair(
             cancel.clone(),
             PacingSettings::off(),
             Duration::from_secs(1),
+            None,
         ),
     )
     .await
@@ -190,6 +192,7 @@ async fn protocol_mismatch_refused() {
         cancel.clone(),
         PacingSettings::off(),
         Duration::from_secs(1),
+        None,
     ));
     let result = timeout(
         Duration::from_secs(6),
@@ -202,6 +205,7 @@ async fn protocol_mismatch_refused() {
             cancel.clone(),
             PacingSettings::off(),
             Duration::from_secs(1),
+            None,
         ),
     )
     .await
@@ -238,6 +242,7 @@ async fn wrong_secret_key_refused() {
         cancel.clone(),
         PacingSettings::off(),
         Duration::from_secs(1),
+        None,
     ));
     let wrong = [9u8; 32];
     let result = timeout(
@@ -251,6 +256,7 @@ async fn wrong_secret_key_refused() {
             cancel.clone(),
             PacingSettings::off(),
             Duration::from_secs(1),
+            None,
         ),
     )
     .await
