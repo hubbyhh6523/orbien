@@ -115,7 +115,9 @@ impl Control {
     /// to the broker. STUN gets at most 40% of the remaining
     /// budget so punching keeps the majority.
     async fn report_p2p_candidates(self: &Arc<Self>, token: &str, deadline: Instant) -> Result<()> {
-        let sockets = bind_punch_sockets_n(self.cfg.p2p.paths as usize).await?;
+        let sockets =
+            bind_punch_sockets_range(self.cfg.p2p.paths as usize, self.cfg.p2p.punch_port_range())
+                .await?;
         let gather_deadline = Instant::now()
             + deadline
                 .saturating_duration_since(Instant::now())
