@@ -115,7 +115,7 @@ impl Control {
     /// to the broker. STUN gets at most 40% of the remaining
     /// budget so punching keeps the majority.
     async fn report_p2p_candidates(self: &Arc<Self>, token: &str, deadline: Instant) -> Result<()> {
-        let sockets = bind_punch_sockets().await?;
+        let sockets = bind_punch_sockets_n(self.cfg.p2p.paths as usize).await?;
         let gather_deadline = Instant::now()
             + deadline
                 .saturating_duration_since(Instant::now())
@@ -261,10 +261,18 @@ impl Control {
             remote_candidates = ?remote,
             "P2P punching"
         );
-        let punched = punch(sockets, &remote, &ready.token, deadline).await;
+        let flows = punch_multi(
+            sockets,
+            &remote,
+            &ready.token,
+            deadline,
+            self.cfg.p2p.paths as usize,
+        )
+        .await;
+        let punched = flows.first().map(|(_, peer)| *peer);
 
         if ready.responder {
-            let Some((sock, peer)) = punched else {
+            let Some(peer) = punched else {
                 tracing::info!(
                     tunnel = %sanitize_for_logging(&ready.tunnel_name),
                     "P2P punch failed; visitor will fall back or retry"
@@ -306,7 +314,7 @@ impl Control {
             );
             self.p2p_responder_channels.fetch_add(1, Ordering::SeqCst);
             let result = serve_responder(
-                sock,
+                flows,
                 &ready.tunnel_name,
                 &protocol,
                 &service,
@@ -314,13 +322,14 @@ impl Control {
                 Instant::now() + self.p2p_budget(),
                 self.cancel.clone(),
                 crate::control::p2p::PacingSettings::from_config(&self.cfg.p2p),
+                Duration::from_millis(self.cfg.p2p.path_probe_interval_ms as u64),
             )
             .await;
             self.p2p_responder_channels.fetch_sub(1, Ordering::SeqCst);
             result
         } else {
             let result = match punched {
-                Some((sock, peer)) => {
+                Some(peer) => {
                     let visitor = {
                         let pending = self.p2p_pending.lock().await;
                         pending.get(&ready.token).map(|p| p.visitor.clone())
@@ -335,14 +344,18 @@ impl Control {
                             match visitor.secret_key_bytes() {
                                 Some(secret_key) => {
                                     connect_initiator(
-                                        sock,
-                                        peer,
+                                        flows,
                                         &visitor.tunnel_name,
                                         visitor.protocol.trim(),
                                         &secret_key,
                                         deadline,
                                         self.cancel.clone(),
-                                        crate::control::p2p::PacingSettings::from_config(&self.cfg.p2p),
+                                        crate::control::p2p::PacingSettings::from_config(
+                                            &self.cfg.p2p,
+                                        ),
+                                        Duration::from_millis(
+                                            self.cfg.p2p.path_probe_interval_ms as u64,
+                                        ),
                                     )
                                     .await
                                 }

@@ -1,0 +1,338 @@
+//! Multipath datagram transport under KCP (tsubasa-borrow P3).
+//!
+//! Holds the punched flows (local socket x peer candidate) and
+//! presents one [`Transport`] to KCP: sends leave on the
+//! selector's active flow, receives merge every socket and
+//! report the primary peer address as the source, so the KCP
+//! session identity never changes when traffic moves paths.
+//! Path probes are tiny datagrams intercepted here (never
+//! handed to KCP): a probe from a known peer flow is acked on
+//! the same flow, an ack feeds RTT/loss into the selector.
+//! A peer that does not run multipath simply never acks; the
+//! selector then never switches and the session stays on the
+//! primary flow — graceful degradation, no negotiation round.
+//!
+//! Only constructed when `[p2p] paths > 1` and punching
+//! produced more than one flow; single-path sessions keep the
+//! plain `UdpTransport` byte-for-byte.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use kcp_tokio::{Transport, UdpTransport};
+use tokio::net::UdpSocket;
+use tokio::time::Instant;
+
+use super::paths::PathSelector;
+
+const PROBE_MAGIC: &[u8; 7] = b"ORBPTH1";
+const KIND_PROBE: u8 = 1;
+const KIND_ACK: u8 = 2;
+/// magic(7) + kind(1) + seq(8). Shorter than a KCP header
+/// (24), so a probe reaching a non-multipath peer is dropped
+/// by its KCP layer.
+const PROBE_LEN: usize = 16;
+
+fn probe_packet(kind: u8, seq: u64) -> [u8; PROBE_LEN] {
+    let mut p = [0u8; PROBE_LEN];
+    p[..7].copy_from_slice(PROBE_MAGIC);
+    p[7] = kind;
+    p[8..].copy_from_slice(&seq.to_be_bytes());
+    p
+}
+
+fn parse_probe(buf: &[u8]) -> Option<(u8, u64)> {
+    if buf.len() != PROBE_LEN || &buf[..7] != PROBE_MAGIC {
+        return None;
+    }
+    let seq = u64::from_be_bytes(buf[8..].try_into().ok()?);
+    matches!(buf[7], KIND_PROBE | KIND_ACK).then_some((buf[7], seq))
+}
+
+type RecvFut = std::pin::Pin<
+    Box<dyn Future<Output = (usize, Vec<u8>, io::Result<(usize, SocketAddr)>)> + Send>,
+>;
+
+struct Flow {
+    sock: Arc<UdpSocket>,
+    peer: SocketAddr,
+}
+
+struct Inner {
+    flows: Vec<Flow>,
+    selector: Mutex<PathSelector>,
+    outstanding: Mutex<HashMap<u64, (usize, Instant)>>,
+    next_seq: Mutex<u64>,
+}
+
+pub struct MultipathTransport {
+    inner: Arc<Inner>,
+}
+
+impl MultipathTransport {
+    /// `flows` is non-empty; flow 0 is the primary (the one
+    /// single-path mode would have used). Spawns the probe
+    /// task, which stops when the transport is dropped.
+    pub fn new(flows: Vec<(UdpSocket, SocketAddr)>, probe_interval: Duration) -> Self {
+        assert!(!flows.is_empty());
+        let inner = Arc::new(Inner {
+            selector: Mutex::new(PathSelector::new(flows.len())),
+            flows: flows
+                .into_iter()
+                .map(|(sock, peer)| Flow {
+                    sock: Arc::new(sock),
+                    peer,
+                })
+                .collect(),
+            outstanding: Mutex::new(HashMap::new()),
+            next_seq: Mutex::new(1),
+        });
+        if inner.flows.len() > 1 {
+            tokio::spawn(probe_loop(Arc::downgrade(&inner), probe_interval));
+        }
+        Self { inner }
+    }
+
+    pub fn active_flow(&self) -> usize {
+        self.inner.selector.lock().unwrap().active()
+    }
+
+    fn flow_index_of(&self, sock_idx: usize, from: SocketAddr) -> Option<usize> {
+        // A flow is identified by its socket; the source must
+        // be that flow's peer (NAT rebinding to a new port on
+        // the same socket is not accepted — same stance as the
+        // connected single-path socket).
+        (self.inner.flows[sock_idx].peer == from).then_some(sock_idx)
+    }
+}
+
+async fn probe_loop(weak: Weak<Inner>, interval: Duration) {
+    let timeout = (interval * 2).max(Duration::from_secs(1));
+    loop {
+        tokio::time::sleep(interval).await;
+        let Some(inner) = weak.upgrade() else { return };
+        // Expire unacked probes as losses.
+        let now = Instant::now();
+        let expired: Vec<(usize, Instant)> = {
+            let mut out = inner.outstanding.lock().unwrap();
+            let keys: Vec<u64> = out
+                .iter()
+                .filter(|(_, (_, sent))| now.duration_since(*sent) > timeout)
+                .map(|(seq, _)| *seq)
+                .collect();
+            keys.into_iter().filter_map(|k| out.remove(&k)).collect()
+        };
+        {
+            let mut sel = inner.selector.lock().unwrap();
+            for (flow, _) in expired {
+                sel.record(flow, None);
+            }
+        }
+        // Probe the active flow plus one rotating trial flow.
+        let targets: Vec<usize> = {
+            let mut sel = inner.selector.lock().unwrap();
+            let mut v = vec![sel.active()];
+            if let Some(trial) = sel.next_trial() {
+                v.push(trial);
+            }
+            v
+        };
+        for flow in targets {
+            let seq = {
+                let mut n = inner.next_seq.lock().unwrap();
+                let seq = *n;
+                *n += 1;
+                seq
+            };
+            inner
+                .outstanding
+                .lock()
+                .unwrap()
+                .insert(seq, (flow, Instant::now()));
+            let f = &inner.flows[flow];
+            let _ = f.sock.send_to(&probe_packet(KIND_PROBE, seq), f.peer).await;
+        }
+    }
+}
+
+impl Transport for MultipathTransport {
+    type Addr = SocketAddr;
+
+    async fn send_to(&self, buf: &[u8], _target: &SocketAddr) -> io::Result<usize> {
+        let active = self.inner.selector.lock().unwrap().active();
+        let flow = &self.inner.flows[active];
+        flow.sock.send_to(buf, flow.peer).await
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        loop {
+            let futs: Vec<RecvFut> = self
+                .inner
+                .flows
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let sock = Arc::clone(&f.sock);
+                    Box::pin(async move {
+                        let mut b = vec![0u8; 2048];
+                        let r = sock.recv_from(&mut b).await;
+                        (i, b, r)
+                    }) as RecvFut
+                })
+                .collect();
+            let ((idx, data, result), _, _) = futures::future::select_all(futs).await;
+            let (n, from) = result?;
+            if let Some((kind, seq)) = parse_probe(&data[..n]) {
+                if self.flow_index_of(idx, from).is_some() {
+                    match kind {
+                        KIND_PROBE => {
+                            let f = &self.inner.flows[idx];
+                            let _ = f.sock.send_to(&probe_packet(KIND_ACK, seq), f.peer).await;
+                        }
+                        KIND_ACK => {
+                            if let Some((flow, sent)) =
+                                self.inner.outstanding.lock().unwrap().remove(&seq)
+                            {
+                                if flow == idx {
+                                    let rtt = sent.elapsed();
+                                    let before = self.active_flow();
+                                    let after =
+                                        self.inner.selector.lock().unwrap().record(flow, Some(rtt));
+                                    if after != before {
+                                        tracing::info!(
+                                            from_flow = before,
+                                            to_flow = after,
+                                            "P2P multipath switched active flow"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                continue; // probes never reach KCP
+            }
+            if self.flow_index_of(idx, from).is_none() {
+                continue; // not our peer on this socket
+            }
+            let n = n.min(buf.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            // Normalize source: KCP sees one stable peer.
+            return Ok((n, self.inner.flows[0].peer));
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.flows[0].sock.local_addr()
+    }
+}
+
+/// One transport type for KCP regardless of path count:
+/// single flow delegates to the plain `UdpTransport`
+/// (historical path), multiple flows use multipath.
+pub enum AnyTransport {
+    Single(UdpTransport),
+    Multi(MultipathTransport),
+}
+
+impl AnyTransport {
+    pub fn from_flows(flows: Vec<(UdpSocket, SocketAddr)>, probe_interval: Duration) -> Self {
+        if flows.len() == 1 {
+            let (sock, _) = flows.into_iter().next().unwrap();
+            Self::Single(UdpTransport::new(sock))
+        } else {
+            Self::Multi(MultipathTransport::new(flows, probe_interval))
+        }
+    }
+}
+
+impl Transport for AnyTransport {
+    type Addr = SocketAddr;
+    async fn send_to(&self, buf: &[u8], target: &SocketAddr) -> io::Result<usize> {
+        match self {
+            Self::Single(t) => t.send_to(buf, target).await,
+            Self::Multi(t) => t.send_to(buf, target).await,
+        }
+    }
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Single(t) => t.recv_from(buf).await,
+            Self::Multi(t) => t.recv_from(buf).await,
+        }
+    }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Single(t) => t.local_addr(),
+            Self::Multi(t) => t.local_addr(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_packet_roundtrip_and_kcp_safety() {
+        let p = probe_packet(KIND_PROBE, 42);
+        assert_eq!(p.len(), 16);
+        assert!(p.len() < 24, "dropped by a non-multipath peer's KCP");
+        assert_eq!(parse_probe(&p), Some((KIND_PROBE, 42)));
+        assert_eq!(parse_probe(&[0u8; 16]), None);
+        assert_eq!(parse_probe(&p[..15]), None);
+    }
+
+    /// Two loopback flow pairs: data sent on the active flow
+    /// arrives, source is normalized to the primary peer, and
+    /// probes get acked (selector records samples).
+    #[tokio::test]
+    async fn loopback_flows_carry_data_and_probes() {
+        async fn pair() -> (UdpSocket, UdpSocket) {
+            let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            a.connect(b.local_addr().unwrap()).await.unwrap();
+            b.connect(a.local_addr().unwrap()).await.unwrap();
+            (a, b)
+        }
+        let (a1, b1) = pair().await;
+        let (a2, b2) = pair().await;
+        let (pa1, pb1) = (a1.local_addr().unwrap(), b1.local_addr().unwrap());
+        let (pa2, pb2) = (a2.local_addr().unwrap(), b2.local_addr().unwrap());
+        let ta = MultipathTransport::new(vec![(a1, pb1), (a2, pb2)], Duration::from_millis(50));
+        let tb = MultipathTransport::new(vec![(b1, pa1), (b2, pa2)], Duration::from_millis(50));
+
+        ta.send_to(b"hello", &pb1).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), tb.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello");
+        assert_eq!(from, pa1, "source normalized to primary peer");
+
+        // Probes are acked from within recv_from, which KCP
+        // polls continuously in production; do the same here.
+        let ta = Arc::new(ta);
+        let tb = Arc::new(tb);
+        for t in [Arc::clone(&ta), Arc::clone(&tb)] {
+            tokio::spawn(async move {
+                let mut b = [0u8; 64];
+                loop {
+                    if t.recv_from(&mut b).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let acked: u64 = (0..2)
+            .map(|i| ta.inner.selector.lock().unwrap().stats(i).acked)
+            .sum();
+        assert!(acked > 0, "probe acks recorded");
+    }
+}

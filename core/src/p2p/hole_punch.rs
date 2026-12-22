@@ -74,10 +74,25 @@ pub fn parse_candidates(s: &str) -> Vec<SocketAddr> {
 /// address, which is not a local interface behind NAT (the old
 /// code bound candidates directly and silently failed there).
 pub async fn bind_punch_sockets() -> std::io::Result<Vec<UdpSocket>> {
-    let v4 = UdpSocket::bind("0.0.0.0:0").await?;
-    let mut sockets = vec![v4];
-    if let Ok(v6) = UdpSocket::bind("[::]:0").await {
-        sockets.push(v6);
+    bind_punch_sockets_n(1).await
+}
+
+/// Multipath variant (P3): `n` sockets per family, each with
+/// its own source port, so candidate flows hash onto
+/// different router paths. `n = 1` is exactly the historical
+/// behaviour. Candidates from every socket are gathered and
+/// advertised (broker cap [`MAX_CANDIDATES`] still applies;
+/// config validation caps `paths` so STUN candidates fit).
+pub async fn bind_punch_sockets_n(n: usize) -> std::io::Result<Vec<UdpSocket>> {
+    let n = n.max(1);
+    let mut sockets = Vec::new();
+    for _ in 0..n {
+        sockets.push(UdpSocket::bind("0.0.0.0:0").await?);
+    }
+    for _ in 0..n {
+        if let Ok(v6) = UdpSocket::bind("[::]:0").await {
+            sockets.push(v6);
+        }
     }
     Ok(sockets)
 }
@@ -410,15 +425,32 @@ pub async fn punch(
     token: &str,
     deadline: Instant,
 ) -> Option<(UdpSocket, SocketAddr)> {
-    if sockets.is_empty() || remote.is_empty() {
-        return None;
+    punch_multi(sockets, remote, token, deadline, 1)
+        .await
+        .into_iter()
+        .next()
+}
+
+/// Multipath punch (P3): collect up to `max_paths` verified
+/// flows (distinct local sockets) instead of stopping at the
+/// first. After the first success a short grace window lets
+/// sibling sockets finish without delaying setup by the full
+/// deadline; the first flow is the primary, exactly the one
+/// single-path mode would have picked. `max_paths = 1` is the
+/// historical behaviour with no grace wait.
+pub async fn punch_multi(
+    sockets: Vec<UdpSocket>,
+    remote: &[SocketAddr],
+    token: &str,
+    deadline: Instant,
+    max_paths: usize,
+) -> Vec<(UdpSocket, SocketAddr)> {
+    if sockets.is_empty() || remote.is_empty() || max_paths == 0 {
+        return Vec::new();
     }
     let probe = probe_payload(token);
     let remotes: Vec<SocketAddr> = remote.iter().take(MAX_CANDIDATES).copied().collect();
 
-    // One task per socket: probe its family-matching remotes
-    // while listening. First success wins; dropping the losers'
-    // tasks closes their sockets.
     let mut tasks = tokio::task::JoinSet::new();
     for sock in sockets {
         let want_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
@@ -432,26 +464,33 @@ pub async fn punch(
         }
         tasks.spawn(async move { punch_one(sock, targets, probe, deadline).await });
     }
-    if tasks.is_empty() {
-        return None;
-    }
-    let result = timeout_at(deadline, async {
-        while let Some(res) = tasks.join_next().await {
-            if let Ok(Some(hit)) = res {
-                tasks.abort_all();
-                return Some(hit);
+    let mut flows: Vec<(UdpSocket, SocketAddr)> = Vec::new();
+    let mut grace_deadline = deadline;
+    while flows.len() < max_paths && !tasks.is_empty() {
+        let wait_until = if flows.is_empty() {
+            deadline
+        } else {
+            grace_deadline
+        };
+        match timeout_at(wait_until, tasks.join_next()).await {
+            Ok(Some(Ok(Some(hit)))) => {
+                if flows.is_empty() && max_paths > 1 {
+                    grace_deadline = (Instant::now() + Duration::from_millis(750)).min(deadline);
+                }
+                flows.push(hit);
             }
+            Ok(Some(_)) => continue, // a socket failed; others may win
+            _ => break,              // deadline / grace expired
         }
-        None
-    })
-    .await
-    .ok()
-    .flatten()?;
-    let (sock, peer) = result;
-    // Connect so the KCP transport only talks to the peer and
-    // ICMP errors surface on this socket.
-    sock.connect(peer).await.ok()?;
-    Some((sock, peer))
+    }
+    tasks.abort_all();
+    let mut connected = Vec::new();
+    for (sock, peer) in flows {
+        if sock.connect(peer).await.is_ok() {
+            connected.push((sock, peer));
+        }
+    }
+    connected
 }
 
 async fn punch_one(
@@ -650,6 +689,29 @@ mod tests {
             punch(socks_b, &cand_a, "tok-loopback", deadline),
         );
         assert!(ra.is_some() && rb.is_some(), "both sides punch through");
+    }
+
+    /// Multipath punch collects multiple verified flows
+    /// (distinct local sockets) in one round.
+    #[tokio::test]
+    async fn punch_multi_collects_multiple_flows() {
+        let socks_a = bind_punch_sockets_n(2).await.unwrap();
+        let socks_b = bind_punch_sockets_n(2).await.unwrap();
+        let cand = |socks: &[UdpSocket]| -> Vec<SocketAddr> {
+            socks
+                .iter()
+                .filter(|s| !s.local_addr().unwrap().is_ipv6())
+                .map(|s| format!("127.0.0.1:{}", s.local_addr().unwrap().port()).parse().unwrap())
+                .collect()
+        };
+        let (cand_a, cand_b) = (cand(&socks_a), cand(&socks_b));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (ra, rb) = tokio::join!(
+            punch_multi(socks_a, &cand_b, "tok-multi", deadline, 2),
+            punch_multi(socks_b, &cand_a, "tok-multi", deadline, 2),
+        );
+        assert_eq!(ra.len(), 2, "two flows punched");
+        assert_eq!(rb.len(), 2, "two flows punched");
     }
 
     #[tokio::test]

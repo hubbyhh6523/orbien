@@ -43,6 +43,7 @@ use orbien_core::msg::{P2pStatusReport, P2pVisitorState};
 use orbien_core::p2p::crypto::{
     P2pHandshake, P2pTransport, MAX_RECORD_LEN, MAX_RECORD_PLAINTEXT, RECORD_TAG_LEN,
 };
+use orbien_core::p2p::multipath::AnyTransport;
 use orbien_core::transport::pacing::{DelayGradient, DrrScheduler, PacingMode, TokenBucket};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -1306,21 +1307,29 @@ where
 /// handshake and hello itself).
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_initiator(
-    sock: UdpSocket,
-    peer: SocketAddr,
+    flows: Vec<(UdpSocket, SocketAddr)>,
     tunnel_name: &str,
     protocol: &str,
     secret_key: &[u8; 32],
     deadline: Instant,
     cancel: CancellationToken,
     pacing: PacingSettings,
+    probe_interval: Duration,
 ) -> Result<P2pChannel> {
-    use kcp_tokio::{KcpStream, UdpTransport};
-    orbien_core::transport::tune_udp_socket_buffers(&sock);
-    let mut stream =
-        KcpStream::connect_with_transport(Arc::new(UdpTransport::new(sock)), peer, kcp_config())
-            .await
-            .map_err(|e| anyhow!("P2P KCP connect failed: {e}"))?;
+    use kcp_tokio::KcpStream;
+    // flows[0] is the primary; one flow keeps the plain
+    // UdpTransport path byte-for-byte (paths = 1 golden).
+    let peer = flows[0].1;
+    for (sock, _) in &flows {
+        orbien_core::transport::tune_udp_socket_buffers(sock);
+    }
+    let mut stream = KcpStream::connect_with_transport(
+        Arc::new(AnyTransport::from_flows(flows, probe_interval)),
+        peer,
+        kcp_config(),
+    )
+    .await
+    .map_err(|e| anyhow!("P2P KCP connect failed: {e}"))?;
     let hs = P2pHandshake::initiator(secret_key, tunnel_name)?;
     let transport = noise_handshake(&mut stream, hs, true, deadline)
         .await
@@ -1366,7 +1375,7 @@ pub async fn connect_initiator(
 /// `service` its local backend `host:port`.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_responder(
-    sock: UdpSocket,
+    flows: Vec<(UdpSocket, SocketAddr)>,
     tunnel_name: &str,
     protocol: &str,
     service: &str,
@@ -1374,12 +1383,18 @@ pub async fn serve_responder(
     deadline: Instant,
     cancel: CancellationToken,
     pacing: PacingSettings,
+    probe_interval: Duration,
 ) -> Result<()> {
-    use kcp_tokio::{KcpListener, UdpTransport};
-    orbien_core::transport::tune_udp_socket_buffers(&sock);
-    let mut listener = KcpListener::with_transport(Arc::new(UdpTransport::new(sock)), kcp_config())
-        .await
-        .map_err(|e| anyhow!("P2P KCP listener failed: {e}"))?;
+    use kcp_tokio::KcpListener;
+    for (sock, _) in &flows {
+        orbien_core::transport::tune_udp_socket_buffers(sock);
+    }
+    let mut listener = KcpListener::with_transport(
+        Arc::new(AnyTransport::from_flows(flows, probe_interval)),
+        kcp_config(),
+    )
+    .await
+    .map_err(|e| anyhow!("P2P KCP listener failed: {e}"))?;
     let (mut stream, _peer) = timeout_at(deadline, listener.accept())
         .await
         .map_err(|_| anyhow!("P2P KCP accept timed out"))?
