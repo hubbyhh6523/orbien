@@ -38,6 +38,25 @@
 //! segment (cmd 81..=84) from a candidate address as success:
 //! the peer has already transitioned. Source must still be one
 //! of the filtered candidates.
+//!
+//! # Peer-reflexive candidates
+//!
+//! Behind a symmetric NAT the peer's probe arrives from a
+//! mapping created for us, whose port differs from the STUN
+//! candidate it advertised (that mapping was created for the
+//! STUN server). ICE calls the observed source a
+//! peer-reflexive candidate; without learning it, one-side
+//! symmetric NAT can never punch (moonshade retest,
+//! 2026-12-22). Learning is deliberately narrow: the probe
+//! must carry the valid token (and, multipath, this socket's
+//! diagonal index), and the source IP must equal an advertised
+//! candidate's IP — only the port may differ. That keeps a
+//! token holder from injecting arbitrary probe targets or
+//! reflecting probes at third parties: learned targets are
+//! addresses on the peer's own NAT that just probed us.
+//! Learned candidates are capped and expire; success still
+//! needs a later packet from the learned address, so a single
+//! spoofed probe cannot fake a one-way "Direct".
 
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr};
@@ -66,6 +85,15 @@ const PROBE_LEN: usize = 23;
 /// socket 0 and extra sockets simply time out.
 const INDEXED_PROBE_LEN: usize = PROBE_LEN + 2;
 const PROBE_INTERVAL: Duration = Duration::from_millis(200);
+/// Peer-reflexive candidates learned per socket. One symmetric
+/// mapping is the norm; the cap only bounds a token holder
+/// spraying source ports at us.
+const MAX_LEARNED: usize = 4;
+/// A learned candidate that sends nothing more within this
+/// window is dropped (the peer probes every
+/// [`PROBE_INTERVAL`] while punching, so a live mapping
+/// refreshes itself long before this).
+const LEARNED_TTL: Duration = Duration::from_secs(3);
 /// Per-server STUN wait during candidate gathering. Gathering
 /// also has the caller's overall deadline; this just stops one
 /// dead server from eating the whole budget.
@@ -536,6 +564,43 @@ pub async fn punch_multi(
     connected
 }
 
+/// IPv4-mapped IPv6 judged as the IPv4 it carries (same
+/// normalisation as [`candidate_allowed`]).
+fn normalized_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => ip,
+        },
+        v4 => v4,
+    }
+}
+
+/// May `from` be learned as a peer-reflexive candidate? The
+/// caller has already verified the probe token/index; here:
+/// not already a target, port non-zero, source IP equal to an
+/// advertised candidate's IP (only the port may differ), and
+/// the unexpired learned count under [`MAX_LEARNED`].
+fn learnable(
+    advertised: &[SocketAddr],
+    learned: &[(SocketAddr, Instant)],
+    from: SocketAddr,
+    now: Instant,
+) -> bool {
+    if from.port() == 0
+        || advertised.contains(&from)
+        || learned.iter().any(|(addr, _)| *addr == from)
+    {
+        return false;
+    }
+    if learned.iter().filter(|(_, expiry)| *expiry > now).count() >= MAX_LEARNED {
+        return false;
+    }
+    advertised
+        .iter()
+        .any(|cand| normalized_ip(cand.ip()) == normalized_ip(from.ip()))
+}
+
 async fn punch_one(
     sock: UdpSocket,
     targets: Vec<SocketAddr>,
@@ -544,6 +609,11 @@ async fn punch_one(
     index: usize,
 ) -> Option<(UdpSocket, SocketAddr)> {
     let indexed = indexed_probe(&probe, index);
+    let advertised = targets;
+    // Probe targets: advertised candidates plus peer-reflexive
+    // ones learned from valid probes (see module docs).
+    let mut targets = advertised.clone();
+    let mut learned: Vec<(SocketAddr, Instant)> = Vec::new();
     let mut buf = [0u8; 2048];
     let mut next_probe = Instant::now();
     loop {
@@ -570,11 +640,43 @@ async fn punch_one(
                     // Transient (ICMP refused on some OSes): keep going.
                     Err(_) => continue,
                 };
-                if !targets.contains(&from) {
+                let now = Instant::now();
+                learned.retain(|(_, expiry)| *expiry > now);
+                targets.retain(|addr| {
+                    advertised.contains(addr)
+                        || learned.iter().any(|(learned_addr, _)| learned_addr == addr)
+                });
+                if targets.contains(&from) {
+                    // Advertised candidate, or a learned one
+                    // sending again after we started probing it
+                    // (the learning packet itself never reaches
+                    // this branch, so one spoofed probe cannot
+                    // fake success).
+                    if probe_matches(&buf[..n], &probe, index) || is_kcp_segment(&buf[..n]) {
+                        return Some((sock, from));
+                    }
                     continue;
                 }
-                if probe_matches(&buf[..n], &probe, index) || is_kcp_segment(&buf[..n]) {
-                    return Some((sock, from));
+                // Peer-reflexive learning: valid probe token
+                // (and diagonal index) from the peer NAT's IP
+                // on an unadvertised port. KCP segments never
+                // teach — they carry no token to verify.
+                if probe_matches(&buf[..n], &probe, index)
+                    && learnable(&advertised, &learned, from, now)
+                {
+                    tracing::info!(
+                        peer_reflexive = %from,
+                        "learned peer-reflexive candidate (symmetric NAT?)"
+                    );
+                    learned.push((from, now + LEARNED_TTL));
+                    targets.push(from);
+                    // Probe it at once instead of waiting out
+                    // the interval: the peer's mapping is open
+                    // for us right now.
+                    let _ = sock.send_to(&indexed, from).await;
+                    if index == 0 {
+                        let _ = sock.send_to(&probe, from).await;
+                    }
                 }
             }
         }
@@ -826,5 +928,164 @@ mod tests {
         )
         .await;
         assert_eq!(res.map(|(_, peer)| peer), Some(peer_addr));
+    }
+
+    #[test]
+    fn learnable_same_ip_other_port_only() {
+        let now = Instant::now();
+        let advertised = addrs("45.0.1.2:40000,[2606:4700:4700::1111]:40000");
+        // Symmetric-NAT mapping: same IP, unadvertised port.
+        assert!(learnable(
+            &advertised,
+            &[],
+            "45.0.1.2:51234".parse().unwrap(),
+            now
+        ));
+        assert!(learnable(
+            &advertised,
+            &[],
+            "[2606:4700:4700::1111]:51234".parse().unwrap(),
+            now
+        ));
+        // IPv4-mapped source judged as its IPv4.
+        assert!(learnable(
+            &advertised,
+            &[],
+            "[::ffff:45.0.1.2]:51234".parse().unwrap(),
+            now
+        ));
+        // Different IP: never learned (no arbitrary targets).
+        assert!(!learnable(
+            &advertised,
+            &[],
+            "45.0.1.3:51234".parse().unwrap(),
+            now
+        ));
+        // Already advertised / port 0: nothing to learn.
+        assert!(!learnable(&advertised, &[], advertised[0], now));
+        assert!(!learnable(
+            &advertised,
+            &[],
+            "45.0.1.2:0".parse().unwrap(),
+            now
+        ));
+    }
+
+    #[test]
+    fn learnable_cap_and_expiry() {
+        let now = Instant::now();
+        let advertised = addrs("45.0.1.2:40000");
+        let learned: Vec<(SocketAddr, Instant)> = (0..MAX_LEARNED)
+            .map(|i| {
+                (
+                    format!("45.0.1.2:{}", 50000 + i).parse().unwrap(),
+                    now + LEARNED_TTL,
+                )
+            })
+            .collect();
+        let extra: SocketAddr = "45.0.1.2:60000".parse().unwrap();
+        assert!(!learnable(&advertised, &learned, extra, now), "cap hit");
+        // Already-learned address is not re-learned.
+        assert!(!learnable(&advertised, &learned, learned[0].0, now));
+        // Once the entries expire, a slot frees up.
+        let later = now + LEARNED_TTL + Duration::from_secs(1);
+        assert!(learnable(&advertised, &learned, extra, later));
+    }
+
+    /// Peer-reflexive learning over loopback: the peer probes
+    /// from an unadvertised port on the advertised IP (its
+    /// symmetric-NAT mapping); punch learns it, probes back,
+    /// and the peer's next probe completes the punch.
+    #[tokio::test]
+    async fn punch_learns_peer_reflexive_candidate() {
+        let socks = bind_punch_sockets().await.unwrap();
+        let v4_port = socks[0].local_addr().unwrap().port();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        // Advertised candidate: same IP, a port nobody listens
+        // on (the STUN mapping). Punch must not need it.
+        let advertised: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert_ne!(advertised, peer_addr);
+        tokio::spawn(async move {
+            let probe = indexed_probe(&probe_payload("tok-prflx"), 0);
+            let target: SocketAddr = format!("127.0.0.1:{v4_port}").parse().unwrap();
+            // Probe until the punch side answers toward our
+            // real (learned) address, then probe once more.
+            let mut buf = [0u8; 64];
+            for _ in 0..50 {
+                peer.send_to(&probe, target).await.unwrap();
+                if let Ok(Ok(_)) =
+                    tokio::time::timeout(Duration::from_millis(100), peer.recv_from(&mut buf)).await
+                {
+                    peer.send_to(&probe, target).await.unwrap();
+                    return;
+                }
+            }
+        });
+        let res = punch(
+            socks,
+            &[advertised],
+            "tok-prflx",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            res.map(|(_, peer)| peer),
+            Some(peer_addr),
+            "punched to the learned address, not the advertised one"
+        );
+    }
+
+    /// A valid-token probe from a different IP than every
+    /// advertised candidate teaches nothing.
+    #[tokio::test]
+    async fn punch_rejects_peer_reflexive_other_ip() {
+        // 127.0.0.2 is loopback on Linux/Windows; skip where
+        // the bind is not available (e.g. stock macOS).
+        let Ok(peer) = UdpSocket::bind("127.0.0.2:0").await else {
+            return;
+        };
+        let socks = bind_punch_sockets().await.unwrap();
+        let v4_port = socks[0].local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let probe = indexed_probe(&probe_payload("tok-prflx"), 0);
+            let target: SocketAddr = format!("127.0.0.1:{v4_port}").parse().unwrap();
+            for _ in 0..20 {
+                let _ = peer.send_to(&probe, target).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let res = punch(
+            socks,
+            &addrs("127.0.0.1:9"),
+            "tok-prflx",
+            Instant::now() + Duration::from_millis(600),
+        )
+        .await;
+        assert!(res.is_none(), "other-IP source must not be learned");
+    }
+
+    /// A same-IP probe with the wrong token teaches nothing.
+    #[tokio::test]
+    async fn punch_rejects_peer_reflexive_bad_token() {
+        let socks = bind_punch_sockets().await.unwrap();
+        let v4_port = socks[0].local_addr().unwrap().port();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tokio::spawn(async move {
+            let probe = indexed_probe(&probe_payload("tok-wrong"), 0);
+            let target: SocketAddr = format!("127.0.0.1:{v4_port}").parse().unwrap();
+            for _ in 0..20 {
+                let _ = peer.send_to(&probe, target).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let res = punch(
+            socks,
+            &addrs("127.0.0.1:9"),
+            "tok-prflx",
+            Instant::now() + Duration::from_millis(600),
+        )
+        .await;
+        assert!(res.is_none(), "bad-token probe must not be learned");
     }
 }
