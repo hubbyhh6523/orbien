@@ -219,6 +219,17 @@ pub struct P2pConfig {
     #[serde(default, skip_serializing_if = "P2pFecConfig::is_default")]
     pub fec: P2pFecConfig,
 
+    /// Datagram length padding + send jitter
+    /// (tsubasa-borrow P6). Default disabled: plain
+    /// datagrams, byte-for-byte. Both peers must enable it;
+    /// the broker negotiates via the `p2p-obfs-v1`
+    /// capability and an old/disabled peer downgrades the
+    /// pair to plain datagrams. Blurs packet lengths (and
+    /// optionally timing) only — payload bytes, endpoints
+    /// and volume stay visible; not a DPI guarantee.
+    #[serde(default, skip_serializing_if = "P2pObfsConfig::is_default")]
+    pub obfs: P2pObfsConfig,
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visitors: Vec<P2pVisitorConfig>,
 }
@@ -282,6 +293,64 @@ impl P2pFecConfig {
     }
 }
 
+/// `[p2p.obfs]` section (tsubasa-borrow P6).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct P2pObfsConfig {
+    /// Enable padding/jitter. Default false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enabled: bool,
+    /// Bucket upper bounds (bytes on the wire): a datagram
+    /// is padded to a uniform random length between its own
+    /// size and the smallest bucket that fits. Default
+    /// [256, 512, 900, 1250]; strictly increasing, each
+    /// 64..=1400 (above ~1400 risks IP fragmentation).
+    #[serde(
+        default = "default_obfs_pad_buckets",
+        rename = "padBuckets",
+        alias = "pad_buckets",
+        skip_serializing_if = "is_default_obfs_pad_buckets"
+    )]
+    pub pad_buckets: Vec<u32>,
+    /// Uniform random send delay, 0..=jitterMs per datagram.
+    /// Default 0 (off). Jittered sends can reorder
+    /// datagrams; KCP tolerates it, FEC's reorder window
+    /// absorbs most of it.
+    #[serde(
+        default,
+        rename = "jitterMs",
+        alias = "jitter_ms",
+        skip_serializing_if = "is_zero_u32"
+    )]
+    pub jitter_ms: u32,
+}
+
+impl Default for P2pObfsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pad_buckets: default_obfs_pad_buckets(),
+            jitter_ms: 0,
+        }
+    }
+}
+
+impl P2pObfsConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn default_obfs_pad_buckets() -> Vec<u32> {
+    crate::transport::obfs::DEFAULT_PAD_BUCKETS.to_vec()
+}
+fn is_default_obfs_pad_buckets(v: &[u32]) -> bool {
+    v == crate::transport::obfs::DEFAULT_PAD_BUCKETS
+}
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 fn default_fec_gen() -> u32 {
     16
 }
@@ -320,6 +389,7 @@ impl Default for P2pConfig {
             paths: default_p2p_paths(),
             path_probe_interval_ms: default_path_probe_interval_ms(),
             fec: P2pFecConfig::default(),
+            obfs: P2pObfsConfig::default(),
             visitors: Vec::new(),
         }
     }
@@ -1699,6 +1769,25 @@ impl ClientConfig {
                 p2p.fec.reorder_ms
             ));
         }
+        if p2p.obfs.pad_buckets.is_empty()
+            || p2p
+                .obfs
+                .pad_buckets
+                .iter()
+                .any(|b| !(64..=1400).contains(b))
+            || p2p.obfs.pad_buckets.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(anyhow!(
+                "p2p.obfs.padBuckets must be strictly increasing, each 64..=1400, got {:?}",
+                p2p.obfs.pad_buckets
+            ));
+        }
+        if p2p.obfs.jitter_ms > 1000 {
+            return Err(anyhow!(
+                "p2p.obfs.jitterMs must be 0..=1000, got {}",
+                p2p.obfs.jitter_ms
+            ));
+        }
         if !(1..=60).contains(&p2p.timeout_secs) {
             return Err(anyhow!(
                 "p2p.timeoutSecs must be 1..=60, got {}",
@@ -2166,6 +2255,10 @@ server = "127.0.0.1:9527"
 stunServers = []
 timeoutSecs = 5
 allowRelay = false
+[p2p.obfs]
+enabled = true
+padBuckets = [256, 512, 900, 1250]
+jitterMs = 5
 [[p2p.visitors]]
 name = "ssh-remote"
 bindPort = 2222
@@ -2182,6 +2275,9 @@ secretKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         assert!(cfg.p2p_stun_servers().is_empty());
         assert_eq!(cfg.p2p_timeout_secs(), 5);
         assert!(!cfg.p2p.allow_relay);
+        assert!(cfg.p2p.obfs.enabled);
+        assert_eq!(cfg.p2p.obfs.pad_buckets, vec![256, 512, 900, 1250]);
+        assert_eq!(cfg.p2p.obfs.jitter_ms, 5);
         let v = &cfg.p2p.visitors[0];
         assert_eq!(v.protocol, "tcp");
         assert_eq!(v.bind_addr, "127.0.0.1");
@@ -2227,6 +2323,11 @@ secretKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
                 v.peer_session_id = String::new();
                 c.p2p.visitors = vec![v];
             },
+            |c| c.p2p.obfs.pad_buckets = vec![],
+            |c| c.p2p.obfs.pad_buckets = vec![512, 256],
+            |c| c.p2p.obfs.pad_buckets = vec![63],
+            |c| c.p2p.obfs.pad_buckets = vec![1401],
+            |c| c.p2p.obfs.jitter_ms = 1001,
             |c| {
                 // UDP off + no relay = can never carry traffic.
                 c.p2p.enable_udp = false;

@@ -1,5 +1,6 @@
 pub mod fec;
 mod kcp;
+pub mod obfs;
 pub mod pacing;
 mod quic;
 mod stream;

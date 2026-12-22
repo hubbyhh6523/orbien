@@ -433,6 +433,15 @@ impl Control {
             .any(|c| c == orbien_core::msg::CAPABILITY_P2P_FEC_V1)
     }
 
+    /// P6: whether this client advertised `p2p-obfs-v1`
+    /// (only sent when `[p2p.obfs] enabled`). The broker
+    /// negotiates padding only when both peers did.
+    pub fn supports_p2p_obfs(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c == orbien_core::msg::CAPABILITY_P2P_OBFS_V1)
+    }
+
     pub fn supports_socks5_udp(&self) -> bool {
         self.capabilities
             .iter()

@@ -9,7 +9,7 @@ pub use check::{
 
 pub use client::{
     allow_list_allows, AllowTarget, ClientConfig, ClientTlsConfig, HealthCheckConfig, P2pConfig,
-    P2pFecConfig, P2pVisitorConfig, PluginConfig, PluginRequestHeaders, TransportConfig,
+    P2pFecConfig, P2pObfsConfig, P2pVisitorConfig, PluginConfig, PluginRequestHeaders, TransportConfig,
     TunnelConfig, TunnelP2pConfig, TunnelTransportConfig, DEFAULT_STUN_SERVERS,
 };
 pub use env::{contains_env_placeholders, expand_env_placeholders};

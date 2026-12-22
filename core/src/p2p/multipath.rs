@@ -28,6 +28,7 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 use super::paths::PathSelector;
+use crate::transport::obfs::{pad_datagram, random_jitter, unpad_datagram, ObfsSettings};
 
 const PROBE_MAGIC: &[u8; 7] = b"ORBPTH1";
 const KIND_PROBE: u8 = 1;
@@ -63,6 +64,10 @@ struct Flow {
 }
 
 struct Inner {
+    /// Negotiated obfs padding/jitter (P6); `None` = plain
+    /// datagrams. Applied here so path probes are padded
+    /// too, not just KCP/FEC data.
+    obfs: Option<ObfsSettings>,
     flows: Vec<Flow>,
     selector: Mutex<PathSelector>,
     outstanding: Mutex<HashMap<u64, (usize, Instant)>>,
@@ -77,9 +82,14 @@ impl MultipathTransport {
     /// `flows` is non-empty; flow 0 is the primary (the one
     /// single-path mode would have used). Spawns the probe
     /// task, which stops when the transport is dropped.
-    pub fn new(flows: Vec<(UdpSocket, SocketAddr)>, probe_interval: Duration) -> Self {
+    pub fn new(
+        flows: Vec<(UdpSocket, SocketAddr)>,
+        probe_interval: Duration,
+        obfs: Option<ObfsSettings>,
+    ) -> Self {
         assert!(!flows.is_empty());
         let inner = Arc::new(Inner {
+            obfs,
             selector: Mutex::new(PathSelector::new(flows.len())),
             flows: flows
                 .into_iter()
@@ -154,7 +164,26 @@ async fn probe_loop(weak: Weak<Inner>, interval: Duration) {
                 .unwrap()
                 .insert(seq, (flow, Instant::now()));
             let f = &inner.flows[flow];
-            let _ = f.sock.send_to(&probe_packet(KIND_PROBE, seq), f.peer).await;
+            let pkt = probe_packet(KIND_PROBE, seq);
+            match &inner.obfs {
+                Some(obfs) => {
+                    let padded = pad_datagram(&pkt, obfs);
+                    let delay = random_jitter(obfs.jitter);
+                    if delay.is_zero() {
+                        let _ = f.sock.send_to(&padded, f.peer).await;
+                    } else {
+                        let sock = Arc::clone(&f.sock);
+                        let peer = f.peer;
+                        tokio::spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            let _ = sock.send_to(&padded, peer).await;
+                        });
+                    }
+                }
+                None => {
+                    let _ = f.sock.send_to(&pkt, f.peer).await;
+                }
+            }
         }
     }
 }
@@ -165,7 +194,26 @@ impl Transport for MultipathTransport {
     async fn send_to(&self, buf: &[u8], _target: &SocketAddr) -> io::Result<usize> {
         let active = self.inner.selector.lock().unwrap().active();
         let flow = &self.inner.flows[active];
-        flow.sock.send_to(buf, flow.peer).await
+        match &self.inner.obfs {
+            None => flow.sock.send_to(buf, flow.peer).await,
+            Some(obfs) => {
+                let padded = pad_datagram(buf, obfs);
+                let delay = random_jitter(obfs.jitter);
+                if delay.is_zero() {
+                    flow.sock.send_to(&padded, flow.peer).await?;
+                } else {
+                    // Spawned, not slept: sleeping here would
+                    // serialize the KCP sender (see obfs docs).
+                    let sock = Arc::clone(&flow.sock);
+                    let peer = flow.peer;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let _ = sock.send_to(&padded, peer).await;
+                    });
+                }
+                Ok(buf.len())
+            }
+        }
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -186,12 +234,31 @@ impl Transport for MultipathTransport {
                 .collect();
             let ((idx, data, result), _, _) = futures::future::select_all(futs).await;
             let (n, from) = result?;
-            if let Some((kind, seq)) = parse_probe(&data[..n]) {
+            let data: &[u8] = match &self.inner.obfs {
+                Some(_) => match unpad_datagram(&data[..n]) {
+                    Some(payload) => payload,
+                    None => continue, // not a padded datagram: drop
+                },
+                None => &data[..n],
+            };
+            let n = data.len();
+            if let Some((kind, seq)) = parse_probe(data) {
                 if self.flow_index_of(idx, from).is_some() {
                     match kind {
                         KIND_PROBE => {
+                            // Acks are padded but not jittered:
+                            // delaying them would inflate the
+                            // RTT the selector measures.
                             let f = &self.inner.flows[idx];
-                            let _ = f.sock.send_to(&probe_packet(KIND_ACK, seq), f.peer).await;
+                            let pkt = probe_packet(KIND_ACK, seq);
+                            match &self.inner.obfs {
+                                Some(obfs) => {
+                                    let _ = f.sock.send_to(&pad_datagram(&pkt, obfs), f.peer).await;
+                                }
+                                None => {
+                                    let _ = f.sock.send_to(&pkt, f.peer).await;
+                                }
+                            }
                         }
                         KIND_ACK => {
                             if let Some((flow, sent)) =
@@ -237,16 +304,27 @@ impl Transport for MultipathTransport {
 /// (historical path), multiple flows use multipath.
 pub enum AnyTransport {
     Single(UdpTransport),
+    SingleObfs(crate::transport::obfs::ObfsTransport<UdpTransport>),
     Multi(MultipathTransport),
 }
 
 impl AnyTransport {
-    pub fn from_flows(flows: Vec<(UdpSocket, SocketAddr)>, probe_interval: Duration) -> Self {
+    pub fn from_flows(
+        flows: Vec<(UdpSocket, SocketAddr)>,
+        probe_interval: Duration,
+        obfs: Option<ObfsSettings>,
+    ) -> Self {
         if flows.len() == 1 {
             let (sock, _) = flows.into_iter().next().unwrap();
-            Self::Single(UdpTransport::new(sock))
+            match obfs {
+                Some(settings) => Self::SingleObfs(crate::transport::obfs::ObfsTransport::new(
+                    UdpTransport::new(sock),
+                    settings,
+                )),
+                None => Self::Single(UdpTransport::new(sock)),
+            }
         } else {
-            Self::Multi(MultipathTransport::new(flows, probe_interval))
+            Self::Multi(MultipathTransport::new(flows, probe_interval, obfs))
         }
     }
 }
@@ -256,18 +334,21 @@ impl Transport for AnyTransport {
     async fn send_to(&self, buf: &[u8], target: &SocketAddr) -> io::Result<usize> {
         match self {
             Self::Single(t) => t.send_to(buf, target).await,
+            Self::SingleObfs(t) => t.send_to(buf, target).await,
             Self::Multi(t) => t.send_to(buf, target).await,
         }
     }
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self {
             Self::Single(t) => t.recv_from(buf).await,
+            Self::SingleObfs(t) => t.recv_from(buf).await,
             Self::Multi(t) => t.recv_from(buf).await,
         }
     }
     fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Single(t) => t.local_addr(),
+            Self::SingleObfs(t) => t.local_addr(),
             Self::Multi(t) => t.local_addr(),
         }
     }
@@ -303,8 +384,10 @@ mod tests {
         let (a2, b2) = pair().await;
         let (pa1, pb1) = (a1.local_addr().unwrap(), b1.local_addr().unwrap());
         let (pa2, pb2) = (a2.local_addr().unwrap(), b2.local_addr().unwrap());
-        let ta = MultipathTransport::new(vec![(a1, pb1), (a2, pb2)], Duration::from_millis(50));
-        let tb = MultipathTransport::new(vec![(b1, pa1), (b2, pa2)], Duration::from_millis(50));
+        let ta =
+            MultipathTransport::new(vec![(a1, pb1), (a2, pb2)], Duration::from_millis(50), None);
+        let tb =
+            MultipathTransport::new(vec![(b1, pa1), (b2, pa2)], Duration::from_millis(50), None);
 
         ta.send_to(b"hello", &pb1).await.unwrap();
         let mut buf = [0u8; 64];
@@ -334,5 +417,59 @@ mod tests {
             .map(|i| ta.inner.selector.lock().unwrap().stats(i).acked)
             .sum();
         assert!(acked > 0, "probe acks recorded");
+    }
+
+    /// With obfs negotiated on both ends, data and probes
+    /// are padded on the wire and still delivered/acked.
+    #[tokio::test]
+    async fn loopback_flows_with_obfs_padding() {
+        async fn pair() -> (UdpSocket, UdpSocket) {
+            let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            a.connect(b.local_addr().unwrap()).await.unwrap();
+            b.connect(a.local_addr().unwrap()).await.unwrap();
+            (a, b)
+        }
+        let (a1, b1) = pair().await;
+        let (a2, b2) = pair().await;
+        let (pa1, pb1) = (a1.local_addr().unwrap(), b1.local_addr().unwrap());
+        let (pa2, pb2) = (a2.local_addr().unwrap(), b2.local_addr().unwrap());
+        let obfs = || Some(ObfsSettings::default());
+        let ta = MultipathTransport::new(
+            vec![(a1, pb1), (a2, pb2)],
+            Duration::from_millis(50),
+            obfs(),
+        );
+        let tb = MultipathTransport::new(
+            vec![(b1, pa1), (b2, pa2)],
+            Duration::from_millis(50),
+            obfs(),
+        );
+        ta.send_to(b"hello", &pb1).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), tb.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello");
+        assert_eq!(from, pa1);
+        // Padded probes ack through the same recv loop.
+        let ta = Arc::new(ta);
+        let tb = Arc::new(tb);
+        for t in [Arc::clone(&ta), Arc::clone(&tb)] {
+            tokio::spawn(async move {
+                let mut b = [0u8; 64];
+                loop {
+                    if t.recv_from(&mut b).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let acked: u64 = (0..2)
+            .map(|i| ta.inner.selector.lock().unwrap().stats(i).acked)
+            .sum();
+        assert!(acked > 0, "padded probe acks recorded");
     }
 }

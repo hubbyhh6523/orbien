@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use orbien_client::control::p2p::{
     connect_initiator, serve_responder, MuxEvent, P2pChannel, PacingSettings,
 };
+use orbien_core::transport::obfs::ObfsSettings;
 
 const KEY: [u8; 32] = [7u8; 32];
 
@@ -35,6 +36,15 @@ async fn channel_pair(
     visitor_proto: &str,
     service: String,
 ) -> (P2pChannel, CancellationToken) {
+    channel_pair_obfs(tunnel_proto, visitor_proto, service, None).await
+}
+
+async fn channel_pair_obfs(
+    tunnel_proto: &str,
+    visitor_proto: &str,
+    service: String,
+    obfs: Option<ObfsSettings>,
+) -> (P2pChannel, CancellationToken) {
     let (resp_sock, resp_addr) = bind_udp().await;
     let (init_sock, init_addr) = bind_udp().await;
     let cancel = CancellationToken::new();
@@ -42,6 +52,7 @@ async fn channel_pair(
     let responder = {
         let cancel = cancel.clone();
         let tunnel_proto = tunnel_proto.to_string();
+        let obfs = obfs.clone();
         tokio::spawn(async move {
             serve_responder(
                 vec![(resp_sock, init_addr)],
@@ -54,6 +65,7 @@ async fn channel_pair(
                 PacingSettings::off(),
                 Duration::from_secs(1),
                 None,
+                obfs,
             )
             .await
         })
@@ -70,6 +82,7 @@ async fn channel_pair(
             PacingSettings::off(),
             Duration::from_secs(1),
             None,
+            obfs,
         ),
     )
     .await
@@ -193,6 +206,7 @@ async fn protocol_mismatch_refused() {
         PacingSettings::off(),
         Duration::from_secs(1),
         None,
+        None,
     ));
     let result = timeout(
         Duration::from_secs(6),
@@ -205,6 +219,7 @@ async fn protocol_mismatch_refused() {
             cancel.clone(),
             PacingSettings::off(),
             Duration::from_secs(1),
+            None,
             None,
         ),
     )
@@ -243,6 +258,7 @@ async fn wrong_secret_key_refused() {
         PacingSettings::off(),
         Duration::from_secs(1),
         None,
+        None,
     ));
     let wrong = [9u8; 32];
     let result = timeout(
@@ -256,6 +272,7 @@ async fn wrong_secret_key_refused() {
             cancel.clone(),
             PacingSettings::off(),
             Duration::from_secs(1),
+            None,
             None,
         ),
     )
@@ -271,5 +288,42 @@ async fn wrong_secret_key_refused() {
         rejection.to_string(),
         "noise handshake failed (wrong secretKey or tampered peer)"
     );
+    cancel.cancel();
+}
+
+/// P6: with obfs padding + jitter negotiated on both ends,
+/// the direct channel (Noise handshake included) still
+/// carries streams end to end over padded datagrams.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn obfs_padded_channel_carries_streams() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (mut rx, mut tx) = sock.split();
+                let _ = tokio::io::copy(&mut rx, &mut tx).await;
+            });
+        }
+    });
+    let obfs = ObfsSettings {
+        jitter: Duration::from_millis(3),
+        ..ObfsSettings::default()
+    };
+    let (channel, cancel) =
+        channel_pair_obfs("tcp", "tcp", backend_addr.to_string(), Some(obfs)).await;
+    let mut stream = channel.open_stream().await.unwrap();
+    assert!(stream.send(&vec![0x5Au8; 20000]).await);
+    let mut got = Vec::new();
+    while got.len() < 20000 {
+        match timeout(Duration::from_secs(10), stream.recv()).await {
+            Ok(Some(MuxEvent::Data(payload))) => got.extend_from_slice(&payload),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(got, vec![0x5Au8; 20000]);
     cancel.cancel();
 }

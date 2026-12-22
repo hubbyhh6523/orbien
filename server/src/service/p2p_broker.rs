@@ -325,6 +325,8 @@ impl P2pBroker {
                     responder: false,
                     fec: pair.initiator.control.supports_p2p_fec()
                         && pair.responder.control.supports_p2p_fec(),
+                    obfs: pair.initiator.control.supports_p2p_obfs()
+                        && pair.responder.control.supports_p2p_obfs(),
                 };
                 Some((pair.initiator.control, pair.responder.control, ready))
             } else {
