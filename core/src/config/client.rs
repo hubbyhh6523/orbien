@@ -211,8 +211,100 @@ pub struct P2pConfig {
     )]
     pub path_probe_interval_ms: u32,
 
+    /// FEC under KCP (tsubasa-borrow P4) + reorder window
+    /// (P5). Default disabled: plain KCP, byte-for-byte.
+    /// Both peers must enable it; the broker negotiates via
+    /// the `p2p-fec-v1` capability and an old/disabled peer
+    /// downgrades the pair to plain KCP.
+    #[serde(default, skip_serializing_if = "P2pFecConfig::is_default")]
+    pub fec: P2pFecConfig,
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visitors: Vec<P2pVisitorConfig>,
+}
+
+/// `[p2p.fec]` section (tsubasa-borrow P4/P5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct P2pFecConfig {
+    /// Enable FEC. Default false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enabled: bool,
+    /// Source packets per generation. Default 16, range
+    /// 4..=64.
+    #[serde(
+        default = "default_fec_gen",
+        skip_serializing_if = "is_default_fec_gen"
+    )]
+    pub gen: u32,
+    /// Target residual loss fraction after FEC. Default
+    /// 0.001 (0.1%).
+    #[serde(
+        default = "default_fec_target",
+        skip_serializing_if = "is_default_fec_target"
+    )]
+    pub target: f64,
+    /// Repair overhead cap as a fraction of the generation.
+    /// Default 0.5.
+    #[serde(
+        default = "default_fec_max_overhead",
+        rename = "maxOverhead",
+        alias = "max_overhead",
+        skip_serializing_if = "is_default_fec_max_overhead"
+    )]
+    pub max_overhead: f64,
+    /// P5 reorder window, milliseconds. Default 40; 0
+    /// disables holding out-of-order packets.
+    #[serde(
+        default = "default_fec_reorder_ms",
+        rename = "reorderMs",
+        alias = "reorder_ms",
+        skip_serializing_if = "is_default_fec_reorder_ms"
+    )]
+    pub reorder_ms: u32,
+}
+
+impl Default for P2pFecConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            gen: default_fec_gen(),
+            target: default_fec_target(),
+            max_overhead: default_fec_max_overhead(),
+            reorder_ms: default_fec_reorder_ms(),
+        }
+    }
+}
+
+impl P2pFecConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn default_fec_gen() -> u32 {
+    16
+}
+fn is_default_fec_gen(v: &u32) -> bool {
+    *v == 16
+}
+fn default_fec_target() -> f64 {
+    0.001
+}
+fn is_default_fec_target(v: &f64) -> bool {
+    *v == 0.001
+}
+fn default_fec_max_overhead() -> f64 {
+    0.5
+}
+fn is_default_fec_max_overhead(v: &f64) -> bool {
+    *v == 0.5
+}
+fn default_fec_reorder_ms() -> u32 {
+    40
+}
+fn is_default_fec_reorder_ms(v: &u32) -> bool {
+    *v == 40
 }
 
 impl Default for P2pConfig {
@@ -227,6 +319,7 @@ impl Default for P2pConfig {
             pacing_compete: true,
             paths: default_p2p_paths(),
             path_probe_interval_ms: default_path_probe_interval_ms(),
+            fec: P2pFecConfig::default(),
             visitors: Vec::new(),
         }
     }
@@ -1583,6 +1676,27 @@ impl ClientConfig {
             return Err(anyhow!(
                 "p2p.pathProbeIntervalMs must be 100..=60000, got {}",
                 p2p.path_probe_interval_ms
+            ));
+        }
+        if !(4..=64).contains(&p2p.fec.gen) {
+            return Err(anyhow!("p2p.fec.gen must be 4..=64, got {}", p2p.fec.gen));
+        }
+        if !(0.0..0.1).contains(&p2p.fec.target) || p2p.fec.target == 0.0 {
+            return Err(anyhow!(
+                "p2p.fec.target must be in (0, 0.1), got {}",
+                p2p.fec.target
+            ));
+        }
+        if !(0.0..=2.0).contains(&p2p.fec.max_overhead) {
+            return Err(anyhow!(
+                "p2p.fec.maxOverhead must be 0..=2, got {}",
+                p2p.fec.max_overhead
+            ));
+        }
+        if p2p.fec.reorder_ms > 1000 {
+            return Err(anyhow!(
+                "p2p.fec.reorderMs must be 0..=1000, got {}",
+                p2p.fec.reorder_ms
             ));
         }
         if !(1..=60).contains(&p2p.timeout_secs) {

@@ -323,6 +323,8 @@ impl P2pBroker {
                     responder_observed_addr: pair.responder.observed_addr.to_string(),
                     tunnel_name: pair.tunnel_name,
                     responder: false,
+                    fec: pair.initiator.control.supports_p2p_fec()
+                        && pair.responder.control.supports_p2p_fec(),
                 };
                 Some((pair.initiator.control, pair.responder.control, ready))
             } else {

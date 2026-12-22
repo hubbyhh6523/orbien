@@ -1,3 +1,4 @@
+pub mod fec;
 mod kcp;
 pub mod pacing;
 mod quic;

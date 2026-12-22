@@ -49,6 +49,13 @@ pacing = "off"       # 出口 pacing：off（默认）| auto | 速率如 "32mbps
 paths = 1            # 多路径候选流数 1..=4，默认 1=单路径现状；>1 时绑多个源端口打洞
 # pathProbeIntervalMs = 1000  # 多路径探针间隔（活跃流+一条轮转 trial 流测丢包/RTT）
 
+[p2p.fec]            # KCP 之下 FEC + 乱序重排，两端都开才协商生效
+enabled = false      # 默认关=纯 KCP；旧版/未开的对端自动降级纯 KCP
+# gen = 16           # 每代源包数 4..=64
+# target = 0.001     # 目标残余丢包率（自适应修复包数）
+# maxOverhead = 0.5  # 修复开销上限（占一代比例）；干净链路开销仅 17B 头
+# reorderMs = 40     # 乱序重排等待上限，0=不等待
+
 [[p2p.visitors]]
 name = "ssh-remote"
 protocol = "tcp"                 # tcp（默认）或 udp，须与 service 隧道种类匹配

@@ -323,6 +323,7 @@ impl Control {
                 self.cancel.clone(),
                 crate::control::p2p::PacingSettings::from_config(&self.cfg.p2p),
                 Duration::from_millis(self.cfg.p2p.path_probe_interval_ms as u64),
+                crate::control::p2p::fec_settings(&self.cfg.p2p, ready.fec),
             )
             .await;
             self.p2p_responder_channels.fetch_sub(1, Ordering::SeqCst);
@@ -356,6 +357,7 @@ impl Control {
                                         Duration::from_millis(
                                             self.cfg.p2p.path_probe_interval_ms as u64,
                                         ),
+                                        crate::control::p2p::fec_settings(&self.cfg.p2p, ready.fec),
                                     )
                                     .await
                                 }
@@ -776,6 +778,7 @@ mod tests {
             responder_observed_addr: "203.0.113.2:6000".into(),
             tunnel_name: "ssh".into(),
             responder: false,
+            fec: false,
         };
         let mut responder_copy = base.clone();
         responder_copy.responder = true;

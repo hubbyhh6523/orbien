@@ -44,6 +44,7 @@ use orbien_core::p2p::crypto::{
     P2pHandshake, P2pTransport, MAX_RECORD_LEN, MAX_RECORD_PLAINTEXT, RECORD_TAG_LEN,
 };
 use orbien_core::p2p::multipath::AnyTransport;
+use orbien_core::transport::fec::{FecSettings, FecTransport};
 use orbien_core::transport::pacing::{DelayGradient, DrrScheduler, PacingMode, TokenBucket};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -930,6 +931,60 @@ pub struct PacingSettings {
     compete: bool,
 }
 
+/// FEC settings for one direct channel, present only when
+/// the broker negotiated FEC (both peers enabled it).
+pub fn fec_settings(cfg: &P2pConfig, negotiated: bool) -> Option<FecSettings> {
+    (negotiated && cfg.fec.enabled).then(|| FecSettings {
+        gen: cfg.fec.gen as usize,
+        target: cfg.fec.target,
+        max_overhead: cfg.fec.max_overhead,
+        reorder: Duration::from_millis(cfg.fec.reorder_ms as u64),
+    })
+}
+
+/// KCP transport for the direct channel: plain (historical,
+/// byte-for-byte) or FEC-wrapped when negotiated.
+enum DirectTransport {
+    Plain(AnyTransport),
+    Fec(FecTransport<AnyTransport>),
+}
+
+impl DirectTransport {
+    fn new(
+        flows: Vec<(UdpSocket, SocketAddr)>,
+        probe_interval: Duration,
+        fec: Option<FecSettings>,
+    ) -> Self {
+        let inner = AnyTransport::from_flows(flows, probe_interval);
+        match fec {
+            Some(settings) => Self::Fec(FecTransport::new(inner, settings)),
+            None => Self::Plain(inner),
+        }
+    }
+}
+
+impl kcp_tokio::Transport for DirectTransport {
+    type Addr = SocketAddr;
+    async fn send_to(&self, buf: &[u8], target: &SocketAddr) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(t) => kcp_tokio::Transport::send_to(t, buf, target).await,
+            Self::Fec(t) => kcp_tokio::Transport::send_to(t, buf, target).await,
+        }
+    }
+    async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Plain(t) => kcp_tokio::Transport::recv_from(t, buf).await,
+            Self::Fec(t) => kcp_tokio::Transport::recv_from(t, buf).await,
+        }
+    }
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        match self {
+            Self::Plain(t) => kcp_tokio::Transport::local_addr(t),
+            Self::Fec(t) => kcp_tokio::Transport::local_addr(t),
+        }
+    }
+}
+
 impl PacingSettings {
     pub fn off() -> Self {
         Self {
@@ -1315,6 +1370,7 @@ pub async fn connect_initiator(
     cancel: CancellationToken,
     pacing: PacingSettings,
     probe_interval: Duration,
+    fec: Option<FecSettings>,
 ) -> Result<P2pChannel> {
     use kcp_tokio::KcpStream;
     // flows[0] is the primary; one flow keeps the plain
@@ -1324,7 +1380,7 @@ pub async fn connect_initiator(
         orbien_core::transport::tune_udp_socket_buffers(sock);
     }
     let mut stream = KcpStream::connect_with_transport(
-        Arc::new(AnyTransport::from_flows(flows, probe_interval)),
+        Arc::new(DirectTransport::new(flows, probe_interval, fec)),
         peer,
         kcp_config(),
     )
@@ -1384,13 +1440,14 @@ pub async fn serve_responder(
     cancel: CancellationToken,
     pacing: PacingSettings,
     probe_interval: Duration,
+    fec: Option<FecSettings>,
 ) -> Result<()> {
     use kcp_tokio::KcpListener;
     for (sock, _) in &flows {
         orbien_core::transport::tune_udp_socket_buffers(sock);
     }
     let mut listener = KcpListener::with_transport(
-        Arc::new(AnyTransport::from_flows(flows, probe_interval)),
+        Arc::new(DirectTransport::new(flows, probe_interval, fec)),
         kcp_config(),
     )
     .await

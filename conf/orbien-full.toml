@@ -191,6 +191,13 @@ password = "CHANGE_ME_base64"
 #pacingCompete = true
 #paths = 1
 # pathProbeIntervalMs = 1000
+# FEC under KCP + reorder window; both peers must enable.
+#[p2p.fec]
+#enabled = false
+#gen = 16
+#target = 0.001
+#maxOverhead = 0.5
+#reorderMs = 40
 #
 #[[p2p.visitors]]
 #name = "ssh-remote"

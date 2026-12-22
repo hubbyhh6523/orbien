@@ -28,8 +28,9 @@ use orbien_core::config::{
 use orbien_core::msg::{
     self, CloseTunnel, HealthReport, Login, Message, MessageReadError, NewDataConn, NewTunnel,
     NewTunnelResp, P2pAddr, P2pInfo, P2pReady, P2pReq, P2pStatusReport, PushAction, PushTunnel,
-    ReqDataConnReject, CAPABILITY_DATA_CONN_REJECT_V1, CAPABILITY_P2P_STATUS_V1, CAPABILITY_P2P_V3,
-    CAPABILITY_PUSH_TUNNEL_V1, CAPABILITY_SOCKS5_UDP_V1,
+    ReqDataConnReject, CAPABILITY_DATA_CONN_REJECT_V1, CAPABILITY_P2P_FEC_V1,
+    CAPABILITY_P2P_STATUS_V1, CAPABILITY_P2P_V3, CAPABILITY_PUSH_TUNNEL_V1,
+    CAPABILITY_SOCKS5_UDP_V1,
 };
 use orbien_core::p2p::{
     bind_punch_sockets_n, filter_remote_candidates, gather_candidates, parse_candidates,
@@ -260,7 +261,7 @@ impl Control {
         // #7: same for p2p-v3 — it means "I check the per-tunnel
         // service opt-in before acting as responder", not "pair
         // with me"; unmarked tunnels are refused locally.
-        let capabilities = vec![
+        let mut capabilities = vec![
             CAPABILITY_CHALLENGE_AUTH_V1.to_string(),
             CAPABILITY_HEALTH_REPORT_V1.to_string(),
             CAPABILITY_PUSH_TUNNEL_V1.to_string(),
@@ -279,6 +280,12 @@ impl Control {
             // in with `plugin.udpAssociate`).
             CAPABILITY_SOCKS5_UDP_V1.to_string(),
         ];
+        // P4 FEC: advertised only when enabled in config —
+        // this one is an opt-in signal, and the broker only
+        // negotiates FEC when both peers advertised it.
+        if cfg.p2p.fec.enabled {
+            capabilities.push(CAPABILITY_P2P_FEC_V1.to_string());
+        }
         // #11: prove possession of the previous session's secret when
         // resuming its id. Without a stored secret (or with a wrong one)
         // the server issues a new id instead of taking over the old one.
