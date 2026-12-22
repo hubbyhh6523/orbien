@@ -184,6 +184,33 @@ pub struct P2pConfig {
     )]
     pub pacing_compete: bool,
 
+    /// Multipath candidate flows (tsubasa-borrow P3): bind
+    /// this many punch sockets per family and keep up to this
+    /// many verified flows; data rides the measured-best
+    /// flow, a rotating trial flow is probed for loss/RTT,
+    /// and switching needs a sustained clear win. Default 1
+    /// = historical single-path behaviour, byte-for-byte.
+    /// Both peers should set it; a single-path peer simply
+    /// never acks path probes and traffic stays primary.
+    /// Range 1..=4 (candidate list cap).
+    #[serde(
+        default = "default_p2p_paths",
+        rename = "paths",
+        skip_serializing_if = "is_default_p2p_paths"
+    )]
+    pub paths: u32,
+
+    /// Multipath probe interval, milliseconds. Default 1000.
+    /// Each round probes the active flow plus one trial flow
+    /// (16-byte datagrams); only used when `paths > 1`.
+    #[serde(
+        default = "default_path_probe_interval_ms",
+        rename = "pathProbeIntervalMs",
+        alias = "path_probe_interval_ms",
+        skip_serializing_if = "is_default_path_probe_interval_ms"
+    )]
+    pub path_probe_interval_ms: u32,
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visitors: Vec<P2pVisitorConfig>,
 }
@@ -198,6 +225,8 @@ impl Default for P2pConfig {
             pacing: default_pacing(),
             pacing_queue_target_ms: default_pacing_queue_target_ms(),
             pacing_compete: true,
+            paths: default_p2p_paths(),
+            path_probe_interval_ms: default_path_probe_interval_ms(),
             visitors: Vec::new(),
         }
     }
@@ -239,6 +268,22 @@ fn default_pacing_queue_target_ms() -> u32 {
 
 fn is_default_pacing_queue_target_ms(v: &u32) -> bool {
     *v == 30
+}
+
+fn default_p2p_paths() -> u32 {
+    1
+}
+
+fn is_default_p2p_paths(v: &u32) -> bool {
+    *v == 1
+}
+
+fn default_path_probe_interval_ms() -> u32 {
+    1000
+}
+
+fn is_default_path_probe_interval_ms(v: &u32) -> bool {
+    *v == 1000
 }
 
 fn default_p2p_timeout_secs() -> u32 {
@@ -1529,6 +1574,15 @@ impl ClientConfig {
             return Err(anyhow!(
                 "p2p.pacingQueueTargetMs must be 1..=1000, got {}",
                 p2p.pacing_queue_target_ms
+            ));
+        }
+        if !(1..=4).contains(&p2p.paths) {
+            return Err(anyhow!("p2p.paths must be 1..=4, got {}", p2p.paths));
+        }
+        if !(100..=60_000).contains(&p2p.path_probe_interval_ms) {
+            return Err(anyhow!(
+                "p2p.pathProbeIntervalMs must be 100..=60000, got {}",
+                p2p.path_probe_interval_ms
             ));
         }
         if !(1..=60).contains(&p2p.timeout_secs) {

@@ -36,7 +36,7 @@ async fn channel_pair(
     service: String,
 ) -> (P2pChannel, CancellationToken) {
     let (resp_sock, resp_addr) = bind_udp().await;
-    let (init_sock, _init_addr) = bind_udp().await;
+    let (init_sock, init_addr) = bind_udp().await;
     let cancel = CancellationToken::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     let responder = {
@@ -44,7 +44,7 @@ async fn channel_pair(
         let tunnel_proto = tunnel_proto.to_string();
         tokio::spawn(async move {
             serve_responder(
-                resp_sock,
+                vec![(resp_sock, init_addr)],
                 "svc",
                 &tunnel_proto,
                 &service,
@@ -52,6 +52,7 @@ async fn channel_pair(
                 deadline,
                 cancel,
                 PacingSettings::off(),
+                Duration::from_secs(1),
             )
             .await
         })
@@ -59,14 +60,14 @@ async fn channel_pair(
     let channel = timeout(
         Duration::from_secs(10),
         connect_initiator(
-            init_sock,
-            resp_addr,
+            vec![(init_sock, resp_addr)],
             "svc",
             visitor_proto,
             &KEY,
             deadline,
             cancel.clone(),
             PacingSettings::off(),
+            Duration::from_secs(1),
         ),
     )
     .await
@@ -176,11 +177,11 @@ async fn udp_datagrams_exact_and_boundaries_preserved() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protocol_mismatch_refused() {
     let (resp_sock, resp_addr) = bind_udp().await;
-    let (init_sock, _) = bind_udp().await;
+    let (init_sock, init_addr) = bind_udp().await;
     let cancel = CancellationToken::new();
     let deadline = Instant::now() + Duration::from_secs(5);
     let responder = tokio::spawn(serve_responder(
-        resp_sock,
+        vec![(resp_sock, init_addr)],
         "svc",
         "udp",
         "127.0.0.1:53",
@@ -188,18 +189,19 @@ async fn protocol_mismatch_refused() {
         deadline,
         cancel.clone(),
         PacingSettings::off(),
+        Duration::from_secs(1),
     ));
     let result = timeout(
         Duration::from_secs(6),
         connect_initiator(
-            init_sock,
-            resp_addr,
+            vec![(init_sock, resp_addr)],
             "svc",
             "tcp",
             &KEY,
             deadline,
             cancel.clone(),
             PacingSettings::off(),
+            Duration::from_secs(1),
         ),
     )
     .await
@@ -223,11 +225,11 @@ async fn protocol_mismatch_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_secret_key_refused() {
     let (resp_sock, resp_addr) = bind_udp().await;
-    let (init_sock, _) = bind_udp().await;
+    let (init_sock, init_addr) = bind_udp().await;
     let cancel = CancellationToken::new();
     let deadline = Instant::now() + Duration::from_secs(5);
     let responder = tokio::spawn(serve_responder(
-        resp_sock,
+        vec![(resp_sock, init_addr)],
         "svc",
         "tcp",
         "127.0.0.1:9",
@@ -235,19 +237,20 @@ async fn wrong_secret_key_refused() {
         deadline,
         cancel.clone(),
         PacingSettings::off(),
+        Duration::from_secs(1),
     ));
     let wrong = [9u8; 32];
     let result = timeout(
         Duration::from_secs(6),
         connect_initiator(
-            init_sock,
-            resp_addr,
+            vec![(init_sock, resp_addr)],
             "svc",
             "tcp",
             &wrong,
             deadline,
             cancel.clone(),
             PacingSettings::off(),
+            Duration::from_secs(1),
         ),
     )
     .await
